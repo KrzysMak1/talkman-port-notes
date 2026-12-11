@@ -1,0 +1,138 @@
+CMS_ContentInfo: 
+  contentType: pkcs7-signedData (1.2.840.113549.1.7.2)
+  d.signedData: 
+    version: 1
+    digestAlgorithms:
+        algorithm: sha1 (1.3.14.3.2.26)
+        parameter: NULL
+    encapContentInfo: 
+      eContentType: pkcs7-data (1.2.840.113549.1.7.1)
+      eContent: <ABSENT>
+    certificates:
+      d.certificate: 
+        cert_info: 
+          version: 2
+          serialNumber: 10623618503190643167
+          signature: 
+            algorithm: sha1WithRSAEncryption (1.2.840.113549.1.1.5)
+            parameter: NULL
+          issuer:           C=US, ST=California, L=Mountain View, O=Android, OU=Android, CN=Android, emailAddress=android@android.com
+          validity: 
+            notBefore: Feb 29 01:33:46 2008 GMT
+            notAfter: Jul 17 01:33:46 2035 GMT
+          subject:           C=US, ST=California, L=Mountain View, O=Android, OU=Android, CN=Android, emailAddress=android@android.com
+          key:           X509_PUBKEY: 
+            algor: 
+              algorithm: rsaEncryption (1.2.840.113549.1.1.1)
+              parameter: NULL
+            public_key:  (0 unused bits)
+              0000 - 30 82 01 08 02 82 01 01-00 d6 93 19 04 de   0.............
+              000e - c6 0b 24 b1 ed c7 62 e0-d9 d8 25 3e 3e cd   ..$...b...%>>.
+              001c - 6c eb 1d e2 ff 06 8c a8-e8 bc a8 cd 6b d3   l...........k.
+              002a - 78 6e a7 0a a7 6c e6 0e-bb 0f 99 35 59 ff   xn...l.....5Y.
+              0038 - d9 3e 77 a9 43 e7 e8 3d-4b 64 b8 e4 fe a2   .>w.C..=Kd....
+              0046 - d3 e6 56 f1 e2 67 a8 1b-bf b2 30 b5 78 c2   ..V..g....0.x.
+              0054 - 04 43 be 4c 72 18 b8 46-f5 21 15 86 f0 38   .C.Lr..F.!...8
+              0062 - a1 4e 89 c2 be 38 7f 8e-be cf 8f ca c3 da   .N...8........
+              0070 - 1e e3 30 c9 ea 93 d0 a7-c3 dc 4a f3 50 22   ..0.......J.P"
+              007e - 0d 50 08 07 32 e0 80 97-17 ee 6a 05 33 59   .P..2.....j.3Y
+              008c - e6 a6 94 ec 2c b3 f2 84-a0 a4 66 c8 7a 94   ....,.....f.z.
+              009a - d8 3b 31 09 3a 67 37 2e-2f 64 12 c0 6e 6d   .;1.:g7./d..nm
+              00a8 - 42 f1 58 18 df fe 03 81-cc 0c d4 44 da 6c   B.X........D.l
+              00b6 - dd c3 b8 24 58 19 48 01-b3 25 64 13 4f bf   ...$X.H..%d.O.
+              00c4 - de 98 c9 28 77 48 db f5-67 6a 54 0d 81 54   ...(wH..gjT..T
+              00d2 - c8 bb ca 07 b9 e2 47 55-33 11 c4 6b 9a f7   ......GU3..k..
+              00e0 - 6f de ec cc 8e 69 e7 c8-a2 d0 8e 78 26 20   o....i.....x& 
+              00ee - 94 3f 99 72 7d 3c 04 fe-72 99 1d 99 df 9b   .?.r}<..r.....
+              00fc - ae 38 a0 b2 17 7f a3 1d-5b 6a fe e9 1f 02   .8......[j....
+              010a - 01 03                                       ..
+          issuerUID: <ABSENT>
+          subjectUID: <ABSENT>
+          extensions:
+              object: X509v3 Subject Key Identifier (2.5.29.14)
+              critical: FALSE
+              value: 
+                0000 - 04 14 48 59 00 56 3d 27-2c 46 ae 11 86   ..HY.V=',F...
+                000d - 05 a4 74 19 ac 09 ca 8c-11               ..t......
+
+              object: X509v3 Authority Key Identifier (2.5.29.35)
+              critical: FALSE
+              value: 
+                0000 - 30 81 be 80 14 48 59 00-56 3d 27 2c 46   0....HY.V=',F
+                000d - ae 11 86 05 a4 74 19 ac-09 ca 8c 11 a1   .....t.......
+                001a - 81 9a a4 81 97 30 81 94-31 0b 30 09 06   .....0..1.0..
+                0027 - 03 55 04 06 13 02 55 53-31 13 30 11 06   .U....US1.0..
+                0034 - 03 55 04 08 13 0a 43 61-6c 69 66 6f 72   .U....Califor
+                0041 - 6e 69 61 31 16 30 14 06-03 55 04 07 13   nia1.0...U...
+                004e - 0d 4d 6f 75 6e 74 61 69-6e 20 56 69 65   .Mountain Vie
+                005b - 77 31 10 30 0e 06 03 55-04 0a 13 07 41   w1.0...U....A
+                0068 - 6e 64 72 6f 69 64 31 10-30 0e 06 03 55   ndroid1.0...U
+                0075 - 04 0b 13 07 41 6e 64 72-6f 69 64 31 10   ....Android1.
+                0082 - 30 0e 06 03 55 04 03 13-07 41 6e 64 72   0...U....Andr
+                008f - 6f 69 64 31 22 30 20 06-09 2a 86 48 86   oid1"0 ..*.H.
+                009c - f7 0d 01 09 01 16 13 61-6e 64 72 6f 69   .......androi
+                00a9 - 64 40 61 6e 64 72 6f 69-64 2e 63 6f 6d   d@android.com
+                00b6 - 82 09 00 93 6e ac be 07-f2 01 df         ....n......
+
+              object: X509v3 Basic Constraints (2.5.29.19)
+              critical: FALSE
+              value: 
+                0000 - 30 03 01 01 ff                           0....
+        sig_alg: 
+          algorithm: sha1WithRSAEncryption (1.2.840.113549.1.1.5)
+          parameter: NULL
+        signature:  (0 unused bits)
+          0000 - 7a af 96 8c eb 50 c4 41-05 51 18 d0 da ab af   z....P.A.Q.....
+          000f - 01 5b 8a 76 5a 27 a7 15-a2 c2 b4 4f 22 14 15   .[.vZ'.....O"..
+          001e - ff da ce 03 09 5a bf a4-2d f7 07 08 72 6c 20   .....Z..-...rl 
+          002d - 69 e5 c3 6e dd ae 04 00-be 29 45 2c 08 4b c2   i..n.....)E,.K.
+          003c - 7e b6 a1 7e ac 9d be 18-2c 20 4e b1 53 11 f4   ~..~...., N.S..
+          004b - 55 d8 24 b6 56 db e4 dc-22 40 91 2d 75 86 fe   U.$.V..."@.-u..
+          005a - 88 95 1d 01 a8 fe b5 ae-5a 42 60 53 5d f8 34   ........ZB`S].4
+          0069 - 31 05 24 22 46 8c 36 e2-2c 2a 5e f9 94 d6 1d   1.$"F.6.,*^....
+          0078 - d7 30 6a e4 c9 f6 95 1b-a3 c1 2f 1d 19 14 dd   .0j......./....
+          0087 - c6 1f 1a 62 da 2d f8 27-f6 03 fe a5 60 3b 2c   ...b.-.'....`;,
+          0096 - 54 0d bd 7c 01 9c 36 ba-b2 9a 42 71 c1 17 df   T..|..6...Bq...
+          00a5 - 52 3c db c5 f3 81 7a 49-e0 ef a6 0c bd 7f 74   R<....zI......t
+          00b4 - 17 7e 7a 4f 19 3d 43 f4-22 07 72 66 6e 4c 4d   .~zO.=C.".rfnLM
+          00c3 - 83 e1 bd 5a 86 08 7c f3-4f 2d ec 21 e2 45 ca   ...Z..|.O-.!.E.
+          00d2 - 6c 2b b0 16 e6 83 63 80-50 d2 c4 30 ee a7 c2   l+....c.P..0...
+          00e1 - 6a 1c 49 d3 76 0a 58 ab-7f 1a 82 cc 93 8b 48   j.I.v.X.......H
+          00f0 - 31 38 43 24 bd 04 01 fa-12 16 3a 50 57 0e 68   18C$......:PW.h
+          00ff - 4d                                             M
+    crls:
+      <ABSENT>
+    signerInfos:
+        version: 1
+        d.issuerAndSerialNumber: 
+          issuer:           C=US, ST=California, L=Mountain View, O=Android, OU=Android, CN=Android, emailAddress=android@android.com
+          serialNumber: 10623618503190643167
+        digestAlgorithm: 
+          algorithm: sha1 (1.3.14.3.2.26)
+          parameter: NULL
+        signedAttrs:
+          <ABSENT>
+        signatureAlgorithm: 
+          algorithm: rsaEncryption (1.2.840.113549.1.1.1)
+          parameter: NULL
+        signature: 
+          0000 - 25 c3 53 13 f8 12 43 ba-a1 53 3b 3f e7 b8 f3   %.S...C..S;?...
+          000f - c5 15 99 f9 c6 71 02 bb-58 d4 75 cd e5 b9 9e   .....q..X.u....
+          001e - fe 2d 50 05 13 31 09 78-b6 7a 7b c3 7f d3 8d   .-P..1.x.z{....
+          002d - 22 fb 19 60 06 12 95 4a-92 12 98 bc 30 53 04   "..`...J....0S.
+          003c - 40 3d 0c e7 8e 75 7d 74-bf 40 e9 88 fe b8 34   @=...u}t.@....4
+          004b - a1 d5 65 5c 7d c6 68 dc-26 57 02 54 c9 af 6f   ..e\}.h.&W.T..o
+          005a - 63 db 36 f6 9b 83 68 c6-ca 59 9e 8a 1c 87 54   c.6...h..Y....T
+          0069 - 39 b7 2c 75 99 3f be a7-19 d1 a8 09 8f 3e 95   9.,u.?.......>.
+          0078 - 93 02 9c cd 02 35 5c b9-7a 48 b9 d4 cf fc 87   .....5\.zH.....
+          0087 - 7f 1a ab 18 d2 39 75 55-58 69 03 af 85 be 8b   .....9uUXi.....
+          0096 - fc 8d 0e 6b a2 0f fc b9-63 1a 42 a4 d3 ea e6   ...k....c.B....
+          00a5 - d0 4c 6e 54 b3 d9 a6 7a-b9 fb 3a 2f cb 49 f9   .LnT...z..:/.I.
+          00b4 - a3 ff 44 e2 c9 bf f0 ce-0c 89 32 00 8a 74 74   ..D.......2..tt
+          00c3 - 46 06 0e 6a 69 6d ca 6a-8b 5e df 76 a6 67 c7   F..jim.j.^.v.g.
+          00d2 - f7 98 32 bd f5 43 c0 32-d1 ea 93 f0 06 73 f8   ..2..C.2.....s.
+          00e1 - d6 85 68 26 a3 97 22 6a-99 1c 21 76 e7 a5 68   ..h&.."j..!v..h
+          00f0 - d2 b1 4a 2d b3 f2 33 a7-0d 81 1b d9 1f 2b 6e   ..J-..3......+n
+          00ff - 01                                             .
+        unsignedAttrs:
+          <ABSENT>
