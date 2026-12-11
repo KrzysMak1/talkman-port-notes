@@ -1,0 +1,31 @@
+--- prior
++++ current
+@@ -3543,13 +3543,13 @@
+     IF_META_AVAILABLE(cam_rgb_tonemap_curves, tonemap, CAM_INTF_META_TONEMAP_CURVES, metadata) {
+         //Populate CAM_INTF_META_TONEMAP_CURVES
+         /* ch0 = G, ch 1 = B, ch 2 = R*/
+-        if (tonemap->tonemap_points_cnt > CAM_MAX_TONEMAP_CURVE_SIZE) {
+-            ALOGE("%s: Fatal: tonemap_points_cnt %d exceeds max value of %d",
+-                    __func__, tonemap->tonemap_points_cnt,
+-                    CAM_MAX_TONEMAP_CURVE_SIZE);
+-            tonemap->tonemap_points_cnt = CAM_MAX_TONEMAP_CURVE_SIZE;
+-        }
+-
++        /* Clark can mark this block valid before it supplies any curve.
++         * Publishing zero/one point makes public TonemapCurve/getKeys throw.
++         * Keep an unavailable curve absent; do not invent an identity curve
++         * or truncate malformed provider data into a claimed measurement.
++         */
++        if (tonemap->tonemap_points_cnt >= 2 &&
++                tonemap->tonemap_points_cnt <= CAM_MAX_TONEMAP_CURVE_SIZE) {
+         camMetadata.update(ANDROID_TONEMAP_CURVE_GREEN,
+                         &tonemap->curves[0].tonemap_points[0][0],
+                         tonemap->tonemap_points_cnt * 2);
+@@ -3561,6 +3561,7 @@
+         camMetadata.update(ANDROID_TONEMAP_CURVE_RED,
+                         &tonemap->curves[2].tonemap_points[0][0],
+                         tonemap->tonemap_points_cnt * 2);
++        }
+     }
+ 
+     IF_META_AVAILABLE(cam_color_correct_gains_t, colorCorrectionGains,

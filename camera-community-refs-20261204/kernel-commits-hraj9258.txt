@@ -1,0 +1,2 @@
+# hraj9258/android_kernel_mmo_msm8994 (lineage-18.1-talkman) vs Android4Lumia950:lineage-18.1-talkman — commity aparatu
+ahead=1

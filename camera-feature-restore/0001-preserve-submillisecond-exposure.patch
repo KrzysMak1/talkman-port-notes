@@ -1,0 +1,31 @@
+--- a/camera/QCamera2/HAL/QCameraParameters.cpp
++++ b/camera/QCamera2/HAL/QCameraParameters.cpp
+@@ -35,6 +35,7 @@
+ #include <utils/Log.h>
+ #include <string.h>
+ #include <stdlib.h>
++#include <stdint.h>
+ #include <gralloc_priv.h>
+ #include <sys/sysinfo.h>
+ #include "QCamera2HWI.h"
+@@ -6384,9 +6385,17 @@
+ int32_t  QCameraParameters::setExposureTime(const char *expTimeStr)
+ {
+     if (expTimeStr != NULL) {
+-        double expTimeMs = atof(expTimeStr);
+-        //input is in milli seconds. Convert to nano sec for backend
+-        int64_t expTimeNs = ((int64_t)expTimeMs)*1000000L;
++        char *end = NULL;
++        double expTimeMs = strtod(expTimeStr, &end);
++        // Validate before converting to an integer. Preserve sub-millisecond
++        // exposure times instead of truncating milliseconds to whole numbers.
++        if (end == expTimeStr || *end != '\0' || !isfinite(expTimeMs) ||
++                expTimeMs < 0.0 ||
++                expTimeMs >= ((double)INT64_MAX / 1000000.0)) {
++            ALOGE("Invalid exposure time, value: %s", expTimeStr);
++            return BAD_VALUE;
++        }
++        int64_t expTimeNs = (int64_t)(expTimeMs * 1000000.0);
+ 
+         // expTime == 0 means not to use manual exposure time.
+         if ((0 <= expTimeNs) &&

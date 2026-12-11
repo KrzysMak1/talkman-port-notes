@@ -1,0 +1,13 @@
+# Aparat Lumia950 — dokładny czas ekspozycji w oryginalnym AWB i AF
+
+Na telefonie działa globalna korekta danych wejściowych oryginalnego algorytmu balansu bieli obu aparatów oraz oryginalnego pojedynczego autofocusu tylnego aparatu. Czas integracji jest obliczany z rzeczywistego zegara aktywnego trybu matrycy i liczby linii pasującej do ostatniego programu rejestrów. Nie klasyfikujemy trybu według samego rozmiaru zdjęcia. Odczyt natywnego AEC jest przezroczysty i nie zmienia decyzji jego regulatora ekspozycji.
+
+Usunięto także gubienie rzeczywistego wzmocnienia analogowego w AF po200ms stałej ekspozycji: świeży kontekst AEC, ta sama liczba linii i żądanie wzmocnienia oraz bieżąca sesja matrycy potwierdzają nadal obowiązujący program. Nie zmieniamy jego znacznika czasu i nie przedstawiamy go jako potwierdzenia I2C ani dokładnego przypisania do klatki.
+
+Potwierdzone rzeczywiste wartości w podglądzie: tył6625linii*6024/600MHz=66515µs zamiast natywnego66667µs; przód3026*2750/124.8MHz=66679µs. Osiem rzeczywistych zestawów BG/BHIST, czasu oraz wzmocnień zostało odtworzonych w natywnym kodzie ARM i oryginalnym kodzie Windows z identycznymi bajtami wyniku AWB. Oryginalne NVM obu matryc pozostają bez zmian.
+
+Osobne testy obejmują oba publiczne API aparatu, ponawiany AF/obszary ostrości, powrót z ręcznego ustawiania, ręczną ekspozycję, presety i blokadę balansu bieli oraz JPEG4992x3744/2592x1944 dekodowany wyłącznie w pamięci. Rzeczywiste publiczne mapy LSC po884liczby float na aparat są porównywane z oryginalnym kodem Windows. Szczegółowe wyniki znajdują się w evidence oraz phone-state.json; rozstrzyga ich status, nie sam powyższy opis.
+
+Nie osiągnięto pełnego1:1 całego aparatu. Oryginalny regulator automatycznej ekspozycji nadal nie steruje matrycą; jego wcześniejsze próby używają jawnych programowych ograniczeń i nie są przedstawiane jako gotowy regulator. Nie potwierdzono pełnej równoważności ciągłego AF, lampy, przetwarzania tonalnego/odszumiania/wyostrzania ani dokładnej kolejności klatek. Porównawcza próba optyczna z Windowsem nie była wykonywana. Dla tylnej długiej ekspozycji powyżej65515linii pozostaje poprzednia ścieżka czasu, ponieważ snapshotv1 nie zawiera rzeczywistego zaokrąglenia sprzętowego przesunięcia integracji. Nie podstawiamy w tym miejscu przybliżenia jako dokładnego pomiaru.
+
+Zmieniono trzy pliki bibliotek aparatu. Nie flashowano partycji; nie zmieniono danych użytkownika, systemu, rozruchu ani oryginalnej kalibracji NVM. Zbudowano i sprawdzono zgodny obraz vendor do zachowania i późniejszej instalacji. Poprzednie trzy biblioteki znajdują się w rollback.

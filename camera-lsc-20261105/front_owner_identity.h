@@ -1,0 +1,4 @@
+#define FRONT_DCC_SIZE 1388471u
+#define FRONT_DCC_FNV 0x5ff5ae0du
+#define FRONT_NVM_SIZE 1780u
+#define FRONT_NVM_FNV 0xa051134au
