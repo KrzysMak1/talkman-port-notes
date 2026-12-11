@@ -1,0 +1,11 @@
+# Sprawdzony stan — 7 listopada 2026
+
+Na Lumii działają globalnie oryginalny AUTO balans bieli oraz oryginalne obliczenia nastaw światła dziennego, pochmurnego, żarowego i jarzeniowego, dla tylnego i przedniego aparatu. Używane są istniejące oryginalne DCC i kalibracja tego egzemplarza. Nie zmieniano NVM, rozruchu, danych użytkownika ani innych funkcji ROM-u.
+
+Wynik: 528 pełnych odpowiedzi AWB (69 696 bajtów) zgodnych bajt w bajt z niezależnym wykonaniem oryginalnego sterownika: 448 próbek z przytrzymaniem i przełączaniem trybów oraz 80 prób potwierdzających niezmieniony AUTO. Odrzucane są błędne żądania; reset odtwarza wyniki bez narastania liczby alokacji. Osobny proces testowy potwierdził 8 wyników i analiz oryginalnego AEC — 2496 identycznych bajtów. AEC używa jawnych ograniczeń testowych i NIE steruje ekspozycją telefonu.
+
+Na rzeczywistym telefonie przeszło 19 prób: oba publiczne API, cztery nastawy obu aparatów, powrót do AUTO, blokada WB, tylny AF i rzeczywiste potwierdzenia obiektywu, ręczna ekspozycja, współdziałanie CCM/LSC oraz JPEG w pełnej rozdzielczości 4992x3744 i 2592x1944. JPEG-y wytworzono i zdekodowano tylko w RAM, bez zapisywania nowych fotografii. Publiczne parametry Camera2 porównano z rzeczywiście przekazanymi wynikami oryginalnego algorytmu, bez założenia stałych wartości nastaw.
+
+Czterominutowa obserwacja: bez zmiany uruchomienia telefonu ani procesów aparatu/AF/AWB. To ograniczona próba, nie gwarancja usunięcia wcześniej zgłaszanych samoczynnych restartów. Obraz vendor zbudowany i sprawdzony; nie flashowano partycji. Aktualizacja na telefonie obejmuje parę helper/worker AWB. Kopia poprzedniej pary i narzędzie powrotu są w rollback/.
+
+Pełne 1:1 całego aparatu z Windowsem nadal nie jest potwierdzone. Nie ukończono pełnego sterowania AEC, ciągłego AF i wszystkich ścieżek lampy/obrazu; pozostała zgodność czasowa rzeczywistych wejść oraz pełne odszumianie, wyostrzanie i krzywe tonalne. Camera2 nadal nie raportuje prawidłowo flagi AWB_LOCK, mimo rzeczywiście zamrożonych wzmocnień. OFF i warm-fluorescent nie są reklamowane przez bieżący HAL Camera2. Ręczny Kelvin pozostaje na ścieżce natywnej. Porównania optyczne z Windowsem użytkownik odłożył na koniec.

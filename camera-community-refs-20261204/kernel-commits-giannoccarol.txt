@@ -1,0 +1,38 @@
+# giannoccarol/android_kernel_mmo_msm8994 (lineage-23-cityman) vs Android4Lumia950:lineage-18.1-talkman — commity aparatu
+ahead=2357
+c5ac2b9bc6e 2026-05-31 BACKPORT, FROMGIT: crypto: arm/chacha20 - limit the preemption-disabled section
+578df992c9e 2026-10-24 docs: record cityman installed boot confirmation
+f8136c9cd03 2026-10-25 arm64: dts: cityman: enable the AP-side sensor I2C buses
+17cd4702f87 2026-10-25 msm: thermal: optionally keep polling every CPU sensor in interrupt mode
+290073f7443 2026-10-26 arm64: dts: cityman: describe the Lumia camera sensors
+59a8dd918c3 2026-10-26 msm: camera: sensor: log the sensor ID read at probe
+6597928cdb9 2026-10-26 msm: camera: sync camera_v2 with the angler oreo-m7 kernel
+18d96d67c88 2026-10-26 msm: camera: log the CSID and CSIPHY setup on cityman bring-up
+304a904fa82 2026-10-26 msm: camera: use the board CSI lane assignment on Cityman
+75b51e44942 2026-10-26 msm: camera: csid: log packet and error counters at release
+fc7003187dd 2026-10-26 msm: camera: initialize buffer compat state and assert the angler ABI
+8c3e0b58299 2026-10-26 arm64: dts: cityman: keep unvalidated camera devices unbound
+f8f162b9ad0 2026-10-26 tools: build the Android 13 camera kernel from a committed snapshot
+e3bfbcd8920 2026-10-26 tools: record the Android 13 camera baseline and verify the SMIA mode contract
+dbef37116b8 2026-10-26 Merge branch 'lineage-20-cityman' into lineage-20-cityman-camera
+037f8741269 2026-10-26 tools: record source sensor interoperability and mainline branch integration
+8b37c5d4e9b 2026-10-26 tools: document coordinated 24 MHz sensor profile testing
+61bba937b03 2026-10-26 Merge branch 'lineage-20-cityman-camera' into lineage-20-cityman
+4274627c429 2026-10-26 arm64: dts: cityman: enable the front camera node
+562893b35f5 2026-10-27 arm64: dts: cityman: enable the rear AF actuator node
+0faab55fca7 2026-10-27 msm: camera: actuator: apply init setting delays and errors
+25e64587f04 2026-10-28 netlink: Support capped acknowledgments
+ee7c7cc1db4 2026-10-30 ARM64: dts: cityman: let the camera focus actuator supply turn off
+9311db71173 2026-10-30 camera: actuator: fix the 204-byte cfg ABI and add ACTUATOR_VCM_BE for this lens
+d7b97f1bb5e 2026-10-30 Documentation: cityman: credit the rear lens actuator and ION work
+a44648b956e 2026-10-31 camera: flash: drive the Hill LED controller over CCI, with an off timeout and a heat budget
+b3338725837 2026-10-31 camera: flash: check the part ID before driving an I2C flash
+9332bd6100d 2026-10-31 arm64: dts: cityman: drive the rear flash through the Hill IC on CCI
+5b90b71471c 2026-11-06 arm64: dts: cityman: describe the iris camera on CSID3
+2cc04f52ec9 2026-11-06 msm: csiphy: make the combo-mode clock lane selectable for the iris bring-up
+3371a15e008 2026-11-06 arm64: dts: msm8994: gate PHY2 data to CSID3 for the iris camera
+3dda51bf0c5 2026-11-06 msm: csiphy: iris bring-up knobs from the Windows CSI driver (MISC1 bit 1, port B gate, lane CFG, register dump)
+cc8f2bd9f3d 2026-11-06 msm: csiphy: keep the clock table per PHY
+a611c177ca1 2026-11-06 leds: qpnp-flash: optional auto-off timer, used for the iris illuminator
+8bb449f28ca 2026-11-09 misc: uc120: reject PR_Swap for 30 s after a failed one
+3efa8fbada4 2026-11-23 cityman: name the sources of the UC120 and Hill drivers in their headers

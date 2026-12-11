@@ -1,0 +1,11 @@
+--- 
++++ 
+@@ -686,7 +686,7 @@
+     int32_t rc = -1;
+     int32_t value = 0;
+     if (parms != NULL) {
+-        rc = mm_camera_util_g_ctrl(my_obj->ctrl_fd, CAM_PRIV_PARM, &value);
++        rc = mm_camera_util_g_ctrl(my_obj->ctrl_fd, TALKMAN_CAM_PRIV_GET_PARM, &value);
+     }
+     pthread_mutex_unlock(&my_obj->cam_lock);
+     return rc;

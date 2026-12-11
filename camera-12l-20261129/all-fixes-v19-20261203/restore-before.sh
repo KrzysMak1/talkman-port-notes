@@ -1,0 +1,35 @@
+#!/system/bin/sh
+# Przywraca stan sprzed 3.12.2026 (wcześniej puste -> 0); potem restart qcamerasvr/cameraserver
+setprop debug.stagefright.talkmanavc 0
+setprop persist.camera.talkman.afframe 0
+setprop persist.camera.talkman.afhpf 0
+setprop persist.camera.talkman.afposture 0
+setprop persist.camera.talkman.afregions 0
+setprop persist.camera.talkman.afvideocaf 0
+setprop persist.camera.talkman.arc_inputs 0
+setprop persist.camera.talkman.ois 0
+setprop persist.camera.talkman.winasf 0
+setprop persist.camera.talkman.windowscaf 0
+setprop persist.camera.talkman.winflash 0
+setprop persist.camera.talkman.winfrontgain 0
+setprop persist.camera.talkman.wingainsplit 0
+setprop persist.camera.talkman.wingammaauto 0
+setprop persist.camera.talkman.winlscgain 0
+setprop persist.camera.talkman.winltm 0
+setprop persist.camera.talkman.winltmalgo 0
+setprop persist.camera.talkman.winois 0
+setprop persist.camera.talkman.winsat 0
+setprop persist.camera.talkman.winwnr 0
+setprop persist.debug.lumia.af_wait 0
+setprop persist.debug.lumia.arc_awbmode 0
+setprop persist.debug.lumia.arc_dng 0
+setprop persist.debug.lumia.arc_window 0
+setprop persist.debug.lumia.arc_zoom 0
+setprop persist.debug.lumia.autohdr_v2 0
+setprop persist.debug.lumia.face3a 0
+setprop persist.debug.lumia.flash_guard 0
+setprop persist.debug.lumia.fnf_order 0
+setprop persist.debug.lumia.hdr_artistic 0
+setprop persist.debug.lumia.hdrsel 0
+setprop persist.debug.lumia.llf 0
+setprop persist.debug.lumia.ui3 0

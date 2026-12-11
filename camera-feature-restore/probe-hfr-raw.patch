@@ -1,0 +1,259 @@
+--- a/src/org/lineageos/talkmancameraprobe/ProbeActivity.java
++++ b/src/org/lineageos/talkmancameraprobe/ProbeActivity.java
+@@ -5,7 +5,6 @@
+ import android.content.Intent;
+ import android.content.pm.PackageManager;
+ import android.graphics.BitmapFactory;
+-import android.graphics.ImageFormat;
+ import android.hardware.Camera;
+ import android.media.CamcorderProfile;
+ import android.media.MediaMetadataRetriever;
+@@ -22,6 +21,8 @@
+ import android.widget.Button;
+ import android.widget.LinearLayout;
+ import android.widget.TextView;
++
++import org.json.JSONObject;
+ 
+ import java.io.File;
+ import java.io.FileInputStream;
+@@ -62,6 +63,10 @@
+     private long autoDelayMs = 1500;
+     private long recordDurationMs = 5000;
+     private int videoQuality = CamcorderProfile.QUALITY_1080P;
++    private int videoFps = 30;
++    private String captureFormat = "jpeg";
++    private String captureParameters = "";
++    private String captureRawSize = "";
+     private String videoProfileName = "1080p";
+     private Intent settings = new Intent();
+     private int intentGeneration;
+@@ -159,10 +164,21 @@
+                 else if ("2160p".equals(videoProfileName)) videoQuality = CamcorderProfile.QUALITY_2160P;
+                 else if ("720p".equals(videoProfileName)) videoQuality = CamcorderProfile.QUALITY_720P;
+                 else throw new IllegalArgumentException("video_profile must be 720p,1080p,2160p");
++                videoFps = (int)number(request, "video_fps", 30);
++                if (videoFps != 30 && videoFps != 120) {
++                    throw new IllegalArgumentException("video_fps must be 30 or 120");
++                }
++                if (videoFps == 120) {
++                    if (!"720p".equals(videoProfileName) || recordAudio) {
++                        throw new IllegalArgumentException("120fps requires video_profile=720p and explicit record_audio=false");
++                    }
++                    videoQuality = CamcorderProfile.QUALITY_HIGH_SPEED_720P;
++                }
+                 Log.i(TAG, "INTENT generation=" + intentGeneration + " auto_capture=" + autoRequested
+                         + " auto_record=" + autoRecordRequested + " delay_ms=" + autoDelayMs
+                         + " video_profile=" + videoProfileName + " duration_ms=" + recordDurationMs
+-                        + " audio=" + recordAudio + " extras=" + request.getExtras());
++                        + " audio=" + recordAudio + " video_fps=" + videoFps
++                        + " extras=" + request.getExtras());
+             } catch (RuntimeException e) {
+                 intentValid = false;
+                 autoRequested = false;
+@@ -277,10 +293,17 @@
+         Camera.Size preview = chooseSize(p.getSupportedPreviewSizes(), 640, 480, 1280, 720);
+         p.setPictureSize(picture.width, picture.height);
+         p.setPreviewSize(preview.width, preview.height);
+-        p.setPictureFormat(ImageFormat.JPEG);
++        String format = text(settings, "picture_format", "jpeg");
++        if (!"jpeg".equals(format) && (!format.startsWith("bayer-")
++                || !containsCsv(p.get("picture-format-values"), format))) {
++            throw new IllegalArgumentException("Unsupported declared Bayer format: " + format);
++        }
++        p.set("picture-format", format);
+         p.setJpegQuality(90);
+         p.setJpegThumbnailSize(0, 0);
+         p.setRecordingHint(false);
++        p.set("video-hfr", "off");
++        p.set("video-hsr", "off");
+         p.setSceneMode(text(settings, "scene_mode", Camera.Parameters.SCENE_MODE_AUTO));
+         p.set("zsl", text(settings, "zsl", "off"));
+         p.set("auto-hdr-enable", "disable");
+@@ -388,22 +411,28 @@
+         capturing = true;
+         captureStarted = SystemClock.elapsedRealtime();
+         show("Robienie zdjęcia testowego…");
+-        logParameters("CAPTURE_" + id, camera.getParameters());
++        Camera.Parameters capture = camera.getParameters();
++        captureFormat = capture.get("picture-format");
++        captureParameters = capture.flatten();
++        captureRawSize = capture.get("raw-size");
++        logParameters("CAPTURE_" + id, capture);
+         Log.i(TAG, "TAKE_PICTURE E id=" + id + " reason=" + reason);
+         try {
+             camera.takePicture(
+                     () -> Log.i(TAG, "SHUTTER id=" + id + elapsed()),
+-                    (data, source) -> Log.i(TAG, "RAW id=" + id + " bytes="
+-                            + (data == null ? -1 : data.length) + elapsed()),
++                    (data, source) -> onRawCallback(id, data),
+                     (data, source) -> Log.i(TAG, "POSTVIEW id=" + id + " bytes="
+                             + (data == null ? -1 : data.length) + elapsed()),
+-                    (data, source) -> onJpeg(id, data));
++                    (data, source) -> {
++                        if ("jpeg".equals(captureFormat)) onJpeg(id, data);
++                        else onRawCompressedCallback(id, data);
++                    });
+             previewRunning = false;
+             Log.i(TAG, "TAKE_PICTURE X id=" + id + elapsed());
+             worker.postDelayed(() -> {
+                 if (capturing && captureId == id) {
+-                    Log.e(TAG, "JPEG_TIMEOUT id=" + id + elapsed());
+-                    show("Brak odpowiedzi JPEG po 20 s. Możesz wznowić podgląd.");
++                    Log.e(TAG, "CAPTURE_TIMEOUT id=" + id + " format=" + captureFormat + elapsed());
++                    show("Brak końcowego callbacka po 20 s. Możesz wznowić podgląd.");
+                 }
+             }, 20000);
+         } catch (RuntimeException e) {
+@@ -454,6 +483,71 @@
+         catch (RuntimeException e) { Log.e(TAG, "PREVIEW_RESTART failed", e); }
+     }
+ 
++    private static boolean containsCsv(String values, String target) {
++        if (values == null) return false;
++        for (String value : values.split(",")) if (target.equals(value.trim())) return true;
++        return false;
++    }
++
++    private void onRawCallback(int id, byte[] data) {
++        Log.i(TAG, "RAW_CALLBACK id=" + id + " bytes=" + (data == null ? -1 : data.length)
++                + " requested_format=" + captureFormat + elapsed());
++        // The ordinary JPEG path may also send a raw/postview callback. Do not label it
++        // a sensor RAW unless a declared Bayer picture format was explicitly requested.
++        if (id == captureId && camera != null && captureFormat.startsWith("bayer-")
++                && data != null && data.length > 0) saveRaw(id, "raw_callback", data);
++    }
++
++    private void onRawCompressedCallback(int id, byte[] data) {
++        Log.i(TAG, "RAW_COMPRESSED_CALLBACK id=" + id + " bytes="
++                + (data == null ? -1 : data.length) + elapsed());
++        if (id != captureId || camera == null) {
++            Log.w(TAG, "STALE_RAW_COMPRESSED ignored id=" + id);
++            return;
++        }
++        if (data != null && data.length > 0) saveRaw(id, "compressed_callback", data);
++        else Log.e(TAG, "RAW_COMPRESSED_EMPTY id=" + id);
++        capturing = false;
++        try { startPreview(); }
++        catch (RuntimeException e) { Log.e(TAG, "RAW_PREVIEW_RESTART failed", e); }
++    }
++
++    private void saveRaw(int id, String callback, byte[] data) {
++        try {
++            File directory = new File(outputDirectory(Environment.DIRECTORY_PICTURES), "Raw");
++            if (!directory.isDirectory() && !directory.mkdirs()) {
++                throw new IllegalStateException("Raw directory unavailable");
++            }
++            File file = new File(directory, "probe-" + stamp() + "-" + id + "-" + callback + ".raw");
++            try (FileOutputStream stream = new FileOutputStream(file)) {
++                stream.write(data);
++                stream.getFD().sync();
++            }
++            JSONObject metadata = new JSONObject();
++            metadata.put("capture_id", id);
++            metadata.put("callback", callback);
++            metadata.put("picture_format_accepted", captureFormat);
++            metadata.put("raw_size_reported_by_hal", captureRawSize);
++            metadata.put("bytes", file.length());
++            metadata.put("sha256", sha256(file));
++            metadata.put("capture_elapsed_ms", SystemClock.elapsedRealtime() - captureStarted);
++            metadata.put("camera_parameters", captureParameters);
++            metadata.put("validation", "raw_callback_bytes_only; stride, CFA, active crop and calibration require independent verification; not DNG");
++            File sidecar = new File(file.getAbsolutePath() + ".json");
++            try (FileOutputStream stream = new FileOutputStream(sidecar)) {
++                stream.write(metadata.toString(2).getBytes("UTF-8"));
++                stream.getFD().sync();
++            }
++            Log.i(TAG, "RAW_SAVED id=" + id + " callback=" + callback + " path=" + file
++                    + " bytes=" + file.length() + " raw_size=" + captureRawSize
++                    + " format=" + captureFormat + " sha256=" + metadata.getString("sha256")
++                    + " metadata=" + sidecar + " validation=raw_bytes_only_not_dng");
++            show("Zapisano surowe dane " + captureFormat + " (nie DNG)\n" + file);
++        } catch (Exception e) {
++            Log.e(TAG, "RAW_SAVE failed id=" + id + " callback=" + callback, e);
++        }
++    }
++
+     private void startRecording(String reason) {
+         if (camera == null || !previewRunning || !firstFrame || capturing || recorder != null) {
+             Log.w(TAG, "RECORD ignored reason=" + reason + " preview=" + previewRunning
+@@ -473,6 +567,10 @@
+                 throw new IllegalArgumentException("Camcorder profile unavailable: " + videoProfileName);
+             }
+             CamcorderProfile profile = CamcorderProfile.get(0, videoQuality);
++            if (videoFps == 120 && (profile.videoFrameRate != 120
++                    || profile.videoFrameWidth != 1280 || profile.videoFrameHeight != 720)) {
++                throw new IllegalArgumentException("Advertised high speed profile is not 1280x720@120");
++            }
+             if (profile.fileFormat != MediaRecorder.OutputFormat.MPEG_4) {
+                 throw new IllegalArgumentException("Requested profile is not MPEG4: " + profile.fileFormat);
+             }
+@@ -490,15 +588,25 @@
+             previewRunning = false;
+             firstFrame = false;
+             Camera.Parameters p = camera.getParameters();
++            if (videoFps == 120 && (!containsCsv(p.get("video-hfr-values"), "120")
++                    || !containsCsv(p.get("hfr-size-values"), "1280x720"))) {
++                throw new IllegalArgumentException("HAL does not advertise 1280x720@120");
++            }
+             p.setRecordingHint(true);
+             p.set("video-size", profile.videoFrameWidth + "x" + profile.videoFrameHeight);
+-            p.set("video-hfr", "off");
++            p.set("video-hfr", videoFps == 120 ? "120" : "off");
+             p.set("video-hsr", "off");
+-            Camera.Size preview = chooseSize(p.getSupportedPreviewSizes(), 1920, 1080, 1280, 720);
++            Camera.Size preview = videoFps == 120
++                    ? exactSize(p.getSupportedPreviewSizes(), 1280, 720)
++                    : chooseSize(p.getSupportedPreviewSizes(), 1920, 1080, 1280, 720);
+             p.setPreviewSize(preview.width, preview.height);
+             logParameters("VIDEO_REQUESTED_" + id, p);
+             camera.setParameters(p);
+-            logParameters("VIDEO_ACCEPTED_" + id, camera.getParameters());
++            Camera.Parameters acceptedVideo = camera.getParameters();
++            logParameters("VIDEO_ACCEPTED_" + id, acceptedVideo);
++            if (videoFps == 120 && !"120".equals(acceptedVideo.get("video-hfr"))) {
++                throw new IllegalStateException("HAL did not accept video-hfr=120");
++            }
+             camera.setPreviewDisplay(holder);
+             camera.startPreview();
+             camera.unlock();
+@@ -527,6 +635,14 @@
+                 recorder.setVideoSize(profile.videoFrameWidth, profile.videoFrameHeight);
+                 recorder.setVideoEncodingBitRate(profile.videoBitRate);
+                 recorder.setVideoEncoder(profile.videoCodec);
++            }
++            if (videoFps == 120) {
++                // Request actual sensor acquisition and encoder output at the SAME rate.
++                // This does not implement slow-motion playback or rewrite timestamps.
++                recorder.setCaptureRate(120.0);
++                recorder.setVideoFrameRate(120);
++                Log.i(TAG, "HFR_REQUEST id=" + id + " capture_rate=120 output_fps=120"
++                        + " audio=false validation=requires_independent_frame_count_and_timestamps");
+             }
+             Camera.CameraInfo info = new Camera.CameraInfo();
+             Camera.getCameraInfo(0, info);
+--- a/README.md
++++ b/README.md
+@@ -64,3 +64,22 @@
+ MP4: app-private external Movies, zwykle `/sdcard/Android/data/org.lineageos.talkmancameraprobe/files/Movies/`. Log: ścieżka, bajty, czas i rozmiar z MediaMetadataRetriever, obecność audio/video i SHA256. `VIDEO_SAVED validation=container_metadata_only` oznacza odczyt kontenera, **nie pełne dekodowanie ani dowód rzeczywistych30fps, dźwięku lub ruchu**. Operator powinien skopiować wyłącznie nowy plik testowy, wykonać pełny decode i ocenić klatki/audio. Po błędzie stop plik pozostaje jako VIDEO_INCOMPLETE do diagnostyki.
+ 
+ Źródła tej wersji przygotowano bez kompilacji, instalacji i ADB; rzeczywiste próby wykonuje root.
++
++
++## Oddzielny etap: Bayer RAW i rzeczywiste 720p120
++
++Extra `picture_format` ma domyślną wartość `jpeg`. Można jawnie podać wyłącznie deklarowany przez HAL `bayer-*`, np.`bayer-mipi-10rggb`. Przykład jest żądaniem formatu, **nie potwierdzeniem rzeczywistego CFA tej matrycy**. Sprawdź deklarację i układ sensora przed interpretacją kolorów.
++
++```sh
++adb shell am start -n org.lineageos.talkmancameraprobe/.ProbeActivity --ez auto_capture true --es picture_format bayer-mipi-10rggb --es zsl off
++```
++
++Dla Bayer oba callbacki mogą dostarczyć ten sam bufor: RAW callback oraz COMPRESSED callback (mimo nazwy nie musi zawierać JPEG). Każdy niepusty zostaje osobno zapisany do Pictures/Raw jako `.raw` z JSON zawierającym callback, zaakceptowany format, `raw-size`, parametry, liczbę bajtów i SHA. JPEG-owy RAW callback bez jawnego żądania Bayer jest tylko logowany. Zapis **nie tworzy DNG**, nie zgaduje stride/CFA/aktywnego cropu/black level/color matrix. Podgląd wraca po końcowym callbacku compressed; jeśli przyjdzie tylko pierwszy, pozostaje czytelny timeout diagnostyczny.
++
++Extra `video_fps=120` jest dopuszczone wyłącznie z `video_profile=720p` i jawnym `record_audio=false`. Wymagane są: reklamowany przez HAL tryb120 i rozmiar1280×720, rzeczywisty CamcorderProfile QUALITY_HIGH_SPEED_720P dokładnie1280×720@120 i przyjęcie `video-hfr=120`. Nie ma fallbacku do30fps. Capture-rate i encoder outputFPS są oba120; aplikacja nie zmienia nagrania30fps w pozorne120fps i nie obiecuje skuteczności na podstawie samej konfiguracji. Zapis jest realtime120fps, do późniejszej oceny/zwolnienia, bez sztucznej zmiany długości filmu.
++
++```sh
++adb shell am start -n org.lineageos.talkmancameraprobe/.ProbeActivity --ez auto_record true --es video_profile 720p --ei video_fps 120 --ez record_audio false --el record_duration_ms 5000
++```
++
++Po nagraniu operator musi porównać czas rzeczywistej rejestracji z PTS i liczbą **różnych** klatek. Samo120fps w ffprobe lub VIDEO_SAVED nie wystarcza. Ten etap nie gwarantuje implementacji Windowsowego edytora slow-motion ani obsługi audio w120fps.
