@@ -1,0 +1,20 @@
+assert(getprop("ro.product.device") == "talkman" || getprop("ro.build.product") == "talkman" || (getprop("ro.product.device") == "bullhead" && getprop("ro.build.product") == "bullhead" && getprop("ro.product.model") == "Lumia 950") || abort("E3004: This package requires talkman or the Lumia 950 bullhead recovery port."););
+assert(read_file("/sys/class/block/mmcblk0p53/size") == "6291456\n" && read_file("/sys/class/block/mmcblk0p52/size") == "532480\n" && read_file("/sys/class/block/mmcblk0p37/size") == "69632\n" || abort("E3005: Unexpected Lumia 950 partition sizes; refusing all writes."););
+ui_print("Target: Microsoft/talkman/talkman:11/RQ3A.211001.001/1:user/release-keys");
+package_extract_dir("install", "/tmp/install");
+set_metadata_recursive("/tmp/install", "uid", 0, "gid", 0, "dmode", 0755, "fmode", 0644);
+set_metadata_recursive("/tmp/install/bin", "uid", 0, "gid", 0, "dmode", 0755, "fmode", 0755);
+run_program("/tmp/install/bin/backuptool.sh", "backup", "/dev/block/platform/soc.0/f9824900.sdhci/by-name/system", "ext4");
+ui_print("Patching system image unconditionally...");
+show_progress(0.800000, 0);
+block_image_update("/dev/block/platform/soc.0/f9824900.sdhci/by-name/system", package_extract_file("system.transfer.list"), "system.new.dat.br", "system.patch.dat") ||
+  abort("E1001: Failed to update system image.");
+ui_print("Patching vendor image unconditionally...");
+show_progress(0.100000, 0);
+block_image_update("/dev/block/platform/soc.0/f9824900.sdhci/by-name/vendor", package_extract_file("vendor.transfer.list"), "vendor.new.dat.br", "vendor.patch.dat") ||
+  abort("E2001: Failed to update vendor image.");
+show_progress(0.020000, 10);
+run_program("/tmp/install/bin/backuptool.sh", "restore", "/dev/block/platform/soc.0/f9824900.sdhci/by-name/system", "ext4");
+package_extract_file("boot.img", "/dev/block/platform/soc.0/f9824900.sdhci/by-name/boot");
+show_progress(0.100000, 10);
+set_progress(1.000000);
