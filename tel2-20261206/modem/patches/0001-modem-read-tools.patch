@@ -1,0 +1,830 @@
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/protocol.h b/android-19/device/msft/talkman/telephony/modem-diagnostics/protocol.h
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/protocol.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef TALKMAN_MODEM_PROTOCOL_H
++#define TALKMAN_MODEM_PROTOCOL_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum { DMS = 0x02, PDC = 0x24 };
++enum { DMS_CAPABILITIES = 0x20, PDC_SELECTED = 0x22, PDC_LIST = 0x24 };
++
++#define QMI_READ_ALLOWED(service, message) \
++    (((service) == DMS && (message) == DMS_CAPABILITIES) || \
++     ((service) == PDC && ((message) == PDC_SELECTED || (message) == PDC_LIST)))
++
++struct qmi_fields {
++    const uint8_t *value[256];
++    uint16_t size[256];
++};
++
++bool qmi_read_allowed(unsigned service, unsigned id);
++int qmi_request(unsigned service, unsigned id, unsigned type, int subscription,
++                uint32_t token, uint8_t out[static 32]);
++bool qmi_parse(const uint8_t *data, size_t size, struct qmi_fields *fields);
++uint32_t qmi_le32(const uint8_t *bytes);
++int qmi_ack(const struct qmi_fields *fields);
++bool qmi_token_matches(const struct qmi_fields *fields, uint32_t token);
++int qmi_decode_selected(const struct qmi_fields *fields, uint32_t token);
++int qmi_decode_list(const struct qmi_fields *fields, uint32_t token, unsigned type);
++int qmi_decode_caps(const struct qmi_fields *fields);
++#endif
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/protocol.c b/android-19/device/msft/talkman/telephony/modem-diagnostics/protocol.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/protocol.c
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "protocol.h"
++#include <openssl/sha.h>
++#include <stdio.h>
++#include <string.h>
++
++_Static_assert(!QMI_READ_ALLOWED(PDC, 0x23), "PDC SET_SELECTED forbidden");
++_Static_assert(!QMI_READ_ALLOWED(PDC, 0x25), "PDC DELETE forbidden");
++_Static_assert(!QMI_READ_ALLOWED(PDC, 0x26), "PDC LOAD forbidden");
++_Static_assert(!QMI_READ_ALLOWED(PDC, 0x27), "PDC ACTIVATE forbidden");
++
++bool qmi_read_allowed(unsigned service, unsigned id)
++{
++    return QMI_READ_ALLOWED(service, id);
++}
++
++static uint16_t le16(const uint8_t *bytes)
++{
++    return (uint16_t)(bytes[0] | (bytes[1] << 8));
++}
++
++uint32_t qmi_le32(const uint8_t *bytes)
++{
++    return (uint32_t)le16(bytes) | ((uint32_t)le16(bytes + 2) << 16);
++}
++
++static void tlv32(uint8_t *out, uint8_t tag, uint32_t value)
++{
++    out[0] = tag;
++    out[1] = 4;
++    out[2] = 0;
++    for (unsigned i = 0; i < 4; ++i)
++        out[3 + i] = (uint8_t)(value >> (i * 8));
++}
++
++int qmi_request(unsigned service, unsigned id, unsigned type, int subscription,
++                uint32_t token, uint8_t out[static 32])
++{
++    if (!qmi_read_allowed(service, id))
++        return -1;
++    if (service == DMS)
++        return type == 0 && subscription == -1 && token == 0 ? 0 : -1;
++    if (type > 1 || subscription < -1 || subscription > 1 || token == 0)
++        return -1;
++    if (id == PDC_LIST) {
++        if (subscription != -1)
++            return -1;
++        tlv32(out, 0x10, token);
++        tlv32(out + 7, 0x11, type);
++        return 14;
++    }
++    tlv32(out, 0x01, type);
++    tlv32(out + 7, 0x10, token);
++    if (subscription == -1)
++        return 14;
++    if (type != 1)
++        return -1;
++    tlv32(out + 14, 0x11, (uint32_t)subscription);
++    return 21;
++}
++
++bool qmi_parse(const uint8_t *data, size_t size, struct qmi_fields *fields)
++{
++    memset(fields, 0, sizeof(*fields));
++    while (size) {
++        if (size < 3)
++            return false;
++        uint8_t tag = data[0];
++        uint16_t len = le16(data + 1);
++        if (len > size - 3 || fields->value[tag])
++            return false;
++        fields->value[tag] = data + 3;
++        fields->size[tag] = len;
++        size -= (size_t)len + 3;
++        data += (size_t)len + 3;
++    }
++    return true;
++}
++
++int qmi_ack(const struct qmi_fields *fields)
++{
++    if (fields->size[2] != 4)
++        return -1;
++    const uint8_t *result = fields->value[2];
++    uint16_t error = le16(result + 2);
++    return le16(result) == 0 ? (error == 0 ? 0 : -1) : (error ? error : -1);
++}
++
++bool qmi_token_matches(const struct qmi_fields *fields, uint32_t token)
++{
++    return fields->size[0x10] == 4 && qmi_le32(fields->value[0x10]) == token;
++}
++
++static int pdc_status(const struct qmi_fields *fields, uint32_t token)
++{
++    if (fields->size[1] != 2 || !qmi_token_matches(fields, token))
++        return -1;
++    return le16(fields->value[1]);
++}
++
++static void print_id(const char *label, const uint8_t *bytes, size_t size)
++{
++    uint8_t digest[SHA256_DIGEST_LENGTH];
++    SHA256(bytes, size, digest);
++    printf("  %s len=%zu sha256=", label, size);
++    for (size_t i = 0; i < sizeof(digest); ++i)
++        printf("%02x", digest[i]);
++    putchar('\n');
++}
++
++int qmi_decode_selected(const struct qmi_fields *fields, uint32_t token)
++{
++    int status = pdc_status(fields, token);
++    if (status)
++        return status;
++    const char *names[] = {"active", "pending"};
++    for (unsigned i = 0; i < 2; ++i) {
++        unsigned tag = 0x11 + i;
++        size_t len = fields->size[tag];
++        const uint8_t *value = fields->value[tag];
++        if (!value) {
++            printf("  %s absent_tlv\n", names[i]);
++            continue;
++        }
++        if (len < 1 || value[0] > 124 || (size_t)value[0] != len - 1)
++            return -1;
++        print_id(names[i], value + 1, len - 1);
++    }
++    return 0;
++}
++
++int qmi_decode_list(const struct qmi_fields *fields, uint32_t token, unsigned type)
++{
++    int status = pdc_status(fields, token);
++    if (status)
++        return status;
++    size_t len = fields->size[0x11];
++    const uint8_t *value = fields->value[0x11];
++    if (len < 1 || value[0] > 25)
++        return -1;
++    unsigned count = *value++;
++    --len;
++    printf("  list_count=%u\n", count);
++    for (unsigned i = 0; i < count; ++i) {
++        if (len < 5 || qmi_le32(value) != type || value[4] > 124 || value[4] > len - 5)
++            return -1;
++        size_t id_len = value[4];
++        print_id("config", value + 5, id_len);
++        len -= 5 + id_len;
++        value += 5 + id_len;
++    }
++    return len ? -1 : 0;
++}
++
++int qmi_decode_caps(const struct qmi_fields *fields)
++{
++    size_t len = fields->size[1];
++    const uint8_t *value = fields->value[1];
++    if (len < 11 || (size_t)value[10] != len - 11)
++        return -1;
++    printf("  max_tx_bps=%u max_rx_bps=%u data_capability=%u sim_capability=%u rat_ids=",
++           qmi_le32(value), qmi_le32(value + 4), value[8], value[9]);
++    for (size_t i = 11; i < len; ++i)
++        printf("%s%u", i == 11 ? "" : ",", value[i]);
++    putchar('\n');
++    return 0;
++}
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/talkman-modem-read.c b/android-19/device/msft/talkman/telephony/modem-diagnostics/talkman-modem-read.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/talkman-modem-read.c
+@@ -0,0 +1,215 @@
++// SPDX-License-Identifier: Apache-2.0
++#define _POSIX_C_SOURCE 200809L
++#include <errno.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "qmi_cci.h"
++#include "protocol.h"
++
++// Legacy export names in the vendor libraries. Signatures match qmi_cci.h.
++extern qmi_idl_service_object_type pdc_get_service_object_internal_v01(int, int, int);
++extern qmi_idl_service_object_type dms_get_service_object_internal_v01(int, int, int);
++extern qmi_cci_error_type qmi_client_get_service_list(qmi_idl_service_object_type,
++        qmi_service_info *, unsigned *, unsigned *);
++extern qmi_cci_error_type qmi_client_get_service_instance(qmi_idl_service_object_type,
++        qmi_service_instance, qmi_service_info *);
++extern qmi_cci_error_type qmi_client_init(qmi_service_info *, qmi_idl_service_object_type,
++        qmi_client_ind_cb, void *, qmi_client_os_params *, qmi_client_type *);
++extern qmi_cci_error_type qmi_client_release(qmi_client_type);
++extern qmi_cci_error_type qmi_client_send_raw_msg_sync(qmi_client_type, unsigned,
++        const void *, unsigned, void *, unsigned, unsigned *, unsigned);
++
++static struct {
++    pthread_mutex_t lock;
++    pthread_cond_t ready;
++    unsigned message;
++    uint32_t token;
++    unsigned length;
++    uint8_t bytes[4096];
++} indication = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++static void receive_indication(qmi_client_type client, unsigned message, void *bytes,
++                               unsigned length, void *cookie)
++{
++    (void)client;
++    (void)cookie;
++    if ((message != PDC_SELECTED && message != PDC_LIST) ||
++        length == 0 || length > sizeof(indication.bytes))
++        return;
++    struct qmi_fields fields;
++    if (!qmi_parse(bytes, length, &fields))
++        return;
++    pthread_mutex_lock(&indication.lock);
++    if (indication.message == message && indication.length == 0 &&
++        qmi_token_matches(&fields, indication.token)) {
++        memcpy(indication.bytes, bytes, length);
++        indication.length = length;
++        pthread_cond_signal(&indication.ready);
++    }
++    pthread_mutex_unlock(&indication.lock);
++}
++
++static int read_query(qmi_client_type client, unsigned service, unsigned message,
++                      unsigned type, int sub, uint32_t token)
++{
++    uint8_t request[32] = {0};
++    uint8_t response[4096];
++    unsigned length = 0;
++    int request_size = qmi_request(service, message, type, sub, token, request);
++    if (request_size < 0)
++        return 1;
++    printf("%s msg=0x%02x type=%u sub=%d\n",
++           service == PDC ? "PDC" : "DMS", message, type, sub);
++    if (service == PDC) {
++        pthread_mutex_lock(&indication.lock);
++        indication.message = message;
++        indication.length = 0;
++        indication.token = token;
++        pthread_mutex_unlock(&indication.lock);
++    }
++
++    // Sole transmit call. qmi_request checks the service/message pair and builds
++    // all TLVs from fixed types. No caller-supplied payload can reach QCCI.
++    int rc = qmi_client_send_raw_msg_sync(client, message, request, (unsigned)request_size,
++                                         response, sizeof(response), &length, 3500);
++    if (rc) {
++        printf("  transport_rc=%d\n", rc);
++        return 1;
++    }
++    struct qmi_fields fields;
++    if (length > sizeof(response) || !qmi_parse(response, length, &fields)) {
++        puts("  malformed_ack");
++        return 1;
++    }
++    rc = qmi_ack(&fields);
++    printf("  ack=%d\n", rc);
++    if (rc != 0)
++        return 1;
++    if (service == DMS) {
++        rc = qmi_decode_caps(&fields);
++        if (rc)
++            puts("  malformed_capabilities");
++        return rc != 0;
++    }
++
++    struct timespec deadline;
++    if (clock_gettime(CLOCK_MONOTONIC, &deadline))
++        return 1;
++    deadline.tv_sec += 5;
++    pthread_mutex_lock(&indication.lock);
++    rc = 0;
++    while (!indication.length && rc == 0)
++        rc = pthread_cond_timedwait(&indication.ready, &indication.lock, &deadline);
++    length = indication.length;
++    memcpy(response, indication.bytes, length);
++    indication.message = 0;
++    pthread_mutex_unlock(&indication.lock);
++    if (!length) {
++        printf("  no_matching_indication wait_rc=%d\n", rc);
++        return 1;
++    }
++    if (!qmi_parse(response, length, &fields))
++        return 1;
++    rc = message == PDC_SELECTED ? qmi_decode_selected(&fields, token)
++                                 : qmi_decode_list(&fields, token, type);
++    printf("  indication=%d\n", rc);
++    return rc != 0;
++}
++
++static qmi_client_type connect_service(const char *name, qmi_idl_service_object_type obj,
++                                       int instance, qmi_client_ind_cb callback)
++{
++    if (!obj) {
++        printf("%s idl_unavailable\n", name);
++        return NULL;
++    }
++    qmi_service_info info;
++    unsigned count = 1, total = 0;
++    int rc;
++    if (instance == -1) {
++        rc = qmi_client_get_service_list(obj, &info, &count, &total);
++        if (rc || count != 1 || total != 1) {
++            printf("%s discovery_rc=%d count=%u total=%u\n", name, rc, count, total);
++            return NULL;
++        }
++    } else {
++        rc = qmi_client_get_service_instance(obj, (qmi_service_instance)instance, &info);
++        if (rc) {
++            printf("%s instance=%d discovery_rc=%d\n", name, instance, rc);
++            return NULL;
++        }
++    }
++    qmi_client_type client = NULL;
++    rc = qmi_client_init(&info, obj, callback, NULL, NULL, &client);
++    printf("%s instance_arg=%d init_rc=%d\n", name, instance, rc);
++    return rc == 0 ? client : NULL;
++}
++
++static int pdc_read(int instance, bool dsds)
++{
++    qmi_client_type pdc = connect_service("PDC",
++            pdc_get_service_object_internal_v01(1, 0x08, 6), instance, receive_indication);
++    if (!pdc)
++        return 1;
++    int failed = read_query(pdc, PDC, PDC_SELECTED, 0, -1, 1);
++    failed |= read_query(pdc, PDC, PDC_SELECTED, 1, -1, 2);
++    failed |= read_query(pdc, PDC, PDC_SELECTED, 1, 0, 3);
++    if (dsds)
++        failed |= read_query(pdc, PDC, PDC_SELECTED, 1, 1, 4);
++    failed |= read_query(pdc, PDC, PDC_LIST, 0, -1, 5);
++    failed |= read_query(pdc, PDC, PDC_LIST, 1, -1, 6);
++    int rc = qmi_client_release(pdc);
++    printf("PDC release_rc=%d\n", rc);
++    return failed || rc;
++}
++
++int main(int argc, char **argv)
++{
++    bool dsds = false;
++    int instance = -1;
++    for (int i = 1; i < argc; ++i) {
++        if (!strcmp(argv[i], "--dsds") && !dsds) {
++            dsds = true;
++        } else if (!strcmp(argv[i], "--instance") && instance == -1 && i + 1 < argc) {
++            const char *arg = argv[++i];
++            char *end = NULL;
++            errno = 0;
++            long value = strtol(arg, &end, 10);
++            if (errno || arg == end || *end || value < 0 || value > 0xfffe)
++                goto usage;
++            instance = (int)value;
++        } else {
++            goto usage;
++        }
++    }
++
++    setvbuf(stdout, NULL, _IOLBF, 0);
++    pthread_condattr_t attr;
++    if (pthread_condattr_init(&attr))
++        return 2;
++    int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++    if (rc == 0)
++        rc = pthread_cond_init(&indication.ready, &attr);
++    pthread_condattr_destroy(&attr);
++    if (rc)
++        return 2;
++
++    qmi_client_type dms = connect_service("DMS",
++            dms_get_service_object_internal_v01(1, 0x2f, 6), instance, NULL);
++    int failed = 1;
++    if (dms) {
++        failed = read_query(dms, DMS, DMS_CAPABILITIES, 0, -1, 0);
++        rc = qmi_client_release(dms);
++        printf("DMS release_rc=%d\n", rc);
++        failed |= rc != 0;
++    }
++    return (failed | pdc_read(instance, dsds)) ? 1 : 0;
++
++usage:
++    fputs("Usage: talkman-modem-read [--dsds] [--instance ID]\n", stderr);
++    return 2;
++}
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_protocol.h b/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_protocol.h
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_protocol.h
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef TALKMAN_EFS_PROTOCOL_H
++#define TALKMAN_EFS_PROTOCOL_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum { EFS_OPEN = 2, EFS_CLOSE = 3, EFS_READ = 4, EFS_STAT = 15 };
++#define EFS_ALLOWED(sub, op) \
++    (((sub) == 19 || (sub) == 62) && \
++     ((op) == EFS_OPEN || (op) == EFS_CLOSE || (op) == EFS_READ || (op) == EFS_STAT))
++
++extern const char *const efs_paths[];
++bool efs_allowed(unsigned sub, unsigned operation);
++size_t efs_request(uint8_t packet[static 256], unsigned sub, unsigned operation,
++                   const char *path, uint32_t fd, uint32_t count, uint32_t offset);
++#endif
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_protocol.c b/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_protocol.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_protocol.c
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "efs_protocol.h"
++#include <string.h>
++
++const char *const efs_paths[] = {
++    "/nv/item_files/ims/IMS_enable",  // First path for the one-file probe.
++#include "efs_paths.inc"
++    NULL,
++};
++
++_Static_assert(!EFS_ALLOWED(19, 5), "EFS WRITE forbidden");
++_Static_assert(!EFS_ALLOWED(19, 8), "EFS UNLINK forbidden");
++_Static_assert(!EFS_ALLOWED(19, 32), "EFS PUT forbidden");
++
++bool efs_allowed(unsigned sub, unsigned operation)
++{
++    return EFS_ALLOWED(sub, operation);
++}
++
++static void put32(uint8_t *out, uint32_t value)
++{
++    for (unsigned i = 0; i < 4; ++i)
++        out[i] = (uint8_t)(value >> (i * 8));
++}
++
++size_t efs_request(uint8_t packet[static 256], unsigned sub, unsigned operation,
++                   const char *path, uint32_t fd, uint32_t count, uint32_t offset)
++{
++    if (!efs_allowed(sub, operation))
++        return 0;
++    memset(packet, 0, 256);
++    packet[0] = 0x4b;
++    packet[1] = (uint8_t)sub;
++    packet[2] = (uint8_t)operation;
++    if (operation == EFS_OPEN || operation == EFS_STAT) {
++        if (!path || fd || count || offset)
++            return 0;
++        for (size_t i = 0; efs_paths[i]; ++i) {
++            if (strcmp(path, efs_paths[i]))
++                continue;
++            // OPEN uses zero flags (O_RDONLY) and zero mode. STAT has no flags.
++            size_t start = operation == EFS_OPEN ? 12 : 4;
++            size_t length = strlen(efs_paths[i]) + 1;
++            if (length > 256 - start)
++                return 0;
++            memcpy(packet + start, efs_paths[i], length);
++            return start + length;
++        }
++        return 0;
++    }
++    if (path || fd > INT32_MAX)
++        return 0;
++    put32(packet + 4, fd);
++    if (operation == EFS_CLOSE)
++        return count == 0 && offset == 0 ? 8 : 0;
++    if (count < 1 || count > 1024 || offset > 4096 - count)
++        return 0;
++    put32(packet + 8, count);
++    put32(packet + 12, offset);
++    return 16;
++}
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_paths.inc b/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_paths.inc
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/efs_paths.inc
+@@ -0,0 +1,69 @@
++// Generated by offline.py paths.
++    "/data/iwlan_s2b_config.txt",
++    "/efsprofiles/imshandoverconfig",
++    "/nv/item_files/data/wlan_config/iwlan_s2b_mtu_val",
++    "/nv/item_files/data/wlan_config/wlan_offload_config",
++    "/nv/item_files/ims/ims_operation_mode",
++    "/nv/item_files/ims/ims_rat_ho_config",
++    "/nv/item_files/ims/ims_scr_amr_nb_enabled",
++    "/nv/item_files/ims/ims_scr_amr_wb_enabled",
++    "/nv/item_files/ims/ims_user_agent",
++    "/nv/item_files/ims/qipcall_1xsmsandvoice",
++    "/nv/item_files/ims/qipcall_callerid_mode",
++    "/nv/item_files/ims/qipcall_codec_mode_set",
++    "/nv/item_files/ims/qipcall_codec_mode_set_amr_wb",
++    "/nv/item_files/ims/qipcall_config_items",
++    "/nv/item_files/ims/qipcall_confrd_uri",
++    "/nv/item_files/ims/qipcall_dan_channel_preference",
++    "/nv/item_files/ims/qipcall_dan_enable",
++    "/nv/item_files/ims/qipcall_dan_hysterisis_timer_duration",
++    "/nv/item_files/ims/qipcall_dan_max_retry_count",
++    "/nv/item_files/ims/qipcall_dan_needed",
++    "/nv/item_files/ims/qipcall_dan_retry_timer_duration",
++    "/nv/item_files/ims/qipcall_domain_selection_enable",
++    "/nv/item_files/ims/qipcall_dtx_enabled",
++    "/nv/item_files/ims/qipcall_enable_hd_voice",
++    "/nv/item_files/ims/qipcall_ims_sms_psi",
++    "/nv/item_files/ims/qipcall_invite_retry_counter",
++    "/nv/item_files/ims/qipcall_is_conf_server_refer_recipient",
++    "/nv/item_files/ims/qipcall_is_conference_aware",
++    "/nv/item_files/ims/qipcall_octet_aligned_mode_amr_nb",
++    "/nv/item_files/ims/qipcall_octet_aligned_mode_amr_wb",
++    "/nv/item_files/ims/qipcall_precondition_enable",
++    "/nv/item_files/ims/qipcall_qos_config",
++    "/nv/item_files/ims/qipcall_qos_enabled",
++    "/nv/item_files/ims/qipcall_qos_reservation_timer",
++    "/nv/item_files/ims/qipcall_ringback_timer",
++    "/nv/item_files/ims/qipcall_ringing_timer",
++    "/nv/item_files/ims/qipcall_rtcp_link_aliveness_timer",
++    "/nv/item_files/ims/qipcall_rtcp_reporting_interval",
++    "/nv/item_files/ims/qipcall_rtp_link_aliveness_timer",
++    "/nv/item_files/ims/qipcall_session_level_media_bw_enabled",
++    "/nv/item_files/ims/qipcall_signal_strength_threshold",
++    "/nv/item_files/ims/qipcall_vt_quality_selector",
++    "/nv/item_files/ims/qp_ims_cellid",
++    "/nv/item_files/ims/qp_ims_config",
++    "/nv/item_files/ims/qp_ims_dpl_config",
++    "/nv/item_files/ims/qp_ims_media_config",
++    "/nv/item_files/ims/qp_ims_param_config",
++    "/nv/item_files/ims/qp_ims_presence_config",
++    "/nv/item_files/ims/qp_ims_presence_ext_config",
++    "/nv/item_files/ims/qp_ims_rcs_auto_config",
++    "/nv/item_files/ims/qp_ims_reg_config",
++    "/nv/item_files/ims/qp_ims_reg_config_db",
++    "/nv/item_files/ims/qp_ims_reg_extended_0_config",
++    "/nv/item_files/ims/qp_ims_sip_config",
++    "/nv/item_files/ims/qp_ims_sip_extended_0_config",
++    "/nv/item_files/ims/qp_ims_sms_config",
++    "/nv/item_files/ims/qp_ims_test_mode",
++    "/nv/item_files/ims/qp_ims_ussd_config",
++    "/nv/item_files/ims/qp_ims_ut_config",
++    "/nv/item_files/ims/qp_ims_voip_config",
++    "/nv/item_files/ims/qp_ims_vt_4G_media_capability",
++    "/nv/item_files/ims/qp_ims_wifi_config",
++    "/nv/item_files/ims/voip_prfrd_codec",
++    "/nv/item_files/modem/mmode/sms_domain_pref",
++    "/nv/item_files/modem/mmode/supplement_service_domain_pref",
++    "/nv/item_files/modem/mmode/ue_usage_setting",
++    "/nv/item_files/modem/mmode/voice_domain_pref",
++    "/nv/item_files/modem/mmode/wifi_config",
+diff --git a/android-19/device/msft/talkman/telephony/modem-diagnostics/talkman-efs-read.c b/android-19/device/msft/talkman/telephony/modem-diagnostics/talkman-efs-read.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/modem-diagnostics/talkman-efs-read.c
+@@ -0,0 +1,236 @@
++// SPDX-License-Identifier: Apache-2.0
++#define _POSIX_C_SOURCE 200809L
++#include <openssl/sha.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "efs_protocol.h"
++
++enum { DCI_SUCCESS = 1001, DCI_MPSS = 2, MAX_ITEM = 4096, READ_SIZE = 1024 };
++typedef void (*dci_response_cb)(unsigned char *, int, void *);
++
++// Legacy ABI from the bundled AArch64 libdiag.so. The vendor library owns
++// /dev/diag and the DCI session. The app does not switch the logging or USB mode.
++extern bool Diag_LSM_Init(void *);
++extern bool Diag_LSM_DeInit(void);
++extern int diag_get_dci_support_list(uint16_t *);
++extern int diag_register_dci_client(int *, uint16_t *, int, int *);
++extern int diag_release_dci_client(int *);
++extern int diag_send_dci_async_req(int, unsigned char *, int, unsigned char *, int,
++                                  dci_response_cb, void *);
++
++static struct {
++    pthread_mutex_t lock;
++    pthread_cond_t ready;
++    uintptr_t sequence;
++    size_t size;
++    bool complete;
++    uint8_t bytes[READ_SIZE + 32];
++    uint8_t wire[2][READ_SIZE + 32];
++} reply = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++static uint32_t get32(const uint8_t *in)
++{
++    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) | ((uint32_t)in[2] << 16)
++           | ((uint32_t)in[3] << 24);
++}
++
++static void receive(unsigned char *bytes, int size, void *cookie)
++{
++    pthread_mutex_lock(&reply.lock);
++    if ((uintptr_t)cookie == reply.sequence && !reply.complete) {
++        reply.size = 0;
++        if (size > 0 && (size_t)size <= sizeof(reply.bytes)) {
++            reply.size = (size_t)size;
++            memcpy(reply.bytes, bytes, reply.size);
++        }
++        reply.complete = true;
++        pthread_cond_signal(&reply.ready);
++    }
++    pthread_mutex_unlock(&reply.lock);
++}
++
++// Caller stops on a transport error. At most one extra request (CLOSE) can
++// follow a timeout, using the other wire buffer so the late reply is isolated.
++static int exchange(int client, unsigned subsys, unsigned op, const char *path,
++                    uint32_t fd, uint32_t count, uint32_t offset,
++                    uint8_t result[static READ_SIZE + 32], size_t *size)
++{
++    uint8_t packet[256];
++    size_t length = efs_request(packet, subsys, op, path, fd, count, offset);
++    if (!length)
++        return -1;
++    struct timespec deadline;
++    if (clock_gettime(CLOCK_MONOTONIC, &deadline))
++        return -1;
++    deadline.tv_sec += 3;
++
++    pthread_mutex_lock(&reply.lock);
++    uintptr_t sequence = ++reply.sequence;
++    reply.complete = false;
++    pthread_mutex_unlock(&reply.lock);
++
++    // Sole transmit call. efs_request supplies the complete fixed-format frame.
++    uint8_t *wire = reply.wire[sequence % 2];
++    int rc = diag_send_dci_async_req(client, packet, (int)length, wire, (int)sizeof(reply.wire[0]),
++                                     receive, (void *)sequence);
++    if (rc != DCI_SUCCESS) {
++        printf("  dci_send_rc=%d op=%u\n", rc, op);
++        return -1;
++    }
++
++    pthread_mutex_lock(&reply.lock);
++    rc = 0;
++    while (!reply.complete && rc == 0)
++        rc = pthread_cond_timedwait(&reply.ready, &reply.lock, &deadline);
++    *size = reply.complete ? reply.size : 0;
++    memcpy(result, reply.bytes, *size);
++    pthread_mutex_unlock(&reply.lock);
++    if (*size < 4 || memcmp(result, packet, 4)) {
++        printf("  no_matching_reply op=%u wait_rc=%d\n", op, rc);
++        return -1;
++    }
++    return 0;
++}
++
++static int read_open_item(int client, unsigned sub, uint32_t fd, uint32_t length, uint8_t *data)
++{
++    uint8_t result[READ_SIZE + 32];
++    size_t size;
++    uint32_t offset = 0;
++    int status = 0;
++    while (offset < length) {
++        uint32_t want = length - offset;
++        if (want > READ_SIZE)
++            want = READ_SIZE;
++        status = exchange(client, sub, EFS_READ, NULL, fd, want, offset, result, &size);
++        if (status || size < 20 || get32(result + 4) != fd || get32(result + 8) != offset) {
++            status = -1;
++            break;
++        }
++        uint32_t got = get32(result + 12);
++        uint32_t error = get32(result + 16);
++        if (error || got == 0 || got > want || size != 20 + got) {
++            printf("  read_failed errno=%u\n", error);
++            status = error ? 1 : -1;
++            break;
++        }
++        memcpy(data + offset, result + 20, got);
++        offset += got;
++    }
++    if (exchange(client, sub, EFS_CLOSE, NULL, fd, 0, 0, result, &size) ||
++        size != 8 || get32(result + 4) != 0) {
++        puts("  close_failed");
++        return -1;
++    }
++    return status;
++}
++
++static int show_item(int client, unsigned sub, const char *path)
++{
++    printf("EFS path=%s\n", path);
++    uint8_t result[READ_SIZE + 32];
++    size_t size;
++    if (exchange(client, sub, EFS_STAT, path, 0, 0, 0, result, &size) || size != 32)
++        return -1;
++    uint32_t error = get32(result + 4);
++    if (error) {
++        printf("  state=%s stat_errno=%u\n", error == 2 ? "absent" : "unknown", error);
++        return error == 2 ? 0 : 1;
++    }
++    uint32_t mode = get32(result + 8) & 0170000u;
++    uint32_t length = get32(result + 12);
++    if ((mode != 0100000u && mode != 0160000u) || length > MAX_ITEM) {
++        printf("  state=unknown unsupported_file_type=%o size=%u\n", mode, length);
++        return 1;
++    }
++    if (exchange(client, sub, EFS_OPEN, path, 0, 0, 0, result, &size) || size != 12)
++        return -1;
++    error = get32(result + 8);
++    if (error) {
++        printf("  state=unknown open_errno=%u\n", error);
++        return 1;
++    }
++    uint32_t fd = get32(result + 4);
++    if (fd > INT32_MAX)
++        return -1;
++    uint8_t data[MAX_ITEM];
++    int rc = read_open_item(client, sub, fd, length, data);
++    if (rc)
++        return rc;
++    uint8_t digest[SHA256_DIGEST_LENGTH];
++    SHA256(data, length, digest);
++    printf("  state=present bytes=%u leading_07=%u sha256=", length,
++           (unsigned)(length > 0 && data[0] == 7));
++    for (size_t i = 0; i < sizeof(digest); ++i)
++        printf("%02x", digest[i]);
++    if ((length == 1 || (length == 2 && data[0] == 7)) &&
++        (!strcmp(path, efs_paths[0]) ||
++        !strcmp(path, "/nv/item_files/ims/ims_operation_mode") ||
++        !strcmp(path, "/nv/item_files/modem/mmode/voice_domain_pref") ||
++        !strcmp(path, "/nv/item_files/modem/mmode/sms_domain_pref") ||
++        !strcmp(path, "/nv/item_files/modem/mmode/ue_usage_setting") ||
++        !strcmp(path, "/nv/item_files/modem/mmode/supplement_service_domain_pref"))) {
++        fputs(" value=", stdout);
++        for (uint32_t i = 0; i < length; ++i)
++            printf("%02x", data[i]);
++    }
++    putchar('\n');
++    return 0;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 3 || (strcmp(argv[1], "--probe") && strcmp(argv[1], "--all")) ||
++        (strcmp(argv[2], "19") && strcmp(argv[2], "62"))) {
++        fputs("Usage: talkman-efs-read {--probe|--all} {19|62}\n", stderr);
++        return 2;
++    }
++    const unsigned subsystem = (unsigned)atoi(argv[2]);
++    const bool all = !strcmp(argv[1], "--all");
++    setvbuf(stdout, NULL, _IOLBF, 0);
++    pthread_condattr_t attr;
++    if (pthread_condattr_init(&attr))
++        return 2;
++    int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++    if (rc == 0)
++        rc = pthread_cond_init(&reply.ready, &attr);
++    pthread_condattr_destroy(&attr);
++    if (rc)
++        return 2;
++
++    if (!Diag_LSM_Init(NULL)) {
++        puts("diag_lsm_init_failed");
++        return 1;
++    }
++    uint16_t peripherals = 0;
++    rc = diag_get_dci_support_list(&peripherals);
++    printf("dci_support_rc=%d mask=0x%04x subsystem=%u\n", rc, peripherals, subsystem);
++
++    int failed = 1;
++    if (rc == DCI_SUCCESS && (peripherals & DCI_MPSS)) {
++        uint16_t modem = DCI_MPSS;
++        int client = -1, signal_number = 0;
++        rc = diag_register_dci_client(&client, &modem, 0, &signal_number);
++        printf("dci_register_rc=%d\n", rc);
++        if (rc == DCI_SUCCESS && client >= 0) {
++            failed = 0;
++            for (size_t i = 0; efs_paths[i] && (all || i == 0); ++i) {
++                rc = show_item(client, subsystem, efs_paths[i]);
++                failed |= rc != 0;
++                if (rc < 0)
++                    break;
++            }
++            rc = diag_release_dci_client(&client);
++            printf("dci_release_rc=%d\n", rc);
++            failed |= rc != DCI_SUCCESS;
++        }
++    }
++    if (!Diag_LSM_DeInit()) {
++        puts("diag_lsm_deinit_failed");
++        failed = 1;
++    }
++    return failed;
++}

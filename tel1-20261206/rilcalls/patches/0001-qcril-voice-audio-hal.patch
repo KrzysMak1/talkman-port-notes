@@ -1,0 +1,212 @@
+--- a/android-19/device/msft/talkman/libshims/libaudioclient/Android.bp
++++ b/android-19/device/msft/talkman/libshims/libaudioclient/Android.bp
+@@ -20,7 +20,16 @@
+ cc_library {
+     name: "libaudioclient_shim",
+     srcs: ["libaudioclient_shim.cpp"],
+-    shared_libs: ["libaudioclient"],
++    shared_libs: [
++        "android.hardware.audio@6.0",
++        "libaudioclient",
++        "libbase",
++        "libdl",
++        "libhidlbase",
++        "liblog",
++        "libmedia_helper",
++        "libutils",
++    ],
+     compile_multilib: "64",
+     proprietary: true,
+ }
+--- a/android-19/device/msft/talkman/libshims/libaudioclient/libaudioclient_shim.cpp
++++ b/android-19/device/msft/talkman/libshims/libaudioclient/libaudioclient_shim.cpp
+@@ -14,8 +14,17 @@
+  * limitations under the License.
+  */
+ 
++#define LOG_TAG "TalkmanRilAudio"
++
++#include <android-base/properties.h>
++#include <android/hardware/audio/6.0/IDevicesFactory.h>
++#include <dlfcn.h>
++#include <log/log.h>
++#include <media/AudioParameter.h>
+ #include <media/AudioSystem.h>
+ 
++#include <mutex>
++
+ namespace android {
+     extern "C" uintptr_t _ZN7android11AudioSystem16addErrorCallbackEPFviE(
+             audio_error_callback cb);
+@@ -25,3 +34,139 @@
+         _ZN7android11AudioSystem16addErrorCallbackEPFviE(cb);
+     }
+ }
++
++namespace android {
++namespace {
++
++using hardware::audio::V6_0::IDevicesFactory;
++using hardware::audio::V6_0::IPrimaryDevice;
++using hardware::audio::V6_0::ParameterValue;
++using hardware::audio::V6_0::Result;
++using hardware::hidl_string;
++using hardware::hidl_vec;
++
++constexpr char kAudioHalProperty[] = "persist.vendor.talkman.ril.audio_hal";
++std::mutex gPrimaryMutex;
++sp<IPrimaryDevice> gPrimary;
++
++bool useAudioHal() {
++    static const bool enabled = base::GetBoolProperty(kAudioHalProperty, false);
++    return enabled;
++}
++
++sp<IPrimaryDevice> getPrimary() {
++    std::lock_guard<std::mutex> lock(gPrimaryMutex);
++    if (gPrimary != nullptr) {
++        return gPrimary;
++    }
++
++    // qcril calls this from its event thread. Do not wait for service registration.
++    const auto factory = IDevicesFactory::tryGetService();
++    if (factory == nullptr) {
++        ALOGW("Primary Audio HAL factory unavailable");
++        return nullptr;
++    }
++    const auto opened = factory->openPrimaryDevice(
++            [](Result result, const sp<IPrimaryDevice>& device) {
++                if (result == Result::OK) {
++                    gPrimary = device;
++                }
++            });
++    if (!opened.isOk() || gPrimary == nullptr) {
++        ALOGW("Cannot open primary Audio HAL");
++        gPrimary.clear();
++    } else {
++        ALOGI("Using primary Audio HAL for legacy RIL parameters");
++    }
++    return gPrimary;
++}
++
++void invalidatePrimary(const sp<IPrimaryDevice>& device) {
++    std::lock_guard<std::mutex> lock(gPrimaryMutex);
++    if (gPrimary == device) {
++        gPrimary.clear();
++    }
++}
++
++}  // namespace
++
++String8 AudioSystem::getParameters(audio_io_handle_t io, const String8& keys) {
++    if (!useAudioHal()) {
++        using GetParameters = String8 (*)(audio_io_handle_t, const String8&);
++        static const auto original = reinterpret_cast<GetParameters>(
++                dlsym(RTLD_NEXT, "_ZN7android11AudioSystem13getParametersEiRKNS_7String8E"));
++        return original != nullptr ? original(io, keys) : String8();
++    }
++    if (io != AUDIO_IO_HANDLE_NONE) {
++        return {};
++    }
++    const auto device = getPrimary();
++    if (device == nullptr) {
++        return {};
++    }
++
++    const AudioParameter query(keys);
++    hidl_vec<hidl_string> halKeys;
++    halKeys.resize(query.size());
++    for (size_t i = 0; i < query.size(); ++i) {
++        String8 key;
++        query.getAt(i, key);
++        halKeys[i] = key.c_str();
++    }
++
++    AudioParameter reply;
++    const auto status = device->getParameters({}, halKeys,
++            [&reply](Result result, const hidl_vec<ParameterValue>& values) {
++                if (result == Result::OK) {
++                    for (const auto& value : values) {
++                        reply.add(String8(value.key.c_str()), String8(value.value.c_str()));
++                    }
++                }
++            });
++    if (!status.isOk()) {
++        ALOGW("Primary Audio HAL getParameters transaction failed");
++        invalidatePrimary(device);
++        return {};
++    }
++    return reply.toString();
++}
++
++status_t AudioSystem::setParameters(audio_io_handle_t io, const String8& keyValues) {
++    if (!useAudioHal()) {
++        using SetParameters = status_t (*)(audio_io_handle_t, const String8&);
++        static const auto original = reinterpret_cast<SetParameters>(
++                dlsym(RTLD_NEXT, "_ZN7android11AudioSystem13setParametersEiRKNS_7String8E"));
++        return original != nullptr ? original(io, keyValues) : NO_INIT;
++    }
++    if (io != AUDIO_IO_HANDLE_NONE) {
++        return BAD_VALUE;
++    }
++    const auto device = getPrimary();
++    if (device == nullptr) {
++        return NO_INIT;
++    }
++
++    const AudioParameter request(keyValues);
++    hidl_vec<ParameterValue> values;
++    values.resize(request.size());
++    for (size_t i = 0; i < request.size(); ++i) {
++        String8 key, value;
++        request.getAt(i, key, value);
++        values[i].key = key.c_str();
++        values[i].value = value.c_str();
++    }
++
++    const auto status = device->setParameters({}, values);
++    if (!status.isOk()) {
++        ALOGW("Primary Audio HAL setParameters transaction failed");
++        invalidatePrimary(device);
++        return DEAD_OBJECT;
++    }
++    if (status != Result::OK) {
++        ALOGW("Primary Audio HAL rejected setParameters: %d", static_cast<int>(Result(status)));
++        return INVALID_OPERATION;
++    }
++    return OK;
++}
++
++}  // namespace android
+--- a/android-19/device/msft/talkman/sepolicy/property_contexts
++++ b/android-19/device/msft/talkman/sepolicy/property_contexts
+@@ -38,6 +38,7 @@
+ persist.hwc.mdpcomp.enable                    u:object_r:vendor_talkman_display_prop:s0 exact string
+ ro.vendor.extension_library                   u:object_r:vendor_talkman_perf_prop:s0 exact string
+ persist.qcril.disable_retry                   u:object_r:vendor_talkman_qcril_prop:s0 exact string
++persist.vendor.talkman.ril.audio_hal           u:object_r:vendor_talkman_qcril_prop:s0 exact bool
+ vidc.debug.perf.mode                          u:object_r:vendor_talkman_video_prop:s0 exact string
+ vidc.enc.dcvs.extra-buff-count                u:object_r:vendor_talkman_video_prop:s0 exact string
+ 
+--- a/android-19/device/msft/talkman/sepolicy/rild.te
++++ b/android-19/device/msft/talkman/sepolicy/rild.te
+@@ -71,6 +71,8 @@
+ binder_call(rild, per_mgr)
+ binder_call(per_mgr, rild)
+ 
++# qcril's voice parameters use the primary Audio HAL on hwbinder.
++hal_client_domain(rild, hal_audio)
+ get_prop(rild, vendor_talkman_qcril_prop)
+ 
+ # talkman-rild-wait.sh checks this service state via /system/bin/sh.
+--- a/android-19/device/msft/talkman/vendor.prop
++++ b/android-19/device/msft/talkman/vendor.prop
+@@ -56,6 +56,8 @@
+ 
+ # Android 12 rild reads the vendor property.
+ vendor.rild.libpath=/vendor/lib64/libril-qc-qmi-1.so
++# Test release: route qcril voice parameters through the primary Audio HAL.
++persist.vendor.talkman.ril.audio_hal=1
+ 
+ # ROM v21 (4.12.2026, owner decision): TEST RELEASE with every camera variant ON.
+ # Includes known side effects: flash_guard/winflash (no auto-flash still when the HAL

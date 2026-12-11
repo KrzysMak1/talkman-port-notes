@@ -1,0 +1,176 @@
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/ca_decode.c
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "ca_decode.h"
++
++static unsigned u16(const uint8_t *p) {
++    return p[0] | ((unsigned)p[1] << 8);
++}
++
++static uint32_t u32(const uint8_t *p) {
++    return u16(p) | ((uint32_t)u16(p + 2) << 16);
++}
++
++static unsigned bandwidth_khz(const uint8_t *p) {
++    static const unsigned bandwidths[] = {1400, 3000, 5000, 10000, 15000, 20000};
++    uint32_t index = u32(p);
++    return index < sizeof(bandwidths) / sizeof(*bandwidths) ? bandwidths[index] : 0;
++}
++
++static void cell(FILE *out, const uint8_t *p, const char *role, int index) {
++    fprintf(out, "%s pci=%u earfcn=%u band_qmi=%u dl_khz=%u", role,
++            u16(p), u16(p + 2), u16(p + 8), bandwidth_khz(p + 4));
++    if (role[0] == 's') {
++        static const char *const states[] = {"deconfigured", "inactive", "active"};
++        uint32_t state = u32(p + 10);
++        fprintf(out, " state=%s", state < 3 ? states[state] : "unknown");
++    }
++    if (index >= 0) {
++        fprintf(out, " index=%d", index);
++    }
++    fputc('\n', out);
++}
++
++int ca_decode(const uint8_t *data, size_t length, FILE *out) {
++    const uint8_t *result = NULL, *bandwidth = NULL, *pcell = NULL, *scell = NULL;
++    const uint8_t *index = NULL, *secondary = NULL;
++    while (length != 0) {
++        if (length < 3 || u16(data + 1) > length - 3) {
++            return 1;
++        }
++        unsigned size = u16(data + 1);
++        const uint8_t *value = data + 3;
++        const uint8_t **field = NULL;
++        unsigned expected = 0;
++        switch (data[0]) {
++            case 2:    field = &result;    expected = 4;  break;
++            case 0x11: field = &bandwidth; expected = 4;  break;
++            case 0x12: field = &scell;     expected = 14; break;
++            case 0x13: field = &pcell;     expected = 10; break;
++            case 0x14: field = &index;     expected = 1;  break;
++            case 0x15:
++                if (size == 0) {
++                    return 1;
++                }
++                field = &secondary;
++                expected = 1 + 15u * value[0];
++                break;
++            default:
++                break;
++        }
++        if (field) {
++            if (*field || expected != size) {
++                return 1;
++            }
++            *field = value;
++        }
++        data += size + 3;
++        length -= size + 3;
++    }
++    if (!result) {
++        return 1;
++    }
++    if (u16(result) || u16(result + 2)) {
++        fprintf(out, "qmi_result=%u qmi_error=%u\n", u16(result), u16(result + 2));
++        return 2;
++    }
++    if (pcell) {
++        cell(out, pcell, "pcell", -1);
++    }
++    if (scell) {
++        cell(out, scell, "scell_legacy", index ? *index : -1);
++    }
++    if (bandwidth) {
++        fprintf(out, "scell_legacy_dl_khz=%u\n", bandwidth_khz(bandwidth));
++    }
++    if (secondary) {
++        for (unsigned i = 0; i < secondary[0]; i++) {
++            const uint8_t *entry = secondary + 1 + 15 * i;
++            cell(out, entry, "scell", entry[14]);
++        }
++    }
++    if (!pcell && !scell && !bandwidth && (!secondary || secondary[0] == 0)) {
++        fputs("no_ca_fields\n", out);
++    }
++    return 0;
++}
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/ca_decode.h
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef TALKMAN_CA_DECODE_H
++#define TALKMAN_CA_DECODE_H
++
++#include <stdint.h>
++#include <stdio.h>
++
++int ca_decode(const uint8_t *data, size_t length, FILE *out);
++
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/talkman_qmi_ca.c
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <stdio.h>
++#include <string.h>
++#include <sys/system_properties.h>
++
++#include "ca_decode.h"
++#include "qmi_cci.h"
++
++extern qmi_idl_service_object_type nas_get_service_object_internal_v01(int, int, int);
++extern qmi_cci_error_type qmi_client_get_service_list(qmi_idl_service_object_type,
++        qmi_service_info *, unsigned int *, unsigned int *);
++extern qmi_cci_error_type qmi_client_init(qmi_service_info *, qmi_idl_service_object_type,
++        qmi_client_ind_cb, void *, qmi_client_os_params *, qmi_client_type *);
++extern qmi_cci_error_type qmi_client_send_raw_msg_sync(qmi_client_type, unsigned int, void *,
++        unsigned int, void *, unsigned int, unsigned int *, unsigned int);
++extern qmi_cci_error_type qmi_client_release(qmi_client_type);
++
++int main(void) {
++    // The test ROM uses ss. A modem NAS endpoint does not identify a DSDS subscription.
++    char multisim[PROP_VALUE_MAX];
++    if (__system_property_get("persist.radio.multisim.config", multisim) <= 0
++            || strcmp(multisim, "ss") != 0) {
++        fputs("Requires an explicitly single-SIM radio configuration\n", stderr);
++        return 1;
++    }
++    qmi_idl_service_object_type nas = nas_get_service_object_internal_v01(1, 0x8b, 6);
++    if (!nas) {
++        fputs("NAS IDL unavailable\n", stderr);
++        return 1;
++    }
++    qmi_service_info instance = {0};
++    unsigned int count = 1, total = 0;
++    int status = qmi_client_get_service_list(nas, &instance, &count, &total);
++    if (status != QMI_NO_ERR || count != 1 || total != 1) {
++        fprintf(stderr, "NAS endpoint unavailable or ambiguous (rc=%d count=%u)\n", status, total);
++        return 1;
++    }
++
++    qmi_client_os_params params = {0};
++    qmi_client_type client = NULL;
++    status = qmi_client_init(&instance, nas, NULL, NULL, &params, &client);
++    if (status != QMI_NO_ERR) {
++        fprintf(stderr, "NAS connect failed (rc=%d)\n", status);
++        return 1;
++    }
++    // NAS Get LTE Cphy CA Info, an empty read-only request for the previous CA event.
++    uint8_t response[1024] = {0};
++    uint8_t empty = 0;
++    unsigned int length = 0;
++    status = qmi_client_send_raw_msg_sync(client, 0x00ac, &empty, 0, response,
++            sizeof(response), &length, 2500);
++    int released = qmi_client_release(client);
++    if (status != QMI_NO_ERR || released != QMI_NO_ERR || length > sizeof(response)) {
++        fprintf(stderr, "NAS CA unavailable (request=%d release=%d)\n", status, released);
++        return 1;
++    }
++    puts("sample=previous_ca_event");
++    int decoded = ca_decode(response, length, stdout);
++    if (decoded == 1) {
++        fputs("Invalid NAS CA response\n", stderr);
++    }
++    return decoded;
++}

@@ -1,0 +1,304 @@
+--- a/android-19/device/msft/talkman/ims/TalkmanImsBridge/src/org/lineageos/talkman/ims/TalkmanImsService.java
++++ b/android-19/device/msft/talkman/ims/TalkmanImsBridge/src/org/lineageos/talkman/ims/TalkmanImsService.java
+@@ -9,6 +9,7 @@
+ import android.os.Message;
+ import android.os.RemoteException;
+ import android.os.ServiceManager;
++import android.os.SystemProperties;
+ import android.telephony.TelephonyManager;
+ import android.telephony.ims.ImsCallProfile;
+ import android.telephony.ims.ImsReasonInfo;
+@@ -36,10 +37,15 @@
+ 
+ public final class TalkmanImsService extends ImsService {
+     private static final String TAG = "TalkmanImsBridge";
++    private static final String ENABLE_PROPERTY = "persist.dbg.ims_volte_enable";
+ 
+     @Override
+     public MMTelFeature onCreateMMTelImsFeature(int slotId) {
+-        return new LegacyMmTel(slotId);
++        // The Oreo binder hard-codes subscription 1 in open and turnOn/OffIms.
++        // Leave an unavailable feature for compat, which expects a non-null binder.
++        boolean enabled = slotId == 0 && SystemProperties.getInt(ENABLE_PROPERTY, 0) == 1;
++        Log.i(TAG, "Legacy MMTEL enabled=" + enabled + " slot=" + slotId);
++        return new LegacyMmTel(slotId, enabled);
+     }
+ 
+     @Override
+@@ -51,6 +57,7 @@
+         private static final long RETRY_MS = 1000;
+ 
+         private final int mSlotId;
++        private final boolean mEnabled;
+         private final Handler mHandler = new Handler(Looper.getMainLooper());
+         private final Runnable mRefresh = this::refresh;
+         private final RegistrationRelay mRegistration = new RegistrationRelay(mHandler);
+@@ -67,19 +74,20 @@
+         private Boolean mEnableRequested;
+         private boolean mEnablePending;
+ 
+-        LegacyMmTel(int slotId) {
++        LegacyMmTel(int slotId, boolean enabled) {
+             mSlotId = slotId;
++            mEnabled = enabled;
+         }
+ 
+         @Override
+         public synchronized void onFeatureReady() {
+-            setFeatureState(STATE_INITIALIZING);
++            setFeatureState(mEnabled ? STATE_INITIALIZING : STATE_NOT_AVAILABLE);
+         }
+ 
+         @Override
+         public synchronized void addImsFeatureStatusCallback(IImsFeatureStatusCallback callback) {
+             super.addImsFeatureStatusCallback(callback);
+-            if (callback != null && !mRemoved && !mStatusCallbackRegistered) {
++            if (mEnabled && callback != null && !mRemoved && !mStatusCallbackRegistered) {
+                 mStatusCallbackRegistered = true;
+                 // In 12L the local compat controller publishes the container before
+                 // registering this callback. Let its queued create and initial status
+@@ -107,8 +115,9 @@
+                 }
+                 if (mSessionId != 0 && mVendorSessionId == 0) {
+                     int id = mVendor.open(mSlotId, ImsServiceClass.MMTEL,
+-                            mIncomingCall, mRegistration);
++                            mIncomingCall, mRegistration.newVendorListener());
+                     if (id <= 0) {
++                        mRegistration.reset();
+                         Log.w(TAG, "Legacy open returned " + id);
+                         setFeatureState(STATE_INITIALIZING);
+                         retry();
+@@ -142,7 +151,7 @@
+             mEnablePending = mEnableRequested != null;
+             setFeatureState(STATE_NOT_AVAILABLE);
+             mRegistration.reset();
+-            mRegistration.registrationDisconnected(new ImsReasonInfo());
++            mRegistration.reportDisconnected();
+             if (!mRemoved) {
+                 retry();
+             }
+@@ -159,7 +168,7 @@
+ 
+         @Override
+         public synchronized int startSession(PendingIntent incoming, IImsRegistrationListener listener) {
+-            if (mRemoved) {
++            if (!mEnabled || mRemoved) {
+                 return 0;
+             }
+             if (mSessionId == 0 || incoming == null || !incoming.equals(mIncomingCall)) {
+@@ -251,8 +260,8 @@
+ 
+         @Override
+         public synchronized boolean isConnected(int sessionType, int callType) {
+-            return forSession(mSessionId, "isConnected", false,
+-                    (vendor, id) -> vendor.isConnected(id, sessionType, callType));
++            // Oreo's legacy isConnected() returns true unconditionally.
++            return mVendorSessionId > 0 && mRegistration.isRegistered();
+         }
+ 
+         @Override
+@@ -316,6 +325,9 @@
+         }
+ 
+         private void requestEnable(boolean enabled) {
++            if (!mEnabled || mRemoved) {
++                return;
++            }
+             mEnableRequested = enabled;
+             mEnablePending = true;
+             if (mStatusCallbackRegistered) {
+@@ -370,12 +382,14 @@
+ 
+     // IImsService only supports replacing the session's listener, with no remove operation.
+     // The relay is the sole listener passed to open and the vendor removes it on close.
+-    private static final class RegistrationRelay extends IImsRegistrationListener.Stub {
++    private static final class RegistrationRelay {
+         private final Handler mHandler;
+         // These fields are accessed on mHandler, which also orders callbacks and subscriptions.
+         private final List<IImsRegistrationListener> mListeners = new ArrayList<>();
+         private Event mRegistrationState;
+         private Event mCapabilities;
++        private volatile VendorListener mVendorListener;
++        private volatile boolean mRegistered;
+ 
+         RegistrationRelay(Handler handler) {
+             mHandler = handler;
+@@ -401,8 +415,31 @@
+             }
+         }
+ 
++        IImsRegistrationListener newVendorListener() {
++            VendorListener listener = new VendorListener();
++            mVendorListener = listener;
++            return listener;
++        }
++
++        boolean isRegistered() {
++            return mRegistered;
++        }
++
++        void reportDisconnected() {
++            mHandler.post(() -> {
++                if (mVendorListener == null) {
++                    Event event = listener -> listener.registrationDisconnected(new ImsReasonInfo());
++                    mRegistrationState = event;
++                    mListeners.forEach(listener -> send(event, listener));
++                }
++            });
++        }
++
+         void reset() {
++            mVendorListener = null;
++            mRegistered = false;
+             mHandler.post(() -> {
++                mRegistered = false;
+                 mRegistrationState = null;
+                 mCapabilities = null;
+             });
+@@ -427,71 +464,84 @@
+             }
+         }
+ 
+-        private void dispatch(Event event) {
+-            mHandler.post(() -> mListeners.forEach(listener -> send(event, listener)));
+-        }
++        private final class VendorListener extends IImsRegistrationListener.Stub {
++            private void postIfCurrent(Runnable action) {
++                mHandler.post(() -> {
++                    if (mVendorListener == this) {
++                        action.run();
++                    }
++                });
++            }
+ 
+-        private void dispatchRegistration(Event event) {
+-            // open can call back before the compat adapter adds its two real listeners.
+-            mHandler.post(() -> {
+-                mRegistrationState = event;
+-                mListeners.forEach(listener -> send(event, listener));
+-            });
+-        }
++            private void dispatch(Event event) {
++                postIfCurrent(() -> mListeners.forEach(listener -> send(event, listener)));
++            }
+ 
+-        @Override public void registrationConnected() {
+-            dispatchRegistration(IImsRegistrationListener::registrationConnected);
+-        }
++            private void dispatchRegistration(boolean registered, Event event) {
++                // Cache genuine callbacks for listeners added after open returns.
++                postIfCurrent(() -> {
++                    mRegistered = registered;
++                    mRegistrationState = event;
++                    mListeners.forEach(listener -> send(event, listener));
++                });
++            }
+ 
+-        @Override public void registrationProgressing() {
+-            dispatchRegistration(IImsRegistrationListener::registrationProgressing);
+-        }
++            @Override public void registrationConnected() {
++                dispatchRegistration(true, IImsRegistrationListener::registrationConnected);
++            }
+ 
+-        @Override public void registrationConnectedWithRadioTech(int tech) {
+-            dispatchRegistration(listener -> listener.registrationConnectedWithRadioTech(tech));
+-        }
++            @Override public void registrationProgressing() {
++                dispatchRegistration(false, IImsRegistrationListener::registrationProgressing);
++            }
+ 
+-        @Override public void registrationProgressingWithRadioTech(int tech) {
+-            dispatchRegistration(listener -> listener.registrationProgressingWithRadioTech(tech));
+-        }
++            @Override public void registrationConnectedWithRadioTech(int tech) {
++                dispatchRegistration(true,
++                        listener -> listener.registrationConnectedWithRadioTech(tech));
++            }
+ 
+-        @Override public void registrationDisconnected(ImsReasonInfo reason) {
+-            dispatchRegistration(listener -> listener.registrationDisconnected(reason));
+-        }
++            @Override public void registrationProgressingWithRadioTech(int tech) {
++                dispatchRegistration(false,
++                        listener -> listener.registrationProgressingWithRadioTech(tech));
++            }
+ 
+-        @Override public void registrationResumed() {
+-            dispatch(IImsRegistrationListener::registrationResumed);
+-        }
++            @Override public void registrationDisconnected(ImsReasonInfo reason) {
++                dispatchRegistration(false, listener -> listener.registrationDisconnected(reason));
++            }
+ 
+-        @Override public void registrationSuspended() {
+-            dispatch(IImsRegistrationListener::registrationSuspended);
+-        }
++            @Override public void registrationResumed() {
++                dispatch(IImsRegistrationListener::registrationResumed);
++            }
+ 
+-        @Override public void registrationServiceCapabilityChanged(int serviceClass, int event) {
+-            dispatch(listener -> listener.registrationServiceCapabilityChanged(serviceClass, event));
+-        }
++            @Override public void registrationSuspended() {
++                dispatch(IImsRegistrationListener::registrationSuspended);
++            }
+ 
+-        @Override public void registrationFeatureCapabilityChanged(int serviceClass, int[] enabled,
+-                int[] disabled) {
+-            int[] enabledSnapshot = enabled == null ? null : enabled.clone();
+-            int[] disabledSnapshot = disabled == null ? null : disabled.clone();
+-            mHandler.post(() -> {
+-                mCapabilities = listener -> listener.registrationFeatureCapabilityChanged(
+-                        serviceClass, enabledSnapshot, disabledSnapshot);
+-                mListeners.forEach(listener -> send(mCapabilities, listener));
+-            });
+-        }
++            @Override public void registrationServiceCapabilityChanged(int serviceClass, int event) {
++                dispatch(listener -> listener.registrationServiceCapabilityChanged(serviceClass, event));
++            }
+ 
+-        @Override public void voiceMessageCountUpdate(int count) {
+-            dispatch(listener -> listener.voiceMessageCountUpdate(count));
+-        }
++            @Override public void registrationFeatureCapabilityChanged(int serviceClass, int[] enabled,
++                    int[] disabled) {
++                int[] enabledSnapshot = enabled == null ? null : enabled.clone();
++                int[] disabledSnapshot = disabled == null ? null : disabled.clone();
++                postIfCurrent(() -> {
++                    mCapabilities = listener -> listener.registrationFeatureCapabilityChanged(
++                            serviceClass, enabledSnapshot, disabledSnapshot);
++                    mListeners.forEach(listener -> send(mCapabilities, listener));
++                });
++            }
+ 
+-        @Override public void registrationAssociatedUriChanged(Uri[] uris) {
+-            dispatch(listener -> listener.registrationAssociatedUriChanged(uris));
+-        }
++            @Override public void voiceMessageCountUpdate(int count) {
++                dispatch(listener -> listener.voiceMessageCountUpdate(count));
++            }
+ 
+-        @Override public void registrationChangeFailed(int tech, ImsReasonInfo reason) {
+-            dispatch(listener -> listener.registrationChangeFailed(tech, reason));
++            @Override public void registrationAssociatedUriChanged(Uri[] uris) {
++                dispatch(listener -> listener.registrationAssociatedUriChanged(uris));
++            }
++
++            @Override public void registrationChangeFailed(int tech, ImsReasonInfo reason) {
++                dispatch(listener -> listener.registrationChangeFailed(tech, reason));
++            }
+         }
+     }
+ 
+--- a/android-19/system/sepolicy/private/property_contexts
++++ b/android-19/system/sepolicy/private/property_contexts
+@@ -1130,6 +1130,7 @@
+ ro.telephony.iwlan_operation_mode u:object_r:telephony_config_prop:s0 exact enum default legacy AP-assisted
+ telephony.active_modems.max_count u:object_r:telephony_config_prop:s0 exact int
+ telephony.lteOnCdmaDevice         u:object_r:telephony_config_prop:s0 exact int
++persist.dbg.ims_volte_enable      u:object_r:telephony_config_prop:s0 exact int
+ persist.dbg.volte_avail_ovr       u:object_r:telephony_config_prop:s0 exact int
+ persist.dbg.volte_avail_ovr0      u:object_r:telephony_config_prop:s0 exact int
+ persist.dbg.volte_avail_ovr1      u:object_r:telephony_config_prop:s0 exact int

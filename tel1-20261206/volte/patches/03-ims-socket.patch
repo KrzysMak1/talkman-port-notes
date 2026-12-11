@@ -1,0 +1,15 @@
+--- a/android-19/device/msft/talkman/sepolicy/rild.te
++++ b/android-19/device/msft/talkman/sepolicy/rild.te
+@@ -14,6 +14,12 @@
+ # Grant access to Qualcomm MSM Interface (QMI) radio sockets to RILD
+ qmux_socket(rild)
+ 
++# The Oreo IMS app in the phone process talks to exactly this qcril socket.
++type talkman_ims_socket, file_type;
++type_transition rild qmuxd_socket:sock_file talkman_ims_socket "rild_ims0";
++allow rild talkman_ims_socket:sock_file { create getattr setattr unlink };
++allow radio talkman_ims_socket:sock_file write;
++
+ # whitelist qualcomm specific ioctls
+ allow rild self:socket ioctl;
+ allowxperm rild self:socket ioctl msm_sock_ipc_ioctls;
