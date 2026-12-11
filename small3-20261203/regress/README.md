@@ -1,0 +1,25 @@
+# Przegląd offline kontroli Lumia 950 po flashowaniu
+
+Przejrzałem `talkman_regress.py` z testami oraz parser `af_timing.py`. W `copies/` znajduje się pięć poprawionych plików z zachowaniem ścieżek względem `work/`. Łatki w `patches/` obejmują kod, testy i aktualizację instrukcji checkera.
+
+## Ustalenia i poprawki
+
+| Obszar | Błąd i poprawka |
+| --- | --- |
+| Prywatność | Oryginał zapisywał m.in. surowy wynik `df`, wartości właściwości i pełną ścieżkę APK. Kopiował też dowolne wartości z bazy do nowych raportów. Filtr pomijał m.in. zapis ciągły MAC i MEID, część formatów numerów telefonu oraz współrzędne o krótszej precyzji. Wszystkie trzy wyjścia opierają się teraz na tych samych wybranych polach diagnostycznych. Wi-Fi przekazuje tylko liczbowe parametry łącza, niestandardowe wartości przełączników aparatu są maskowane, APK ujawnia katalog instalacji, a RIL podaje dostępność basebandu. Z bazy do raportu trafia wyłącznie status. Reguły tekstowe dodatkowo filtrują pozostałe pola, np. nazwy procesów i metadane kompilacji. |
+| Rozruch i kody wyjścia | Jeden timeout podczas odpytywania rozruchu powodował `FAIL` mimo późniejszego potwierdzenia. Błąd zdalnego polecenia podczas odpytywania mógł zakończyć cały skrypt wyjątkiem. Kod 1 obejmuje błąd lub przekroczenie czasu kontroli. Wykryte problemy z transportem ADB dają kod 2. Ogólny prefiks `error:` nie jest dowodem na zerwanie transportu. Odpowiedź tekstowa `DUMP TIMEOUT` jest błędem nawet przy kodzie 0 procesu `dumpsys`. Początek rozruchu jest liczony według zegara telefonu, co usuwa błąd przy stałym przesunięciu zegara hosta. |
+| Oszacowanie odczytów | Pusty lub nierozpoznawalny wynik mógł dać pozytywny wynik kontroli usług init, logcat albo NFC. Checker sprawdza poprawność odczytu i zachowuje kod błędu źródła w poleceniach, które wcześniej kończyły się filtrem potoku. Wymaga dostępnego katalogu tombstones, liczy katalogi `uid_<numer>` na `/acct`, a w kontroli DRM wymaga uruchomionej usługi ClearKey. Pomija sygnatury Bluetooth z obcego procesu, które tylko wspominają nazwę pakietu. |
+| Miejsce na partycjach | Raport v16 zawierał `PASS` z samym `/vendor`. Toybox dobiera wiersz według urządzenia blokowego i może pokazać alias bind mountu, np. `/data_mirror/ref_profiles`. Kontrola przypisuje wynik każdego wywołania `df` do zadanego katalogu i wymaga kompletu `/data`, `/system`, `/vendor`. |
+| Kompozycja | Poprzednia próba zerowała liczniki, włączała zbieranie i na końcu je wyłączała. Teraz mierzy różnicę w dwóch odczytach `-dump` w odstępie 10 s. Brak dostępnych liczników daje `SKIP`, zero klatek daje `WARN`, a zmiana początku okna statystyk lub niespójny przyrost daje `FAIL`. Parser odrzuca zduplikowane liczniki globalne i oddziela sekcję warstw. |
+| Pozostałe parsery | Macierz PCC wymaga dziewięciu poprawnych elementów. Sam nagłówek `Reduce bright colors` nie potwierdza dostępności. Parser Wi-Fi odcina SSID według separatora używanego przez Androida, również przy cudzysłowie wewnątrz SSID. Odrzuca nieprawidłową lub zduplikowaną wartość filtra RA. Rozpoznaje stany BLE oraz tekstowe stany NFC z Androida 12L. Kontrola wersji aparatu pomija sekcję z ukrytym pakietem systemowym. |
+| Baza porównawcza | Duplikaty, błędne statusy i pliki bez rozpoznanych kontroli dają kod 2. AVC jest porównywane we wspólnych źródłach, aby dodatkowy odczyt `dmesg` po uzyskaniu roota nie tworzył fałszywej regresji. Starsza baza bez informacji o źródłach korzysta z grup zbiorczych. Brak porównywalnych danych lub utrata źródła bez wykrytej zmiany daje `SKIP`. Tabela oznacza również pogorszenie `WARN → FAIL`. |
+| Autofokus | Tabela i JSON podają `status` jako `completed`, `aborted` lub `truncated`. `RESTORE_NATIVE` i następny `BEGIN` kończą aktywny skan w tym samym strumieniu PID/TID. Pole `abort_reason` wskazuje zdarzenie. Otwarte skany na końcu pliku mają status `truncated`. `ORIGINAL_LENS_ACK` nie ma pola generacji i jest przypisywany do aktywnego skanu w danym strumieniu. Zdarzenie terminalne nadal wymaga zgodności generacji, trybu i `inputAccepted=1`. |
+
+Odczyt logcat zależy od retencji buforów telefonu. Skoki zegara telefonu po starcie mogą zmieniać kwalifikację wczesnych wpisów i tombstones. Testy prywatności obejmują zwykłe źródła danych osobowych oraz próbki złych wartości. Tekst specjalnie podstawiony w pole zgodne ze składnią metadanych systemowych i nierozpoznawalny jako identyfikator pozostaje granicą walidacji tekstowej.
+
+## Weryfikacja
+
+- `python3 -B -m unittest discover -s tests` w `copies/android-19-port/regress/` dało 46 zaliczonych testów. W tej recenzji katalog tymczasowy procesów testowych wskazywał do `small3-20261203/regress/`.
+- `python3 -B -m unittest discover -s tests -p test_af_timing.py` w `copies/windows-ref-tools/` dało 7 zaliczonych testów.
+- Obie łatki przeszły `patch -p1 --dry-run --fuzz=0` z katalogu `work/`. Dodatkowe nałożenie na kopie plików wejściowych dało pięć plików bajtowo zgodnych z `copies/`.
+- Weryfikacja była offline. Wywołania ADB w testach zastąpiono atrapami. Zachowanie na działającym telefonie pozostaje niezweryfikowane.

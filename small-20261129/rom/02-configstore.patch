@@ -1,0 +1,10 @@
+--- a/android-19/device/msft/talkman/device.mk
++++ b/android-19/device/msft/talkman/device.mk
+@@ -303,6 +303,7 @@
+ # init
+ PRODUCT_PACKAGES += \
+     init.talkman.rc \
++    disable_configstore \
+     init.talkman.usb.rc \
+     init.talkman.sensors.rc \
+     init.talkman.camera.rc \

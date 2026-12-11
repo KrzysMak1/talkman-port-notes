@@ -1,0 +1,109 @@
+--- a/windows-ref-tools/tests/test_glyph_map.py
++++ b/windows-ref-tools/tests/test_glyph_map.py
+@@ -14,7 +14,7 @@
+     "PHOTO", "VIDEO", "PANORAMA", "SETTINGS", "PAUSE", "RESUME",
+     "FLASH_OFF", "FLASH_AUTO", "FLASH_ON", "VIDEO_LIGHT_OFF",
+     "HDR_OFF", "HDR_AUTO", "HDR_ON", "TIMER_OFF", "TIMER_2", "TIMER_5",
+-    "TIMER_10", "FRONT_CAMERA", "CHEVRON_DOWN", "CHEVRON_UP",
++    "TIMER_10", "SLOW_MOTION_ON", "SLOW_MOTION_OFF", "FRONT_CAMERA", "CHEVRON_DOWN", "CHEVRON_UP",
+ } | FALLBACKS
+ JAVA_FONTS = {"CAM": "CamMDL2.ttf", "MDL2": "segmdl2.ttf"}
+ 
+@@ -47,7 +47,7 @@
+         for name, entry in self.glyph_map.items():
+             with self.subTest(name=name):
+                 self.assertEqual(set(entry), {"font", "code", "score", "source_image", "box"})
+-                if name in FALLBACKS:
++                if name in FALLBACKS | {"SLOW_MOTION_ON", "SLOW_MOTION_OFF"}:
+                     self.assertIsNone(entry["score"])
+                     self.assertIsNone(entry["source_image"])
+                     self.assertIsNone(entry["box"])
+--- a/camera-parity-20261113/full-plan/ui-windows-20261122/glyph-map.json
++++ b/camera-parity-20261113/full-plan/ui-windows-20261122/glyph-map.json
+@@ -252,5 +252,19 @@
+     "score": null,
+     "source_image": null,
+     "box": null
++  },
++  "SLOW_MOTION_ON": {
++    "font": "CamMDL2.ttf",
++    "code": "EA79",
++    "score": null,
++    "source_image": null,
++    "box": null
++  },
++  "SLOW_MOTION_OFF": {
++    "font": "CamMDL2.ttf",
++    "code": "EA7A",
++    "score": null,
++    "source_image": null,
++    "box": null
+   }
+ }
+--- a/windows-ref-tools/tests/test_system_font.py
++++ b/windows-ref-tools/tests/test_system_font.py
+@@ -1,14 +1,19 @@
+ import os, re, sys, unittest
++from pathlib import Path
++import xml.etree.ElementTree as ET
+ HERE = os.path.dirname(os.path.abspath(__file__))
+ sys.path.insert(0, os.path.join(HERE, '..', '..', 'camera-parity-20261113', 'full-plan', 'android-return-20261121'))
+ import system_font
+ 
+-TREE = os.path.join(HERE, '..', '..', 'android', 'frameworks', 'base', 'data', 'fonts', 'fonts.xml')
++TREE = os.path.join(HERE, '..', '..', 'android-19', 'frameworks', 'base', 'data', 'fonts', 'fonts.xml')
+ 
+ 
+ class SystemFont(unittest.TestCase):
+     def setUp(self):
+-        self.src = open(TREE, encoding='utf-8').read()
++        tree = Path(TREE)
++        if not tree.is_file():
++            self.skipTest('Brak źródłowego fonts.xml LineageOS 19.1 w android-19')
++        self.src = tree.read_text(encoding='utf-8')
+         self.out = system_font.patch_fonts_xml(self.src)
+ 
+     def family(self, xml, name):
+@@ -35,3 +40,8 @@
+ 
+     def test_idempotent(self):
+         self.assertEqual(system_font.patch_fonts_xml(self.out), self.out)
++
++    def test_preserves_all_weights_and_styles_without_variable_axes(self):
++        fonts = lambda xml: ET.fromstring(xml).find("family[@name='sans-serif']").findall("font")
++        self.assertEqual([f.attrib for f in fonts(self.src)], [f.attrib for f in fonts(self.out)])
++        self.assertTrue(all(len(f) == 0 for f in fonts(self.out)))
+--- a/camera-parity-20261113/full-plan/android-return-20261121/system_font.py
++++ b/camera-parity-20261113/full-plan/android-return-20261121/system_font.py
+@@ -32,12 +32,30 @@
+        'Roboto-Black.ttf': 'SegoeUI-Black.ttf', 'Roboto-BlackItalic.ttf': 'SegoeUI-BoldItalic.ttf'}
+ 
+ 
++# 12L uses one variable Roboto file for both styles and all nine weights.
++VARIABLE_ROBOTO = re.compile(
++    r'(<font weight="([1-9]00)" style="(normal|italic)">)Roboto-Regular\.ttf'
++    r'(?:\s*<axis\b[^>]*/>)+\s*</font>'
++)
++NORMAL_WEIGHTS = ('Light', 'Light', 'Light', 'Regular', 'Semibold',
++                  'Semibold', 'Bold', 'Bold', 'Black')
++
++
++def static_segoe_font(match):
++    opening, weight, style = match.groups()
++    if style == 'italic':
++        face = 'BoldItalic' if int(weight) >= 700 else 'Italic'
++    else:
++        face = NORMAL_WEIGHTS[int(weight) // 100 - 1]
++    return f'{opening}SegoeUI-{face}.ttf</font>'
++
++
+ def patch_fonts_xml(xml):
+     """Swap the files of the first <family name="sans-serif"> only. Idempotent."""
+     m = re.search(r'(<family name="sans-serif">)(.*?)(</family>)', xml, re.S)
+     if not m:
+         raise ValueError('no sans-serif family')
+-    body = m.group(2)
++    body = VARIABLE_ROBOTO.sub(static_segoe_font, m.group(2))
+     for roboto, segoe in MAP.items():
+         body = body.replace('>%s<' % roboto, '>%s<' % segoe)
+     return xml[:m.start(2)] + body + xml[m.end(2):]

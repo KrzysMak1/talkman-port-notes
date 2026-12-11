@@ -1,0 +1,161 @@
+--- a/android-19/device/msft/talkman/rootdir/etc/init.talkman.rc
++++ b/android-19/device/msft/talkman/rootdir/etc/init.talkman.rc
+@@ -617,7 +617,7 @@
+ 
+ service talkman-bootlog /vendor/bin/init.talkman.bootlog.sh
+     user root
+-    group root system log
++    group root cache log
+     disabled
+     oneshot
+     # The script stops itself after <= 1 h; init kills it (and logcat) if it ever hangs.
+@@ -674,8 +674,11 @@
+     group root system
+     disabled
+ 
++# The legacy CNE daemon aborts in libcne even with the modem online.
++# Keep manual startup available for diagnosis.
+ service cnd /vendor/bin/cnd
+     class late_start
++    disabled
+     socket cnd stream 660 root inet
+     group root wakelock
+ 
+@@ -744,14 +747,11 @@
+     write /dev/cpuctl/nnapi-hal/cpu.rt_runtime_us 20000
+     write /dev/cpuctl/dex2oat/cpu.rt_runtime_us 20000
+ 
+-# Crash loops (every ~5 s, each with a tombstone):
+-#  - configstore 1.1 (base_vendor.mk) is not in the device VINTF manifest, so it aborts at register.
+-#    SurfaceFlinger already uses ro.surface_flinger.* defaults; adding it to the manifest could
+-#    change SurfaceFlinger configuration, so it is stopped instead.
+-#  - cnd aborts in libcne (stack protector) while the modem is offline. Revisit with the modem.
++# Safety net for older vendor images which still ship the undeclared ConfigStore HAL.
+ on property:init.svc.vendor.configstore-hal=restarting
+     stop vendor.configstore-hal
+ 
++# Stop retries if cnd is started explicitly for diagnosis.
+ on property:init.svc.cnd=restarting
+     stop cnd
+ 
+--- a/android-19/device/msft/talkman/rootdir/etc/init.talkman.bootlog.sh
++++ b/android-19/device/msft/talkman/rootdir/etc/init.talkman.bootlog.sh
+@@ -9,8 +9,8 @@
+ #   dmesg-first.txt                                  kernel log at post-fs
+ #   dmesg.txt                                        kernel log, refreshed every 5 s
+ #   logcat.txt*                                      logcat -b all (8 x 1 MiB)
+-#   state.txt                                        uptime + init.svc.* every 30 s
+-#   final-*.txt, complete                            written 2 min after boot_completed
++#   state.txt                                        uptime + boot completion every 30 s
++#   complete                                         written 2 min after boot_completed
+ #
+ # Stops 2 minutes after sys.boot_completed=1, or after 1 hour if boot never completes.
+ # Disable: setprop persist.vendor.talkman.bootlog 0
+@@ -18,13 +18,19 @@
+ [ "$(getprop ro.debuggable)" = "1" ] || exit 0
+ [ "$(getprop persist.vendor.talkman.bootlog)" = "0" ] && exit 0
+ 
++# /cache is system:cache 0770. The service is in the cache group.
++umask 077
+ B=/cache/talkman-bootlog
+-mkdir -p $B
+-rm -rf $B/boot.2
+-[ -d $B/boot.1 ] && mv $B/boot.1 $B/boot.2
+-[ -d $B/boot.0 ] && mv $B/boot.0 $B/boot.1
++mkdir -p "$B" || exit 1
++rm -rf "$B/boot.2" || exit 1
++if [ -d "$B/boot.1" ]; then
++    mv "$B/boot.1" "$B/boot.2" || exit 1
++fi
++if [ -d "$B/boot.0" ]; then
++    mv "$B/boot.0" "$B/boot.1" || exit 1
++fi
+ D=$B/boot.0
+-mkdir $D
++mkdir "$D" || exit 1
+ 
+ cat /proc/cmdline > $D/cmdline.txt 2>&1
+ for f in /sys/fs/pstore/*; do
+@@ -39,10 +45,12 @@
+         [ -f "$f" ] && dd if=/dev/null of="$f" conv=notrunc,fsync 2>/dev/null
+     done
+ }
+-# Free KiB on /cache (df -k: Filesystem 1K-blocks Used Available ...).
++# Query only /cache. Toybox df walks and stats unrelated mounts even with a path.
+ cache_free() {
+-    set -- $(df -k /cache 2>/dev/null | tail -n 1)
+-    echo "${4:-0}"
++    cache_stats=$(stat -f -c '%a %S' "$B" 2>/dev/null) || return 1
++    set -- $cache_stats
++    [ "$#" -eq 2 ] || return 1
++    echo $(( $1 * $2 / 1024 ))
+ }
+ flush $D/cmdline.txt $D/dmesg-first.txt $D/prev-*
+ 
+@@ -57,7 +65,8 @@
+         reason=disabled; break
+     fi
+     # Keep at least 16 MiB free on /cache (recovery and OTA use it too).
+-    if [ "$(cache_free)" -lt 16384 ]; then
++    free_kib=$(cache_free) || { reason=cache-stat-failed; break; }
++    if [ "$free_kib" -lt 16384 ]; then
+         reason=cache-full; break
+     fi
+     # (Re)start logcat once logd is up; a crashed logcat is restarted up to 3 times.
+@@ -71,10 +80,7 @@
+     fi
+     dmesg > $D/dmesg.txt 2>&1
+     if [ $((i % 6)) -eq 0 ]; then
+-        {
+-            echo "== uptime $(cat /proc/uptime)"
+-            getprop | grep -E 'init\.svc\.|sys\.boot_completed|vold\.|ro\.crypto\.|bpf\.progs_loaded'
+-        } >> $D/state.txt
++        echo "uptime $(cat /proc/uptime) boot_completed=$(getprop sys.boot_completed)" >> "$D/state.txt"
+     fi
+     flush $D/dmesg.txt $D/state.txt $D/logcat.txt
+     if [ $end -eq 0 ] && [ "$(getprop sys.boot_completed)" = "1" ]; then
+@@ -87,11 +93,8 @@
+ done
+ 
+ dmesg > $D/dmesg.txt 2>&1
+-ps -A > $D/final-ps.txt 2>&1
+-getprop > $D/final-getprop.txt 2>&1
+-ls -l /data/tombstones > $D/final-tombstones.txt 2>&1
+ [ -n "$LC" ] && kill $LC 2>/dev/null
+ [ -n "$LC" ] && wait $LC 2>/dev/null
+ echo "uptime $(cat /proc/uptime) boot_completed=$(getprop sys.boot_completed) stop=${reason:-normal} logcat_restarts=$restarts" > $D/complete
+-flush $D/dmesg.txt $D/final-ps.txt $D/final-getprop.txt $D/final-tombstones.txt $D/complete $D/logcat.txt
++flush $D/dmesg.txt $D/complete $D/logcat.txt
+ exit 0
+--- a/android-19/device/msft/talkman/sepolicy/property.te
++++ b/android-19/device/msft/talkman/sepolicy/property.te
+@@ -20,3 +20,6 @@
+ vendor_restricted_prop(vendor_talkman_video_prop)
+ 
+ vendor_internal_prop(vendor_talkman_wifi_version_prop)
++
++# Userdebug boot recorder switch.
++vendor_internal_prop(vendor_talkman_bootlog_prop)
+--- a/android-19/device/msft/talkman/sepolicy/property_contexts
++++ b/android-19/device/msft/talkman/sepolicy/property_contexts
+@@ -57,3 +57,6 @@
+ # Wi-Fi HAL publishes these two version strings.
+ vendor.wlan.driver.version                    u:object_r:vendor_talkman_wifi_version_prop:s0 exact string
+ vendor.wlan.firmware.version                  u:object_r:vendor_talkman_wifi_version_prop:s0 exact string
++
++# Boot recorder switch.
++persist.vendor.talkman.bootlog                 u:object_r:vendor_talkman_bootlog_prop:s0 exact bool
+--- a/android-19/device/msft/talkman/sepolicy/init-bootlog-sh.te
++++ b/android-19/device/msft/talkman/sepolicy/init-bootlog-sh.te
+@@ -18,3 +18,11 @@
+ allow init-talkman-bootlog-sh pstorefs:dir r_dir_perms;
+ allow init-talkman-bootlog-sh pstorefs:file r_file_perms;
+ 
++
++# The recorder reads only its switch and the platform boot-completion flag.
++get_prop(init-talkman-bootlog-sh, vendor_talkman_bootlog_prop)
++get_prop(init-talkman-bootlog-sh, boot_status_prop)
++
++allow init-talkman-bootlog-sh { proc_cmdline proc_uptime }:file r_file_perms;
++allow init-talkman-bootlog-sh kmsg_device:chr_file { getattr open read };
++allow init-talkman-bootlog-sh logdr_socket:sock_file getattr;
