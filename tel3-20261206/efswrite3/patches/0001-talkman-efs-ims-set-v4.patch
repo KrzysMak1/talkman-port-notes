@@ -1,0 +1,1018 @@
+diff --git a/android-19/device/msft/talkman/telephony/efs-ims/efs_diag.c b/android-19/device/msft/talkman/telephony/efs-ims/efs_diag.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/efs-ims/efs_diag.c
+@@ -0,0 +1,312 @@
++// SPDX-License-Identifier: Apache-2.0
++#define _POSIX_C_SOURCE 200809L
++#include "efs_diag.h"
++#include "efs_protocol.h"
++
++#include <openssl/rand.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++#ifndef TALKMAN_DIAG_STATUS
++#define TALKMAN_DIAG_STATUS "/sys/kernel/debug/diag/status"
++#endif
++
++#ifndef TALKMAN_DIAG_TABLE
++#define TALKMAN_DIAG_TABLE "/sys/kernel/debug/diag/table"
++#endif
++
++enum {
++    DIAG_USB_MUX = 1, DIAG_MEMORY_MUX = 2, DIAG_CALLBACK_MODE = 6,
++    HDLC_FLAG = 0x7e, HDLC_ESCAPE = 0x7d,
++    // Covers four items, two methods per item, a full rollback and readback.
++    MAX_REQUESTS = 192
++};
++
++extern bool Diag_LSM_Init(void *);
++extern bool Diag_LSM_DeInit(void);
++extern void diag_register_callback(int (*callback)(unsigned char *, int, void *), void *);
++extern void diag_switch_logging(int, const char *);
++extern int diag_callback_send_data(int processor, unsigned char *, int);
++
++static struct {
++    pthread_mutex_t lock;
++    pthread_cond_t ready;
++    bool started;
++    bool waiting;
++    bool spc_sent;
++    bool spc_accepted;
++    bool complete;
++    bool discard;
++    bool escaped;
++    bool ambiguous[256];
++    unsigned requests;
++    uint16_t sequence;
++    uint8_t request_prefix[16];
++    size_t prefix_size;
++    int rejection;
++    uint8_t frame[RESPONSE_SIZE + 2];
++    size_t frame_size;
++    uint8_t response[RESPONSE_SIZE];
++    size_t response_size;
++} diag = {.lock = PTHREAD_MUTEX_INITIALIZER};
++
++static bool diag_mode(int expected)
++{
++    FILE *status = fopen(TALKMAN_DIAG_STATUS, "r");
++    if (!status)
++        return false;
++
++    const char *mode = expected == DIAG_USB_MUX ? "logging_mode: 1\n" : "logging_mode: 2\n";
++    char line[256];
++    bool mode_ok = false;
++    bool usb_idle = false;
++    while (fgets(line, sizeof(line), status)) {
++        if (!strncmp(line, "logging_mode:", 13))
++            mode_ok = !strcmp(line, mode);
++        if (!strncmp(line, "usb_connected:", 14))
++            usb_idle = !strcmp(line, "usb_connected: 0\n");
++    }
++    bool ok = !ferror(status) && mode_ok && usb_idle;
++    fclose(status);
++    return ok;
++}
++
++static bool unique_modem_routes(const uint8_t *spc)
++{
++    FILE *table = fopen(TALKMAN_DIAG_TABLE, "r");
++    if (!table)
++        return false;
++
++    const unsigned ops[] = {DIAG_SPC_F, EFS_OPEN, EFS_CLOSE, EFS_READ, EFS_WRITE,
++                            EFS_STAT, EFS_PUT};
++    unsigned matches[sizeof(ops) / sizeof(ops[0])] = {0};
++    char line[256];
++    bool ok = fgets(line, sizeof(line), table) && !strncmp(line, "Client ids: Modem: 0,", 21);
++    while (fgets(line, sizeof(line), table)) {
++        unsigned cmd, subsystem, client, low, high;
++        int pid;
++        if (sscanf(line, "i: %*d, cmd_code: %x, subsys_id: %x, client: %u, "
++                         "cmd_code_lo: %x, cmd_code_hi: %x, process_id: %d",
++                   &cmd, &subsystem, &client, &low, &high, &pid) != 6 ||
++            !strchr(line, '\n')) {
++            ok = false;
++            continue;
++        }
++        for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
++            unsigned opcode = i == 0 ? DIAG_SPC_F : 0x4b;
++            unsigned selector = i == 0 ? spc[1] : 19;
++            unsigned subcommand = i == 0 ? (unsigned)spc[2] | ((unsigned)spc[3] << 8) : ops[i];
++            // Match diag_process_apps_pkt(), including the legacy wildcard.
++            bool wildcard = cmd == 0xff && subsystem == 0xff;
++            bool subsystem_match = subsystem == selector &&
++                                   (cmd == opcode || (cmd == 0xff && opcode == 0x4b));
++            unsigned key = wildcard ? opcode : subcommand;
++            if ((wildcard || subsystem_match) && low <= key && key <= high) {
++                ++matches[i];
++                ok &= client == 0 && pid == -1;
++            }
++        }
++    }
++    ok &= !ferror(table);
++    fclose(table);
++    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i)
++        ok &= matches[i] == 1;
++    return ok;
++}
++
++static bool crc_valid(const uint8_t *frame, size_t length)
++{
++    uint16_t crc = 0xffff;
++    for (size_t i = 0; i < length; ++i) {
++        crc ^= frame[i];
++        for (unsigned bit = 0; bit < 8; ++bit)
++            crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
++    }
++    // X.25 residue including the received low and high FCS bytes.
++    return crc == 0xf0b8;
++}
++
++static void accept_frame(void)
++{
++    if (!diag.waiting || diag.complete || diag.discard || diag.escaped ||
++        diag.frame_size < 3 ||
++        !crc_valid(diag.frame, diag.frame_size))
++        return;
++
++    size_t size = diag.frame_size - 2;
++    uint8_t first = diag.frame[0];
++    bool spc = diag.request_prefix[0] == DIAG_SPC_F;
++    bool security = first == DIAG_BAD_SPC_MODE_F || first == DIAG_BAD_SEC_MODE_F;
++    bool error = security || (first >= 0x13 && first <= 0x15) || first == 0x18;
++    bool echo = size == diag.prefix_size + 1 &&
++                !memcmp(diag.frame + 1, diag.request_prefix, diag.prefix_size);
++    if (error && (echo || (spc && security && size == 1))) {
++        // Correlated DIAG errors echo the request. A bare security error
++        // during SPC is also sufficient to fail closed.
++        diag.rejection = first;
++    } else {
++        if (spc) {
++            if (first != DIAG_SPC_F)
++                return;
++        } else {
++            if (size < 4 || memcmp(diag.frame, diag.request_prefix, 4))
++                return;
++            if (diag.request_prefix[2] == EFS_PUT &&
++                (size < 6 || memcmp(diag.frame + 4, diag.request_prefix + 12, 2)))
++                return;
++        }
++        memcpy(diag.response, diag.frame, size);
++        diag.response_size = size;
++    }
++    diag.complete = true;
++    pthread_cond_signal(&diag.ready);
++}
++
++static int receive(unsigned char *bytes, int size, void *cookie)
++{
++    (void)cookie;
++    pthread_mutex_lock(&diag.lock);
++    for (int i = 0; bytes && i < size; ++i) {
++        uint8_t byte = bytes[i];
++        if (byte == HDLC_FLAG) {
++            accept_frame();
++            diag.frame_size = 0;
++            diag.discard = false;
++            diag.escaped = false;
++            continue;
++        }
++        if (diag.discard)
++            continue;
++        if (!diag.escaped && byte == HDLC_ESCAPE) {
++            diag.escaped = true;
++            continue;
++        }
++        if (diag.frame_size == sizeof(diag.frame)) {
++            diag.discard = true;
++            continue;
++        }
++        diag.frame[diag.frame_size++] = diag.escaped ? byte ^ 0x20 : byte;
++        diag.escaped = false;
++    }
++    pthread_mutex_unlock(&diag.lock);
++    return 0;
++}
++
++const char *efs_diag_start(void)
++{
++    if (!diag_mode(DIAG_USB_MUX))
++        return "diag_not_idle";
++
++    pthread_condattr_t attr;
++    if (pthread_condattr_init(&attr))
++        return "diag_wait_setup_failed";
++    int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++    if (!rc)
++        rc = pthread_cond_init(&diag.ready, &attr);
++    pthread_condattr_destroy(&attr);
++    if (rc)
++        return "diag_wait_setup_failed";
++    if (RAND_bytes((uint8_t *)&diag.sequence, sizeof(diag.sequence)) != 1)
++        return "diag_sequence_setup_failed";
++    if (!Diag_LSM_Init(NULL))
++        return "diag_init_failed";
++    diag.started = true;
++
++    if (!diag_mode(DIAG_USB_MUX))
++        return "diag_not_idle";
++    diag_register_callback(receive, NULL);
++    diag_switch_logging(DIAG_CALLBACK_MODE, NULL);
++    return diag_mode(DIAG_MEMORY_MUX) ? NULL : "diag_switch_failed";
++}
++
++bool efs_diag_stop(void)
++{
++    if (!diag.started)
++        return true;
++    // The local driver's release path restores the initial mux on close.
++    bool stopped = Diag_LSM_DeInit();
++    return diag_mode(DIAG_USB_MUX) && stopped;
++}
++
++bool efs_diag_can_exchange(unsigned op)
++{
++    return op < sizeof(diag.ambiguous) / sizeof(diag.ambiguous[0]) &&
++           !diag.ambiguous[op];
++}
++
++const char *efs_diag_exchange(uint8_t *packet, size_t length,
++                              uint8_t result[static RESPONSE_SIZE], size_t *size, int *code)
++{
++    *code = 0;
++    *size = 0;
++    bool spc = packet[0] == DIAG_SPC_F;
++    unsigned op = spc ? DIAG_SPC_F : packet[2];
++    if (spc && diag.spc_sent)
++        return "spc_already_sent";
++    if (spc && !unique_modem_routes(packet))
++        return "diag_write_route_unverified";
++    if (!spc && !diag.spc_accepted &&
++        (op == EFS_PUT || op == EFS_WRITE ||
++         (op == EFS_OPEN && (packet[4] || packet[5] || packet[6] || packet[7]))))
++        return "spc_required";
++    if (!efs_diag_can_exchange(op))
++        return "ambiguous_reply_after_timeout";
++    if (diag.requests >= MAX_REQUESTS)
++        return "request_limit";
++    if (!diag_mode(DIAG_MEMORY_MUX))
++        return "diag_mode_changed";
++
++    struct timespec deadline;
++    if (clock_gettime(CLOCK_MONOTONIC, &deadline))
++        return "diag_clock_failed";
++    deadline.tv_sec += 3;
++    ++diag.requests;
++
++    pthread_mutex_lock(&diag.lock);
++    if (op == EFS_PUT) {
++        ++diag.sequence;
++        packet[12] = (uint8_t)diag.sequence;
++        packet[13] = (uint8_t)(diag.sequence >> 8);
++    }
++    diag.prefix_size = length < sizeof(diag.request_prefix) ? length : sizeof(diag.request_prefix);
++    memcpy(diag.request_prefix, packet, diag.prefix_size);
++    diag.rejection = 0;
++    diag.complete = false;
++    diag.waiting = true;
++    pthread_mutex_unlock(&diag.lock);
++
++    // Processor zero uses the local driver's registration table.
++    if (spc)
++        diag.spc_sent = true;
++    int rc = diag_callback_send_data(0, packet, (int)length);
++    pthread_mutex_lock(&diag.lock);
++    const char *error = NULL;
++    if (rc) {
++        error = "diag_callback_send";
++    } else {
++        while (!diag.complete && !rc)
++            rc = pthread_cond_timedwait(&diag.ready, &diag.lock, &deadline);
++        if (!diag.complete) {
++            error = "no_matching_reply";
++        } else if (diag.rejection) {
++            error = "diag_rejected";
++            rc = diag.rejection;
++        } else {
++            *size = diag.response_size;
++            memcpy(result, diag.response, *size);
++            if (spc && *size == 2 && result[1] == 1)
++                diag.spc_accepted = true;
++        }
++    }
++    diag.waiting = false;
++    pthread_mutex_unlock(&diag.lock);
++
++    // Other operations have no nonce. A late reply must not satisfy the
++    // next request of that operation, even if a descriptor gets reused.
++    if (error && op != EFS_PUT && !diag.rejection)
++        diag.ambiguous[op] = true;
++    *code = rc;
++    return error;
++}
+diff --git a/android-19/device/msft/talkman/telephony/efs-ims/efs_diag.h b/android-19/device/msft/talkman/telephony/efs-ims/efs_diag.h
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/efs-ims/efs_diag.h
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef TALKMAN_EFS_DIAG_H
++#define TALKMAN_EFS_DIAG_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum { RESPONSE_SIZE = 64 };
++
++const char *efs_diag_start(void);
++bool efs_diag_stop(void);
++bool efs_diag_can_exchange(unsigned op);
++const char *efs_diag_exchange(uint8_t *packet, size_t length,
++                              uint8_t result[static RESPONSE_SIZE], size_t *size, int *code);
++
++#endif
+diff --git a/android-19/device/msft/talkman/telephony/efs-ims/efs_protocol.c b/android-19/device/msft/talkman/telephony/efs-ims/efs_protocol.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/efs-ims/efs_protocol.c
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "efs_protocol.h"
++#include <string.h>
++
++const struct ims_item ims_items[IMS_ITEMS] = {
++    {"/nv/item_files/ims/IMS_enable", 0x00, 0x01},
++    {"/nv/item_files/modem/mmode/voice_domain_pref", 0x00, 0x03},
++    {"/nv/item_files/modem/mmode/sms_domain_pref", 0x00, 0x01},
++    {"/nv/item_files/ims/ims_operation_mode", 0x02, 0x05},
++};
++
++static void put32(uint8_t *out, uint32_t value)
++{
++    for (unsigned i = 0; i < 4; ++i)
++        out[i] = (uint8_t)(value >> (i * 8));
++}
++
++size_t efs_request(uint8_t packet[static 256], enum efs_mode mode, bool with_opmode,
++                   struct efs_request request)
++{
++    if ((mode != EFS_STATUS && mode != EFS_APPLY && mode != EFS_RESTORE) ||
++        request.item >= IMS_ITEMS || request.fd > INT32_MAX)
++        return 0;
++
++    if (request.op == DIAG_SPC_F) {
++        static const uint8_t spc[] = {DIAG_SPC_F, '0', '0', '0', '0', '0', '0'};
++        if (mode == EFS_STATUS || request.item || request.fd || request.type || request.payload ||
++            request.size || request.write_handle)
++            return 0;
++        memcpy(packet, spc, sizeof(spc));
++        return sizeof(spc);
++    }
++    if (request.op != EFS_WRITE && request.write_handle)
++        return 0;
++
++    const struct ims_item *item = &ims_items[request.item];
++    bool writing = request.payload != NULL;
++    bool file_type = request.type == EFS_REGULAR || request.type == EFS_ITEM;
++    if (writing) {
++        if (mode == EFS_STATUS || request.size != 1 ||
++            (request.item >= IMS_BASE_ITEMS && !with_opmode))
++            return 0;
++        if (*request.payload != item->old_value &&
++            (mode != EFS_APPLY || *request.payload != item->new_value))
++            return 0;
++    } else if (request.size || request.type != EFS_UNKNOWN) {
++        return 0;
++    }
++
++    memset(packet, 0, 256);
++    packet[0] = 0x4b;
++    packet[1] = 19;  // Tel2 readback used DIAG_SUBSYS_FS on MPSS.
++    size_t path_offset;
++    switch (request.op) {
++    case EFS_STAT:
++        if (writing || request.fd)
++            return 0;
++        path_offset = 4;
++        break;
++    case EFS_OPEN:
++        if (request.fd || (writing && !file_type))
++            return 0;
++        // EFS2 O_WRONLY | O_TRUNC. O_CREAT (0x40) is absent.
++        if (writing)
++            put32(packet + 4, 0x201);
++        path_offset = 12;
++        break;
++    case EFS_PUT:
++        if (!writing || request.fd || request.type != EFS_ITEM)
++            return 0;
++        // Firmware handler 0xc0bdc200: length, flags, sequence, bytes, path.
++        put32(packet + 4, 1);
++        packet[14] = *request.payload;
++        path_offset = 15;
++        break;
++    case EFS_WRITE:
++        if (!writing || !file_type || !request.write_handle ||
++            request.write_handle->item != request.item || request.write_handle->fd != request.fd ||
++            request.write_handle->value != *request.payload)
++            return 0;
++        packet[2] = EFS_WRITE;
++        put32(packet + 4, request.fd);
++        packet[12] = *request.payload;
++        return 13;
++    case EFS_CLOSE:
++    case EFS_READ:
++        if (writing)
++            return 0;
++        packet[2] = (uint8_t)request.op;
++        put32(packet + 4, request.fd);
++        // Request two bytes at offset zero to detect trailing bytes.
++        if (request.op == EFS_READ)
++            put32(packet + 8, 2);
++        return request.op == EFS_READ ? 16 : 8;
++    default:
++        return 0;
++    }
++
++    packet[2] = (uint8_t)request.op;
++    size_t path_size = strlen(item->path) + 1;
++    memcpy(packet + path_offset, item->path, path_size);
++    return path_offset + path_size;
++}
+diff --git a/android-19/device/msft/talkman/telephony/efs-ims/efs_protocol.h b/android-19/device/msft/talkman/telephony/efs-ims/efs_protocol.h
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/efs-ims/efs_protocol.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: Apache-2.0
++#ifndef TALKMAN_EFS_IMS_PROTOCOL_H
++#define TALKMAN_EFS_IMS_PROTOCOL_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++enum { EFS_OPEN = 2, EFS_CLOSE = 3, EFS_READ = 4, EFS_WRITE = 5, EFS_STAT = 15, EFS_PUT = 38 };
++enum { DIAG_SPC_F = 0x41, DIAG_BAD_SPC_MODE_F = 0x42, DIAG_BAD_SEC_MODE_F = 0x47 };
++enum { IMS_BASE_ITEMS = 3, IMS_ITEMS = 4 };
++enum efs_mode { EFS_STATUS, EFS_APPLY, EFS_RESTORE };
++enum efs_type { EFS_UNKNOWN = 0, EFS_REGULAR = 0100000, EFS_ITEM = 0160000 };
++
++struct ims_item {
++    const char *path;
++    uint8_t old_value;
++    uint8_t new_value;
++};
++
++struct efs_write_handle {
++    size_t item;
++    uint32_t fd;
++    uint8_t value;
++};
++
++struct efs_request {
++    unsigned op;
++    size_t item;
++    uint32_t fd;
++    enum efs_type type;
++    const uint8_t *payload;
++    size_t size;
++    const struct efs_write_handle *write_handle;
++};
++
++extern const struct ims_item ims_items[IMS_ITEMS];
++
++size_t efs_request(uint8_t packet[static 256], enum efs_mode mode, bool with_opmode,
++                   struct efs_request request);
++#endif
+diff --git a/android-19/device/msft/talkman/telephony/efs-ims/talkman-efs-ims-set.c b/android-19/device/msft/talkman/telephony/efs-ims/talkman-efs-ims-set.c
+new file mode 100644
+--- /dev/null
++++ b/android-19/device/msft/talkman/telephony/efs-ims/talkman-efs-ims-set.c
+@@ -0,0 +1,520 @@
++// SPDX-License-Identifier: Apache-2.0
++#define _POSIX_C_SOURCE 200809L
++#include <fcntl.h>
++#include <openssl/sha.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>
++#else
++// The host replay supplies this Bionic function with the other fake imports.
++extern int __system_property_get(const char *, char *);
++#define PROP_VALUE_MAX 92
++#endif
++#include "efs_diag.h"
++#include "efs_protocol.h"
++
++#ifndef TALKMAN_LOCK_PATH
++#define TALKMAN_LOCK_PATH "/data/local/tmp/.talkman-efs-ims-set.lock"
++#endif
++
++enum { OPERATION_FAILED = 1, INVOCATION_FAILED = 2, STATE_UNVERIFIED = 3 };
++static FILE *events;
++
++static void log_line(const char *line)
++{
++    fprintf(events, "%s\n", line);
++}
++
++struct session {
++    enum efs_mode mode;
++    bool with_opmode;
++};
++
++struct file_state {
++    enum efs_type type;
++    uint32_t size;
++    uint8_t value;
++    bool stat_ok;
++    bool read_ok;
++};
++
++static const char write_property[] = "debug.talkman.efs_ims_write";
++
++static uint32_t get32(const uint8_t *in)
++{
++    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) | ((uint32_t)in[2] << 16)
++           | ((uint32_t)in[3] << 24);
++}
++
++static void protocol_error(struct efs_request request, const char *error, long code)
++{
++    fprintf(events, "{\"event\":\"protocol_error\",\"path\":\"%s\",\"op\":%u,"
++           "\"error\":\"%s\",\"code\":%ld}\n",
++           ims_items[request.item].path, request.op, error, code);
++}
++
++static bool exchange(const struct session *session, struct efs_request request,
++                     uint8_t result[static RESPONSE_SIZE], size_t *size)
++{
++    uint8_t packet[256];
++    size_t length = efs_request(packet, session->mode, session->with_opmode, request);
++    if (!length)
++        return false;
++    int code;
++    const char *error = efs_diag_exchange(packet, length, result, size, &code);
++    if (error) {
++        protocol_error(request, error, code);
++        return false;
++    }
++    return true;
++}
++
++static bool check_reply(struct efs_request request, const uint8_t *result, size_t actual,
++                        size_t expected, size_t errno_offset)
++{
++    if (actual != expected) {
++        protocol_error(request, "reply_length", (long)actual);
++        return false;
++    }
++    uint32_t error = get32(result + errno_offset);
++    if (error) {
++        protocol_error(request, "efs_errno", (long)error);
++        return false;
++    }
++    return true;
++}
++
++static bool open_item(const struct session *session, struct efs_request request, uint32_t *fd)
++{
++    request.op = EFS_OPEN;
++    uint8_t result[RESPONSE_SIZE];
++    size_t size;
++    if (!exchange(session, request, result, &size) ||
++        !check_reply(request, result, size, 12, 8))
++        return false;
++    *fd = get32(result + 4);
++    if (*fd > INT32_MAX) {
++        protocol_error(request, "bad_fd", (long)*fd);
++        return false;
++    }
++    return true;
++}
++
++static bool close_item(const struct session *session, size_t index, uint32_t fd)
++{
++    struct efs_request request = {.op = EFS_CLOSE, .item = index, .fd = fd};
++    uint8_t result[RESPONSE_SIZE];
++    size_t size;
++    return exchange(session, request, result, &size) &&
++           check_reply(request, result, size, 8, 4);
++}
++
++static bool read_item(const struct session *session, size_t index, bool allow_empty,
++                      struct file_state *state)
++{
++    struct efs_request request = {.op = EFS_STAT, .item = index};
++    uint8_t result[RESPONSE_SIZE];
++    size_t size;
++    *state = (struct file_state){0};
++    if (!exchange(session, request, result, &size) ||
++        !check_reply(request, result, size, 32, 4))
++        return false;
++
++    state->stat_ok = true;
++    state->type = get32(result + 8) & 0170000u;
++    state->size = get32(result + 12);
++    if ((state->type != EFS_REGULAR && state->type != EFS_ITEM) ||
++        (state->size != 1 && !(allow_empty && !state->size)))
++        return false;
++
++    uint32_t fd;
++    if (!open_item(session, request, &fd))
++        return false;
++    request.op = EFS_READ;
++    request.fd = fd;
++    bool ok = exchange(session, request, result, &size);
++    if (ok) {
++        size_t expected = size == 20 && get32(result + 16) ? 20 : 20 + state->size;
++        ok = check_reply(request, result, size, expected, 16);
++    }
++    if (ok && (size != 20 + state->size || get32(result + 4) != fd || get32(result + 8) != 0 ||
++               get32(result + 12) != state->size)) {
++        protocol_error(request, "readback_fields", 0);
++        ok = false;
++    }
++    if (ok && state->size == 1) {
++        state->value = result[20];
++        state->read_ok = true;
++    }
++    bool closed = close_item(session, index, fd);
++    return ok && closed;
++}
++
++static void log_state(const char *event, size_t index, const struct file_state *state)
++{
++    const struct ims_item *item = &ims_items[index];
++    fprintf(events, "{\"event\":\"%s\",\"path\":\"%s\",\"old\":\"%02x\",\"new\":\"%02x\",",
++           event, item->path, (unsigned)item->old_value, (unsigned)item->new_value);
++    if (state->stat_ok) {
++        fprintf(events, "\"type\":\"%06o\",\"bytes\":%u,", (unsigned)state->type,
++               (unsigned)state->size);
++    } else {
++        fputs("\"type\":null,\"bytes\":null,", events);
++    }
++    if (!state->read_ok) {
++        log_line("\"readback\":null,\"sha256\":null}");
++        return;
++    }
++    uint8_t digest[SHA256_DIGEST_LENGTH];
++    SHA256(&state->value, 1, digest);
++    fprintf(events, "\"readback\":\"%02x\",\"sha256\":\"", (unsigned)state->value);
++    for (size_t i = 0; i < sizeof(digest); ++i)
++        fprintf(events, "%02x", (unsigned)digest[i]);
++    log_line("\"}");
++}
++
++enum write_method { METHOD_NONE, METHOD_PUT, METHOD_OPEN };
++enum write_outcome { WRITE_FAILED, WRITE_UNCHANGED, WRITE_VERIFIED, WRITE_UNACKNOWLEDGED };
++
++struct attempt {
++    enum write_method method;
++    unsigned methods;
++    bool may_have_truncated;
++};
++
++static const char *method_name(enum write_method method)
++{
++    return method == METHOD_PUT ? "put" : "open_write_close";
++}
++
++static bool authenticate(const struct session *session)
++{
++    uint8_t packet[256], result[RESPONSE_SIZE];
++    const struct efs_request request = {.op = DIAG_SPC_F};
++    size_t length = efs_request(packet, session->mode, session->with_opmode, request);
++    size_t size;
++    int code;
++    if (!length)
++        return false;
++
++    const char *error = efs_diag_exchange(packet, length, result, &size, &code);
++    const char *outcome = "malformed";
++    char reply[7] = "null";
++    if (error) {
++        if (!strcmp(error, "diag_rejected")) {
++            bool locked = code == DIAG_BAD_SPC_MODE_F || code == DIAG_BAD_SEC_MODE_F;
++            outcome = locked ? "locked" : "rejected";
++            snprintf(reply, sizeof(reply), "\"%02x\"", (unsigned)code & 0xff);
++        } else {
++            outcome = !strcmp(error, "no_matching_reply") ? "unanswered" : "transport_error";
++        }
++    } else if (size == 2) {
++        snprintf(reply, sizeof(reply), "\"41%02x\"", (unsigned)result[1]);
++        if (result[1] == 0)
++            outcome = "rejected";
++        if (result[1] == 1)
++            outcome = "accepted";
++    }
++    fprintf(events, "{\"event\":\"spc\",\"op\":65,\"outcome\":\"%s\","
++            "\"reply\":%s,\"bytes\":%zu,\"transport\":\"%s\",\"code\":%d}\n",
++            outcome, reply, size, error ? error : "ok", code);
++    return !error && size == 2 && result[1] == 1;
++}
++
++static bool write_command(const struct session *session, struct efs_request request,
++                          enum write_method method, bool *closed,
++                          struct attempt *attempt)
++{
++    uint8_t result[RESPONSE_SIZE];
++    size_t size;
++    if (method == METHOD_PUT) {
++        request.op = EFS_PUT;
++        return exchange(session, request, result, &size) &&
++               check_reply(request, result, size, 10, 6);
++    }
++
++    // Avoid truncating if the session can no longer match WRITE or CLOSE.
++    if (!efs_diag_can_exchange(EFS_OPEN) || !efs_diag_can_exchange(EFS_WRITE) ||
++        !efs_diag_can_exchange(EFS_CLOSE)) {
++        request.op = EFS_OPEN;
++        protocol_error(request, "open_write_close_unavailable", 0);
++        return false;
++    }
++    uint32_t fd;
++    attempt->may_have_truncated = true;
++    if (!open_item(session, request, &fd))
++        return false;
++    struct efs_write_handle handle = {.item = request.item, .fd = fd, .value = *request.payload};
++    request.op = EFS_WRITE;
++    request.fd = fd;
++    request.write_handle = &handle;
++    bool ok = exchange(session, request, result, &size) &&
++              check_reply(request, result, size, 20, 16);
++    if (ok && (get32(result + 4) != fd || get32(result + 8) != 0 ||
++               get32(result + 12) != 1)) {
++        protocol_error(request, "write_reply_fields", 0);
++        ok = false;
++    }
++    *closed = close_item(session, request.item, fd);
++    return ok && *closed;
++}
++
++static enum write_outcome try_method(const struct session *session, size_t index,
++                                     const struct file_state *before, uint8_t target,
++                                     enum write_method method, bool rollback,
++                                     struct attempt *attempt)
++{
++    struct efs_request request = {
++        .item = index, .type = before->type, .payload = &target, .size = 1,
++    };
++    attempt->method = method;
++    attempt->methods |= 1u << method;
++    fprintf(events, "{\"event\":\"write_start\",\"path\":\"%s\",\"method\":\"%s\","
++            "\"phase\":\"%s\",\"bytes\":1,\"target\":\"%02x\"}\n",
++            ims_items[index].path, method_name(method), rollback ? "rollback" : "forward",
++            (unsigned)target);
++    bool closed = true;
++    bool ack = write_command(session, request, method, &closed, attempt);
++    struct file_state state;
++    bool read_ok = read_item(session, index, true, &state);
++    log_state(rollback ? "rollback_readback" : "write_readback", index, &state);
++
++    enum write_outcome outcome = WRITE_FAILED;
++    const char *name = "failed";
++    if (closed && read_ok && state.type == before->type) {
++        if (state.read_ok && state.value == target) {
++            outcome = ack ? WRITE_VERIFIED : WRITE_UNACKNOWLEDGED;
++            name = ack ? "verified" : "target_without_ack";
++        } else if (state.size == before->size && (!state.size || state.value == before->value)) {
++            outcome = WRITE_UNCHANGED;
++            name = "unchanged";
++        }
++    }
++    fprintf(events, "{\"event\":\"write_method\",\"path\":\"%s\",\"method\":\"%s\","
++            "\"phase\":\"%s\",\"ack\":%s,\"outcome\":\"%s\"}\n",
++            ims_items[index].path, method_name(method), rollback ? "rollback" : "forward",
++            ack ? "true" : "false", name);
++    return outcome;
++}
++
++static enum write_outcome write_item(const struct session *session, size_t index,
++                                     const struct file_state *before, uint8_t target,
++                                     enum write_method first, bool rollback,
++                                     struct attempt *attempt)
++{
++    if (before->type == EFS_REGULAR)
++        first = METHOD_OPEN;
++    enum write_outcome outcome = try_method(session, index, before, target, first, rollback,
++                                            attempt);
++    if (outcome != WRITE_UNCHANGED || before->type != EFS_ITEM)
++        return outcome;
++    enum write_method other = first == METHOD_PUT ? METHOD_OPEN : METHOD_PUT;
++    return try_method(session, index, before, target, other, rollback, attempt);
++}
++
++static bool verify(const struct session *session, size_t index, enum efs_type type,
++                   uint8_t target, const char *event)
++{
++    struct file_state state;
++    bool ok = read_item(session, index, false, &state);
++    log_state(event, index, &state);
++    return ok && state.type == type && state.value == target;
++}
++
++static bool recover_old(const struct session *session, size_t index, enum efs_type type,
++                        struct attempt attempt)
++{
++    const struct ims_item *item = &ims_items[index];
++    struct file_state state;
++    bool ok = read_item(session, index, attempt.may_have_truncated, &state);
++    log_state("rollback_check", index, &state);
++    if (!ok || state.type != type)
++        return false;
++    if (state.read_ok && state.value == item->old_value)
++        return true;
++    if (state.read_ok && state.value != item->new_value)
++        return false;
++    // Empty recovery is allowed only after a potentially truncating OPEN
++    // issued by this process, for this already-allowlisted item.
++    enum write_outcome outcome = write_item(session, index, &state, item->old_value,
++                                           attempt.method, true, &attempt);
++    return outcome == WRITE_VERIFIED || outcome == WRITE_UNACKNOWLEDGED;
++}
++
++static int operate(const struct session *session)
++{
++    size_t count = session->mode == EFS_STATUS || session->with_opmode ? IMS_ITEMS : IMS_BASE_ITEMS;
++    struct file_state before[IMS_ITEMS];
++    bool preflight_ok = true;
++    bool needs_write = false;
++    for (size_t i = 0; i < count; ++i) {
++        const struct ims_item *item = &ims_items[i];
++        bool ok = read_item(session, i, false, &before[i]);
++        log_state(session->mode == EFS_STATUS ? "status" : "preflight", i, &before[i]);
++        if (session->mode == EFS_APPLY)
++            ok = ok && before[i].value == item->old_value;
++        if (session->mode == EFS_RESTORE)
++            ok = ok && (before[i].value == item->old_value || before[i].value == item->new_value);
++        needs_write |= before[i].value != item->old_value;
++        preflight_ok &= ok;
++        if (!ok && session->mode != EFS_STATUS)
++            break;
++    }
++    if (!preflight_ok || session->mode == EFS_STATUS)
++        return preflight_ok ? 0 : OPERATION_FAILED;
++    if (session->mode == EFS_RESTORE && !needs_write)
++        return 0;
++    if (!authenticate(session))
++        return OPERATION_FAILED;
++
++    struct attempt attempts[IMS_ITEMS] = {0};
++    unsigned probed = 0;
++    enum write_method preferred = METHOD_PUT;
++    bool failed = false;
++    size_t index = 0;
++    for (size_t step = 0; step < count; ++step) {
++        index = session->mode == EFS_APPLY ? step : count - 1 - step;
++        const struct ims_item *item = &ims_items[index];
++        uint8_t target = session->mode == EFS_APPLY ? item->new_value : item->old_value;
++        if (!verify(session, index, before[index].type, before[index].value, "before_write")) {
++            failed = true;
++            break;
++        }
++        if (before[index].value == target)
++            continue;
++
++        // Once the first method works, test the other on the next item.
++        enum write_method first = preferred;
++        if ((probed & (1u << METHOD_PUT)) == 0)
++            first = METHOD_PUT;
++        else if ((probed & (1u << METHOD_OPEN)) == 0)
++            first = METHOD_OPEN;
++        enum write_outcome outcome = write_item(session, index, &before[index], target, first,
++                                                false, &attempts[index]);
++        if (outcome != WRITE_VERIFIED) {
++            failed = true;
++            break;
++        }
++        probed |= attempts[index].methods;
++        preferred = attempts[index].method;
++    }
++    if (!failed) {
++        for (size_t i = 0; i < count; ++i) {
++            uint8_t target = session->mode == EFS_APPLY ? ims_items[i].new_value
++                                                        : ims_items[i].old_value;
++            failed |= !verify(session, i, before[i].type, target, "final_readback");
++        }
++    }
++    if (!failed)
++        return 0;
++
++    bool restored = true;
++    for (size_t i = count; i-- > 0;) {
++        if (attempts[i].method != METHOD_NONE)
++            restored &= recover_old(session, i, before[i].type, attempts[i]);
++    }
++    // A restore may have stopped before visiting some of the NEW items.
++    if (session->mode == EFS_RESTORE) {
++        for (size_t i = 0; i < count; ++i)
++            restored &= verify(session, i, before[i].type, ims_items[i].old_value,
++                               "rollback_final_readback");
++    }
++    return restored ? OPERATION_FAILED : STATE_UNVERIFIED;
++}
++
++static bool parse_options(int argc, char **argv, struct session *session)
++{
++    if (argc < 2)
++        return false;
++    if (!strcmp(argv[1], "--status"))
++        return argc == 2;
++    if (!strcmp(argv[1], "--apply"))
++        session->mode = EFS_APPLY;
++    else if (!strcmp(argv[1], "--restore"))
++        session->mode = EFS_RESTORE;
++    else
++        return false;
++
++    bool approved = false;
++    for (int i = 2; i < argc; ++i) {
++        if (!session->with_opmode && !strcmp(argv[i], "--with-opmode")) {
++            session->with_opmode = true;
++        } else if (!approved && !strcmp(argv[i], "--i-have-owner-approval") && i + 1 < argc &&
++                   !strcmp(argv[i + 1], "20261206-ims-minimal")) {
++            approved = true;
++            ++i;
++        } else {
++            return false;
++        }
++    }
++    return approved;
++}
++
++static int lock_session(void)
++{
++    int fd = open(TALKMAN_LOCK_PATH, O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
++                  0600);
++    struct stat status;
++    if (fd >= 0 && (fstat(fd, &status) || !S_ISREG(status.st_mode) ||
++                    status.st_uid != geteuid() || status.st_nlink != 1 ||
++                    flock(fd, LOCK_EX | LOCK_NB))) {
++        close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++int main(int argc, char **argv)
++{
++    struct session session = {.mode = EFS_STATUS};
++    // libdiag can print to stdout. Keep those diagnostics off the JSON stream.
++    int log_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
++    if (log_fd < 0)
++        return INVOCATION_FAILED;
++    events = fdopen(log_fd, "w");
++    if (!events) {
++        close(log_fd);
++        return INVOCATION_FAILED;
++    }
++    if (dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
++        return INVOCATION_FAILED;
++    setvbuf(events, NULL, _IOLBF, 0);
++    if (!parse_options(argc, argv, &session)) {
++        log_line("{\"event\":\"arguments_rejected\","
++             "\"usage\":\"talkman-efs-ims-set-v4 --status | (--apply|--restore) "
++             "[--with-opmode] --i-have-owner-approval 20261206-ims-minimal\"}");
++        return INVOCATION_FAILED;
++    }
++    if (session.mode != EFS_STATUS) {
++        char value[PROP_VALUE_MAX];
++        if (__system_property_get(write_property, value) != 1 || value[0] != '1') {
++            log_line("{\"event\":\"write_property_disabled\"}");
++            return INVOCATION_FAILED;
++        }
++    }
++    int lock = lock_session();
++    if (lock < 0) {
++        log_line("{\"event\":\"session_setup_failed\"}");
++        return INVOCATION_FAILED;
++    }
++    const char *error = efs_diag_start();
++    int result = INVOCATION_FAILED;
++    if (error) {
++        fprintf(events, "{\"event\":\"%s\"}\n", error);
++    } else {
++        log_line("{\"event\":\"diag_callback_ready\",\"subsystem\":19}");
++        result = operate(&session);
++    }
++    if (!efs_diag_stop()) {
++        log_line("{\"event\":\"diag_cleanup_unverified\"}");
++        if (result != STATE_UNVERIFIED)
++            result = OPERATION_FAILED;
++    }
++    close(lock);
++    fprintf(events, "{\"event\":\"result\",\"code\":%d}\n", result);
++    return result;
++}

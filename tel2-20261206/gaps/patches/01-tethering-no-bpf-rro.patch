@@ -1,0 +1,38 @@
+--- a/android-19/device/msft/talkman/device.mk
++++ b/android-19/device/msft/talkman/device.mk
+@@ -427,6 +427,7 @@
+ # 26.11.2026 and is archived in android-19-port/xphone-archive-20261126.
+ DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
+ PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay
++PRODUCT_PACKAGES += TalkmanTetheringNoBpf
+ 
+ # Adreno 418: no SurfaceFlinger window blur, HWUI on Skia GLES (no Vulkan).
+ PRODUCT_SYSTEM_PROPERTIES += \
+--- /dev/null
++++ b/android-19/device/msft/talkman/rro/TetheringNoBpf/Android.bp
+@@ -0,0 +1,6 @@
++// SPDX-License-Identifier: Apache-2.0
++runtime_resource_overlay {
++    name: "TalkmanTetheringNoBpf",
++    product_specific: true,
++    sdk_version: "current",
++}
+--- /dev/null
++++ b/android-19/device/msft/talkman/rro/TetheringNoBpf/AndroidManifest.xml
+@@ -0,0 +1,9 @@
++<manifest xmlns:android="http://schemas.android.com/apk/res/android"
++    package="org.lineageos.talkman.overlay.tethering">
++    <application android:hasCode="false"/>
++    <overlay
++        android:targetPackage="com.android.networkstack.tethering"
++        android:targetName="TetheringConfig"
++        android:isStatic="true"
++        android:priority="0"/>
++</manifest>
+--- /dev/null
++++ b/android-19/device/msft/talkman/rro/TetheringNoBpf/res/values/config.xml
+@@ -0,0 +1,4 @@
++<resources>
++    <!-- Talkman's Linux 3.10 does not implement bpf(2). -->
++    <bool name="config_tether_enable_bpf_offload">false</bool>
++</resources>
