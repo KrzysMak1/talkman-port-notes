@@ -1,0 +1,45 @@
+diff --git a/audio/common/all-versions/default/service/service.cpp b/audio/common/all-versions/default/service/service.cpp
+index 147d062..507be54 100644
+--- a/audio/common/all-versions/default/service/service.cpp
++++ b/audio/common/all-versions/default/service/service.cpp
+@@ -23,6 +23,8 @@
+ #include <cutils/properties.h>
+ #include <hidl/HidlTransportSupport.h>
+ #include <hidl/LegacySupport.h>
++#include <hidl/ServiceManagement.h>
++#include <android/hidl/manager/1.0/IServiceManager.h>
+ #include <hwbinder/ProcessState.h>
+ 
+ using namespace android::hardware;
+@@ -35,8 +37,21 @@ using InterfacesList = std::vector<std::string>;
+  *  If all fail, return false.
+  */
+ template <class Iter>
+-static bool registerPassthroughServiceImplementations(Iter first, Iter last) {
++static bool registerPassthroughServiceImplementations(Iter first, Iter last,
++                                                      bool declaredOnly = false) {
+     for (; first != last; ++first) {
++        if (declaredOnly) {
++            // Query the manifest before dlopen: an undeclared legacy optional
++            // HAL can initialize/deinitialize shared calibration even though
++            // registration will fail. In particular, SoundTrigger must not
++            // tear down the primary audio HAL's active calibration owner.
++            using Transport = android::hidl::manager::V1_0::IServiceManager::Transport;
++            auto manager = defaultServiceManager();
++            if (!manager) continue;
++            auto transport = manager->getTransport(*first, "default");
++            if (!transport.isOk() || static_cast<Transport>(transport) == Transport::EMPTY)
++                continue;
++        }
+         if (registerPassthroughServiceImplementation(*first) == OK) {
+             return true;
+         }
+@@ -107,7 +122,7 @@ int main(int /* argc */, char* /* argv */ []) {
+     for (const auto& listIter : optionalInterfaces) {
+         auto iter = listIter.begin();
+         const std::string& interfaceFamilyName = *iter++;
+-        ALOGW_IF(!registerPassthroughServiceImplementations(iter, listIter.end()),
++        ALOGW_IF(!registerPassthroughServiceImplementations(iter, listIter.end(), true),
+                  "Could not register %s", interfaceFamilyName.c_str());
+     }
+ 

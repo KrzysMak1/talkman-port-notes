@@ -1,0 +1,58 @@
+diff --git a/configs/cgroups.json b/configs/cgroups.json
+index 6daa7ac..122e10d 100644
+--- a/configs/cgroups.json
++++ b/configs/cgroups.json
+@@ -6,19 +6,20 @@
+       "Mode": "0755",
+       "UID": "system",
+       "GID": "system"
++    },
++    {
++      "Controller": "freezer",
++      "Path": "/acct",
++      "Mode": "0755",
++      "UID": "system",
++      "GID": "system",
++      "Optional": true
+     }
+   ],
+   "Cgroups2": {
+     "Path": "/acct",
+     "Mode": "0755",
+     "UID": "system",
+-    "GID": "system",
+-    "Controllers": [
+-      {
+-        "Controller": "freezer",
+-        "Path": ".",
+-        "Mode": "0000"
+-      }
+-    ]
++    "GID": "system"
+   }
+ }
+diff --git a/configs/task_profiles.json b/configs/task_profiles.json
+new file mode 100644
+index 0000000..1713dcb
+--- /dev/null
++++ b/configs/task_profiles.json
+@@ -0,0 +1,9 @@
++{
++  "Attributes": [
++    {
++      "Name": "FreezerStateV1",
++      "Controller": "freezer",
++      "File": "freezer.state"
++    }
++  ]
++}
+diff --git a/freezer/freezer.mk b/freezer/freezer.mk
+new file mode 100644
+index 0000000..deca978
+--- /dev/null
++++ b/freezer/freezer.mk
+@@ -0,0 +1,4 @@
++# cgroups.json is already installed by device.mk. CachedAppOptimizer defaults
++# to enabled after the Binder and kernel freezer capability checks succeed.
++PRODUCT_COPY_FILES += \
++    device/msft/talkman/configs/task_profiles.json:$(TARGET_COPY_OUT_VENDOR)/etc/task_profiles.json

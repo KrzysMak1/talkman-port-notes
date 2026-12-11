@@ -1,0 +1,19 @@
+diff --git a/services/core/java/com/android/server/pm/PackageManagerService.java b/services/core/java/com/android/server/pm/PackageManagerService.java
+index efd792b1..a55d7877 100644
+--- a/services/core/java/com/android/server/pm/PackageManagerService.java
++++ b/services/core/java/com/android/server/pm/PackageManagerService.java
+@@ -8954,13 +8954,10 @@ public class PackageManagerService extends IPackageManager.Stub
+         return mComputer.canViewInstantApps(callingUid, userId);
+     }
+ 
++    // Retained for the existing JNI registration in system_server.
+     private static native boolean isDebuggable();
+ 
+     public static boolean isMicrogSigned(AndroidPackage p) {
+-        if (!isDebuggable()) {
+-            return false;
+-        }
+-
+         // Allowlist the following apps:
+         // * com.android.vending - microG Companion
+         // * com.google.android.gms - microG Services

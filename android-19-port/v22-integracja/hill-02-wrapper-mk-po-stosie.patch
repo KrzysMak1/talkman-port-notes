@@ -1,0 +1,67 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -4,6 +4,7 @@
+  */
+ #define _GNU_SOURCE
+ #include <dlfcn.h>
++#include <unistd.h>
+ #include <errno.h>
+ #include <pthread.h>
+ #include <stdint.h>
+@@ -252,6 +253,27 @@
+         && lib->group_off.regs[0].address == 0x0104 && lib->group_off.regs[0].value == 0;
+ }
+ 
++static void select_hill_flash(void *open_original)
++{
++    char enabled[PROPERTY_VALUE_MAX];
++    Dl_info info;
++
++    property_get("persist.camera.talkman.hillflash", enabled, "0");
++    if (strcmp(enabled, "1") != 0)
++        return;
++    if (access("/sys/devices/virtual/talkman_hill/flash0/hill_torch", R_OK) != 0
++            || !dladdr(open_original, &info)
++            || !expected_library(original_library, (uintptr_t)info.dli_fbase)
++            || memcmp(original_library->slave.flash, "sky81296", sizeof("sky81296")) != 0) {
++        __android_log_print(ANDROID_LOG_ERROR, TAG,
++                "TALKMAN_HILL_VENDOR backend or Clark ABI unavailable");
++        return;
++    }
++    memset(original_library->slave.flash, 0, sizeof(original_library->slave.flash));
++    memcpy(original_library->slave.flash, "hill", sizeof("hill"));
++    __android_log_print(ANDROID_LOG_INFO, TAG, "TALKMAN_HILL_VENDOR flash_name=hill");
++}
++
+ /* Program 0x3123 explicitly on each switch, including the modes without
+  * phase data. The HFR descriptor has no DT 0x36 or PDAF grid. */
+ static int program_pdaf_bottom_lines(struct ducati_sensor_lib *lib, int all_routed_modes)
+@@ -401,6 +423,7 @@
+                 "PDAFALL_TABLE rc=%d phase_mask=0x%x hfr_mode=4",
+                 result, result ? 0 : 0x6f);
+     }
++    select_hill_flash((void *)open_original);
+     char enabled[PROPERTY_VALUE_MAX];
+     property_get(ENABLE_PROPERTY, enabled, "1");
+     int longexp = strcmp(enabled, "1") == 0;
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
+@@ -1,7 +1,7 @@
+ LOCAL_PATH := $(call my-dir)
+ # ROM 24.11.2026: pinned to the bytes on the phone (17f2da8e, full-plan/rear-video-iommu-20261118/
+ # geometry/candidate, built from imx230_longexp_wrapper.c + windows_geometry.c in this directory).
+-ifneq ($(filter true,$(TALKMAN_PDAF_SENSOR_LAB) $(TALKMAN_WINGAINSPLIT_LAB)),)
++ifneq ($(filter true,$(TALKMAN_PDAF_SENSOR_LAB) $(TALKMAN_WINGAINSPLIT_LAB) $(TALKMAN_HILL_FLASH)),)
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := libmmcamera_mot_imx230_longexp
+ LOCAL_SRC_FILES := imx230_longexp_wrapper.c windows_geometry.c winmodes.c
+@@ -10,6 +10,9 @@
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror -fvisibility=hidden
+ LOCAL_SHARED_LIBRARIES := liblog libcutils libdl
+ LOCAL_MODULE_SYMLINKS := libmmcamera_mot_imx230.so
++ifeq ($(TALKMAN_HILL_FLASH),true)
++LOCAL_REQUIRED_MODULES := libflash_hill
++endif
+ include $(BUILD_SHARED_LIBRARY)
+ else
+ include $(CLEAR_VARS)

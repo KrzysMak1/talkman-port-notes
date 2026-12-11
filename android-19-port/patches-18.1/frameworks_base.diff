@@ -1,0 +1,422 @@
+diff --git a/core/jni/android_hardware_camera2_DngCreator.cpp b/core/jni/android_hardware_camera2_DngCreator.cpp
+index 4fad239b..0966e065 100644
+--- a/core/jni/android_hardware_camera2_DngCreator.cpp
++++ b/core/jni/android_hardware_camera2_DngCreator.cpp
+@@ -32,7 +32,10 @@
+ #include <utils/Vector.h>
+ #include <utils/String8.h>
+ #include <system/camera_metadata.h>
++#include <camera_metadata_hidden.h>
+ #include <camera/CameraMetadata.h>
++#include <camera/VendorTagDescriptor.h>
++#include "android_hardware_camera2_DngProfile.h"
+ #include <img_utils/DngUtils.h>
+ #include <img_utils/TagDefinitions.h>
+ #include <img_utils/TiffIfd.h>
+@@ -1214,6 +1217,23 @@ static void DngCreator_init(JNIEnv* env, jobject thiz, jobject characteristicsPt
+     DngCreator_setNativeContext(env, thiz, nativeContext);
+ }
+ 
++// Resolve by registered vendor name/metadata vendor id; never assume its tag id.
++static bool getOriginalLumiaDngProfile(CameraMetadata &metadata, LumiaDngProfile *out) {
++    sp<VendorTagDescriptor> descriptor = VendorTagDescriptor::getGlobalVendorTagDescriptor();
++    sp<VendorTagDescriptorCache> cache = VendorTagDescriptorCache::getGlobalVendorTagCache();
++    if (cache.get()) {
++        const camera_metadata_t *buffer = metadata.getAndLock();
++        const metadata_vendor_id_t vendorId = get_camera_metadata_vendor_id(buffer);
++        metadata.unlock(buffer);
++        cache->getVendorTagDescriptor(vendorId, &descriptor);
++    }
++    uint32_t tag = 0;
++    if (CameraMetadata::getTagFromName("org.lineageos.lumia.camera.windowsDngProfile",
++            descriptor.get(), &tag) != OK) return false;
++    camera_metadata_entry entry = metadata.find(tag);
++    return entry.type == TYPE_BYTE && parseLumiaDngProfile(entry.data.u8, entry.count, out);
++}
++
+ static sp<TiffWriter> DngCreator_setup(JNIEnv* env, jobject thiz, uint32_t imageWidth,
+         uint32_t imageHeight) {
+ 
+@@ -1230,6 +1250,28 @@ static sp<TiffWriter> DngCreator_setup(JNIEnv* env, jobject thiz, uint32_t image
+ 
+     sp<TiffWriter> writer = new TiffWriter();
+ 
++    LumiaDngProfile originalProfile;
++    const bool originalLumiaDng = getOriginalLumiaDngProfile(characteristics, &originalProfile);
++    if (originalLumiaDng) {
++        // The HAL exposes a fingerprint-guarded, versioned ORIGINAL profile.
++        // Only this writer's copy changes. Required public forward matrices and
++        // every other Camera2 consumer retain their existing metadata contract.
++        camera_metadata_rational_t color[2][9], calibration[2][9];
++        static_assert(sizeof(color) == sizeof(originalProfile.color), "DNG rational ABI");
++        memcpy(color, originalProfile.color, sizeof(color));
++        memcpy(calibration, originalProfile.calibration, sizeof(calibration));
++        if (characteristics.update(ANDROID_SENSOR_REFERENCE_ILLUMINANT1, &originalProfile.illuminant[0], 1) != OK ||
++            characteristics.update(ANDROID_SENSOR_REFERENCE_ILLUMINANT2, &originalProfile.illuminant[1], 1) != OK ||
++            characteristics.update(ANDROID_SENSOR_COLOR_TRANSFORM1, color[0], 9) != OK ||
++            characteristics.update(ANDROID_SENSOR_COLOR_TRANSFORM2, color[1], 9) != OK ||
++            characteristics.update(ANDROID_SENSOR_CALIBRATION_TRANSFORM1, calibration[0], 9) != OK ||
++            characteristics.update(ANDROID_SENSOR_CALIBRATION_TRANSFORM2, calibration[1], 9) != OK) {
++            jniThrowException(env, "java/lang/IllegalStateException", "Unable to apply original DNG profile");
++            return nullptr;
++        }
++    }
++
++
+     uint32_t preXMin = 0;
+     uint32_t preYMin = 0;
+     uint32_t preWidth = 0;
+@@ -1278,6 +1320,12 @@ static sp<TiffWriter> DngCreator_setup(JNIEnv* env, jobject thiz, uint32_t image
+     }
+ 
+     writer->addIfd(TIFF_IFD_0);
++    if (originalLumiaDng) {
++        static const char name[] = "Lumia 950 Halogen - Daylight";
++        BAIL_IF_INVALID_RET_NULL_SP(writer->addEntry(TAG_PROFILENAME, sizeof(name),
++                reinterpret_cast<const uint8_t *>(name), TIFF_IFD_0), env, TAG_PROFILENAME, writer);
++    }
++
+ 
+     status_t err = OK;
+ 
+@@ -1717,7 +1765,9 @@ static sp<TiffWriter> DngCreator_setup(JNIEnv* env, jobject thiz, uint32_t image
+         }
+     }
+ 
+-    if (isBayer) {
++    if (isBayer && !originalLumiaDng) {
++        // Standard Android validation is unchanged; original CM-only DNG omits
++        // forward TIFF tags without deleting mandatory public characteristics.
+         // Set forward transforms
+         camera_metadata_entry entry1 =
+             characteristics.find(ANDROID_SENSOR_FORWARD_MATRIX1);
+diff --git a/packages/SystemUI/Android.bp b/packages/SystemUI/Android.bp
+index c78630c0..0d1457df 100644
+--- a/packages/SystemUI/Android.bp
++++ b/packages/SystemUI/Android.bp
+@@ -42,6 +42,8 @@ android_library {
+         "res",
+     ],
+     static_libs: [
++        // Talkman compile-time layouts inflate this class inside SystemUI.
++        "libtalkman-glass",
+         "WindowManager-Shell",
+         "SystemUIPluginLib",
+         "SystemUISharedLib",
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+index f1727ec9..db9805c9 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+@@ -87,6 +87,9 @@ public abstract class ActivatableNotificationView extends ExpandableOutlineView
+      */
+     protected static final int NO_COLOR = 0;
+ 
++    /** Resource-miss fallback. Never 0xffffffff — that paints a white plate. */
++    private static final int FALLBACK_BACKGROUND_COLOR = 0xff111111;
++
+     private static final Interpolator ACTIVATE_INVERSE_INTERPOLATOR
+             = new PathInterpolator(0.6f, 0, 0.5f, 1);
+     private static final Interpolator ACTIVATE_INVERSE_ALPHA_INTERPOLATOR
+@@ -167,13 +170,27 @@ public abstract class ActivatableNotificationView extends ExpandableOutlineView
+     }
+ 
+     private void updateColors() {
+-        mNormalColor = mContext.getColor(R.color.notification_material_background_color);
+-        mTintedRippleColor = mContext.getColor(
+-                R.color.notification_ripple_tinted_color);
+-        mNormalRippleColor = mContext.getColor(
+-                R.color.notification_ripple_untinted_color);
+-        mDimmedAlpha = Color.alpha(mContext.getColor(
+-                R.color.notification_material_background_dimmed_color));
++        mNormalColor = colorFromResource(R.color.notification_material_background_color,
++                FALLBACK_BACKGROUND_COLOR);
++        mTintedRippleColor = colorFromResource(R.color.notification_ripple_tinted_color,
++                FALLBACK_BACKGROUND_COLOR);
++        mNormalRippleColor = colorFromResource(R.color.notification_ripple_untinted_color,
++                FALLBACK_BACKGROUND_COLOR);
++        mDimmedAlpha = Color.alpha(colorFromResource(
++                R.color.notification_material_background_dimmed_color,
++                FALLBACK_BACKGROUND_COLOR));
++    }
++
++    private int colorFromResource(int resId, int fallback) {
++        Context ctx = mContext != null ? mContext : getContext();
++        if (ctx == null) {
++            return fallback;
++        }
++        try {
++            return ctx.getColor(resId);
++        } catch (RuntimeException ignored) {
++            return fallback;
++        }
+     }
+ 
+     private void initDimens() {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+index 6986ad75..0858bcc3 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+@@ -930,6 +930,12 @@ public class NotificationStackScrollLayout extends ViewGroup implements ScrollAd
+ 
+     @ShadeViewRefactor(RefactorComponent.DECORATOR)
+     private void drawBackground(Canvas canvas) {
++        if (canvas == null || mSections == null || mSections.length == 0
++                || mSections[0] == null
++                || mSections[mSections.length - 1] == null) {
++            updateClipping();
++            return;
++        }
+         int lockScreenLeft = mSidePaddings;
+         int lockScreenRight = getWidth() - mSidePaddings;
+         int lockScreenTop = mSections[0].getCurrentBounds().top;
+@@ -938,35 +944,45 @@ public class NotificationStackScrollLayout extends ViewGroup implements ScrollAd
+         int hiddenTop = mTopPadding;
+ 
+         float yProgress = 1 - mInterpolatedHideAmount;
+-        float xProgress = mHideXInterpolator.getInterpolation(
+-                (1 - mLinearHideAmount) * mBackgroundXFactor);
++        float xProgress = 1f;
++        if (mHideXInterpolator != null) {
++            xProgress = mHideXInterpolator.getInterpolation(
++                    (1 - mLinearHideAmount) * mBackgroundXFactor);
++        }
+ 
+         int left = (int) MathUtils.lerp(hiddenLeft, lockScreenLeft, xProgress);
+         int right = (int) MathUtils.lerp(hiddenLeft, lockScreenRight, xProgress);
+         int top = (int) MathUtils.lerp(hiddenTop, lockScreenTop, yProgress);
+         int bottom = (int) MathUtils.lerp(hiddenTop, lockScreenBottom, yProgress);
+-        mBackgroundAnimationRect.set(
+-                left,
+-                top,
+-                right,
+-                bottom);
++        if (mBackgroundAnimationRect != null) {
++            mBackgroundAnimationRect.set(
++                    left,
++                    top,
++                    right,
++                    bottom);
++        }
+ 
+         int backgroundTopAnimationOffset = top - lockScreenTop;
+         // TODO(kprevas): this may not be necessary any more since we don't display the shelf in AOD
+         boolean anySectionHasVisibleChild = false;
+         for (NotificationSection section : mSections) {
+-            if (section.needsBackground()) {
++            if (section != null && section.needsBackground()) {
+                 anySectionHasVisibleChild = true;
+                 break;
+             }
+         }
+         boolean shouldDrawBackground;
+-        if (mKeyguardBypassController.getBypassEnabled() && onKeyguard()) {
++        if (mKeyguardBypassController != null
++                && mKeyguardBypassController.getBypassEnabled() && onKeyguard()) {
+             shouldDrawBackground = isPulseExpanding();
+         } else {
+-            shouldDrawBackground = !mAmbientState.isDozing() || anySectionHasVisibleChild;
++            shouldDrawBackground = mAmbientState == null
++                    || !mAmbientState.isDozing() || anySectionHasVisibleChild;
+         }
+-        if (shouldDrawBackground) {
++        // X-phone: do not paint the solid stack plate over TalkmanGlassView.
++        // Stock gate is config_drawNotificationBackground; skip the fill either way.
++        // ExpandableView children still layout and draw.
++        if (shouldDrawBackground && mShouldDrawNotificationBackground) {
+             drawBackgroundRects(canvas, left, right, top, backgroundTopAnimationOffset);
+         }
+ 
+@@ -991,42 +1007,11 @@ public class NotificationStackScrollLayout extends ViewGroup implements ScrollAd
+      */
+     private void drawBackgroundRects(Canvas canvas, int left, int right, int top,
+             int animationYOffset) {
+-        int backgroundRectTop = top;
+-        int lastSectionBottom =
+-                mSections[0].getCurrentBounds().bottom + animationYOffset;
+-        int currentLeft = left;
+-        int currentRight = right;
+-        boolean first = true;
+-        for (NotificationSection section : mSections) {
+-            if (!section.needsBackground()) {
+-                continue;
+-            }
+-            int sectionTop = section.getCurrentBounds().top + animationYOffset;
+-            int ownLeft = Math.min(Math.max(left, section.getCurrentBounds().left), right);
+-            int ownRight = Math.max(Math.min(right, section.getCurrentBounds().right), ownLeft);
+-            // If sections are directly adjacent to each other, we don't want to draw them
+-            // as separate roundrects, as the rounded corners right next to each other look
+-            // bad.
+-            if (sectionTop - lastSectionBottom > DISTANCE_BETWEEN_ADJACENT_SECTIONS_PX
+-                    || ((currentLeft != ownLeft || currentRight != ownRight) && !first)) {
+-                canvas.drawRoundRect(currentLeft,
+-                        backgroundRectTop,
+-                        currentRight,
+-                        lastSectionBottom,
+-                        mCornerRadius, mCornerRadius, mBackgroundPaint);
+-                backgroundRectTop = sectionTop;
+-            }
+-            currentLeft = ownLeft;
+-            currentRight = ownRight;
+-            lastSectionBottom =
+-                    section.getCurrentBounds().bottom + animationYOffset;
+-            first = false;
++        // Always skip the solid round-rect plate so glass shows. Signature kept.
++        if (canvas == null || mSections == null || !mShouldDrawNotificationBackground) {
++            return;
+         }
+-        canvas.drawRoundRect(currentLeft,
+-                backgroundRectTop,
+-                currentRight,
+-                lastSectionBottom,
+-                mCornerRadius, mCornerRadius, mBackgroundPaint);
++        return;
+     }
+ 
+     private void drawHeadsUpBackground(Canvas canvas) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+index 686b8712..97653cc9 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+@@ -106,9 +106,10 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, OnCo
+     }
+ 
+     /**
+-     * Default alpha value for most scrims.
++     * Lock-screen behind-scrim alpha. Stock 0.2f hides TalkmanGlassView
++     * under scrim_behind; 0.08f leaves the bevel readable.
+      */
+-    protected static final float KEYGUARD_SCRIM_ALPHA = 0.2f;
++    protected static final float KEYGUARD_SCRIM_ALPHA = 0.08f;
+     /**
+      * Scrim opacity when the phone is about to wake-up.
+      */
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
+index 2db36f4a..fe9ef458 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
+@@ -81,7 +81,8 @@ public enum ScrimState {
+             mBubbleTint = Color.TRANSPARENT;
+ 
+             mFrontAlpha = 0;
+-            mBehindAlpha = mScrimBehindAlphaKeyguard;
++            // Stock field tracks KEYGUARD_SCRIM_ALPHA; pin lock dim so glass reads.
++            mBehindAlpha = ScrimController.KEYGUARD_SCRIM_ALPHA;
+             mBubbleAlpha = 0;
+         }
+     },
+@@ -254,7 +255,7 @@ public enum ScrimState {
+     float mBehindAlpha;
+     float mBubbleAlpha;
+ 
+-    float mScrimBehindAlphaKeyguard;
++    float mScrimBehindAlphaKeyguard = ScrimController.KEYGUARD_SCRIM_ALPHA;
+     float mDefaultScrimAlpha;
+     ScrimView mScrimInFront;
+     ScrimView mScrimBehind;
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/policy/MobileSignalController.java b/packages/SystemUI/src/com/android/systemui/statusbar/policy/MobileSignalController.java
+index eb2d9bce..0c1e7c67 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/policy/MobileSignalController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/policy/MobileSignalController.java
+@@ -343,7 +343,11 @@ public class MobileSignalController extends SignalController<
+                     || (mCurrentState.iconGroup == TelephonyIcons.NOT_DEFAULT_DATA
+                             && mCurrentState.defaultDataOff));
+             boolean noInternet = mCurrentState.inetCondition == 0;
+-            boolean cutOut = dataDisabled || noInternet;
++            // talkman (24.11.2026): Windows Phone always shows the plain signal bars; the data
++            // state is told by the RAT icon only. The AOSP cut-out (SRC_IN clear of the corner +
++            // "x") is never drawn: with mobile data off it is the only state and the bars were
++            // not visible on this device. dataDisabled/noInternet stay in the content description.
++            boolean cutOut = false;
+             return SignalDrawable.getState(level, getNumLevels(), cutOut);
+         } else if (mCurrentState.enabled) {
+             return SignalDrawable.getEmptyState(getNumLevels());
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 28724e2e..5dcec387 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -527,6 +527,10 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+     boolean mFocusReleasedGoToSleep;
+     boolean mIsFocusPressed;
+     boolean mIsLongPress;
++    // talkman (Windows Lumia camera key, User Guide p.80): the camera was started by this press
++    boolean mCameraLaunchedDuringPress;
++    // locked or screen off: "press and hold the camera key for a couple of seconds"
++    private static final int TALKMAN_CAMERA_LOCKED_HOLD_MS = 1000;
+ 
+     // During wakeup by volume keys, we still need to capture subsequent events
+     // until the key is released. This is required since the beep sound is produced
+@@ -809,6 +813,11 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 case MSG_CAMERA_LONG_PRESS:
+                     KeyEvent event = (KeyEvent) msg.obj;
+                     mIsLongPress = true;
++                    // Windows Lumia: holding the camera key starts the camera while it is held,
++                    // not on release
++                    if (mCameraLaunch && !mCameraLaunchedDuringPress) {
++                        mCameraLaunchedDuringPress = launchCameraFromKey("android.policy:CAMERA_KEY_HOLD");
++                    }
+                     break;
+             }
+         }
+@@ -1783,6 +1792,24 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    /** Starts the still camera (secure variant over the keyguard) and wakes the screen. */
++    private boolean launchCameraFromKey(String reason) {
++        final boolean interactive = isScreenOn();
++        final boolean keyguardActive = mKeyguardDelegate != null &&
++                (interactive ? isKeyguardShowingAndNotOccluded() : mKeyguardDelegate.isShowing());
++        final Intent intent = new Intent(keyguardActive ?
++                MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE :
++                MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
++        if (isAlreadyRunning(intent)) {
++            return false;
++        }
++        Slog.i(TAG, "talkman camera key: " + reason + " keyguard=" + keyguardActive + " interactive=" + interactive);
++        wakeUp(SystemClock.uptimeMillis(), mAllowTheaterModeWakeFromKey,
++                PowerManager.WAKE_REASON_CAMERA_LAUNCH, reason);
++        startActivityAsUser(intent, UserHandle.CURRENT_OR_SELF);
++        return true;
++    }
++
+     private void launchCameraAction() {
+         sendCloseSystemWindows();
+         Intent intent = new Intent(lineageos.content.Intent.ACTION_SCREEN_CAMERA_GESTURE);
+@@ -4458,16 +4485,36 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 }
+                 if (down) {
+                     mIsLongPress = false;
++                    if (event.getRepeatCount() == 0) {
++                        mCameraLaunchedDuringPress = false;
++                    }
++                    // Windows Lumia: with the phone unlocked, pressing the camera key switches
++                    // the camera on (the key goes to the camera app when it is already in front)
++                    if (mCameraLaunch && interactive && !keyguardActive && event.getRepeatCount() == 0
++                            && !isAlreadyRunning(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))) {
++                        mCameraLaunchedDuringPress = launchCameraFromKey("android.policy:CAMERA_KEY");
++                        if (mCameraLaunchedDuringPress) {
++                            result &= ~ACTION_PASS_TO_USER;
++                            break;
++                        }
++                    }
+ 
+                     KeyEvent newEvent = new KeyEvent(event.getDownTime(), event.getEventTime(),
+                             event.getAction(), keyCode, 0);
+                     Message msg = mHandler.obtainMessage(MSG_CAMERA_LONG_PRESS, newEvent);
+                     msg.setAsynchronous(true);
+-                    mHandler.sendMessageDelayed(msg, ViewConfiguration.getLongPressTimeout());
++                    mHandler.sendMessageDelayed(msg, interactive && !keyguardActive ?
++                            ViewConfiguration.getLongPressTimeout() : TALKMAN_CAMERA_LOCKED_HOLD_MS);
+                     // Consume key down events of all presses.
+                     break;
+                 } else {
+                     mHandler.removeMessages(MSG_CAMERA_LONG_PRESS);
++                    if (mCameraLaunchedDuringPress) {
++                        // started while the key was held: the release belongs to that launch
++                        mCameraLaunchedDuringPress = false;
++                        result &= ~ACTION_PASS_TO_USER;
++                        break;
++                    }
+                     // Consume key up events of long presses only.
+                     if (mIsLongPress && mCameraLaunch) {
+                         Intent intent;

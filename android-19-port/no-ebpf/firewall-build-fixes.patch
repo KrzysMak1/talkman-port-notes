@@ -1,0 +1,37 @@
+--- a/system/netd/server/FirewallController.cpp
++++ b/system/netd/server/FirewallController.cpp
+@@ -455,7 +455,10 @@
+ }
+ 
+ void FirewallController::dumpLegacyRuleGenerations(netdutils::DumpWriter& dw) const {
+-    for (const auto& [name, state] : mLegacyRuleStates) {
++    for (const auto& entry : mLegacyRuleStates) {
++        // C++17 lambdas cannot capture structured bindings; use plain references.
++        const auto& name = entry.first;
++        const auto& state = entry.second;
+         const auto applied = [&](size_t i) {
+             return state.appliedGeneration[i].has_value()
+                     ? std::to_string(*state.appliedGeneration[i]) : "unknown";
+--- a/system/netd/server/FirewallControllerTest.cpp
++++ b/system/netd/server/FirewallControllerTest.cpp
+@@ -30,7 +30,6 @@
+ #include "FirewallController.h"
+ #include "IptablesBaseTest.h"
+ 
+-using android::base::Join;
+ using android::base::WriteStringToFile;
+ 
+ namespace android {
+@@ -68,9 +67,10 @@
+     EXPECT_EQ(0, mFw.setUidRule(DOZABLE, 54321, ALLOW));
+     expectIptablesRestoreCommands(std::vector<std::string>{});
+ 
++    using Case = std::tuple<ChildChain, const char*, bool, int32_t>;
+     for (const auto& [chain, name, allowlist, uid] : {
+-            std::tuple{STANDBY, "fw_standby", false, 12345},
+-            std::tuple{DOZABLE, "fw_dozable", true, 54321}}) {
++            Case{STANDBY, "fw_standby", false, 12345},
++            Case{DOZABLE, "fw_dozable", true, 54321}}) {
+         EXPECT_EQ(0, mFw.enableChildChains(chain, true));
+         expectIptablesRestoreCommands(ExpectedIptablesCommands{
+                 {V4, makeUidRules(V4, name, allowlist, {uid})},

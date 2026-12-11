@@ -1,0 +1,149 @@
+diff --git a/lineage_talkman.mk b/lineage_talkman.mk
+index 148607c..f653bc6 100644
+--- a/lineage_talkman.mk
++++ b/lineage_talkman.mk
+@@ -20,7 +20,11 @@
+ # m37 lab ramdisk: must be set before vendor/lineage/config/common.mk
+ # (via common_full_phone). userdebug otherwise writes ro.adb.secure=1
+ # and the 7s MBA window stays authorizing (/data adb_keys not mounted).
++ifneq ($(filter userdebug eng,$(TARGET_BUILD_VARIANT)),)
+ WITH_ADB_INSECURE := true
++else
++WITH_ADB_INSECURE :=
++endif
+ 
+ # Off-mode charging screen uses the original Windows battery bitmaps
+ # (device/msft/talkman/charger), not lineage_charger_animation. Must be set
+diff --git a/microg/microg.mk b/microg/microg.mk
+index 36c3f9a..eb0db41 100644
+--- a/microg/microg.mk
++++ b/microg/microg.mk
+@@ -1,5 +1,5 @@
+ # microG (Services + Companion) as privileged system apps. Signature spoofing is LineageOS 19.1's
+-# built-in restricted variant (PackageManagerService.isMicrogSigned, debuggable builds only).
++# built-in restricted variant (PackageManagerService.isMicrogSigned).
+ PRODUCT_PACKAGES += \
+     GmsCore \
+     FakeStore
+diff --git a/rootdir/etc/fstab.talkman b/rootdir/etc/fstab.talkman
+index 2e6f784..4d04ad1 100644
+--- a/rootdir/etc/fstab.talkman
++++ b/rootdir/etc/fstab.talkman
+@@ -24,4 +24,4 @@
+ /dev/block/platform/soc.0/f9824900.sdhci/by-name/persistent   /persistent     emmc    defaults                                                        recoveryonly
+ /devices/soc.0/f9200000.ssusb/f9200000.dwc3/xhci-hcd.0.auto/usb*    auto      auto    defaults                                                        voldmanaged=usb:auto
+ /devices/soc.0/f98a4900.sdhci/mmc_host*                       auto            auto    defaults                                                        voldmanaged=sdcard1:auto,encryptable=footer
+-/dev/block/zram0                                              none            swap    defaults                                                        zramsize=1073741824,notrim
++/dev/block/zram0                                              none            swap    defaults                                                        zramsize=1207959552,notrim
+diff --git a/rootdir/etc/init.talkman.bootlog.sh b/rootdir/etc/init.talkman.bootlog.sh
+index a07b789..ed4180e 100755
+--- a/rootdir/etc/init.talkman.bootlog.sh
++++ b/rootdir/etc/init.talkman.bootlog.sh
+@@ -15,6 +15,7 @@
+ # Stops 2 minutes after sys.boot_completed=1, or after 1 hour if boot never completes.
+ # Disable: setprop persist.vendor.talkman.bootlog 0
+ 
++[ "$(getprop ro.debuggable)" = "1" ] || exit 0
+ [ "$(getprop persist.vendor.talkman.bootlog)" = "0" ] && exit 0
+ 
+ B=/cache/talkman-bootlog
+diff --git a/rootdir/etc/init.talkman.rc b/rootdir/etc/init.talkman.rc
+index 26a1794..3dcd402 100644
+--- a/rootdir/etc/init.talkman.rc
++++ b/rootdir/etc/init.talkman.rc
+@@ -144,9 +144,11 @@ on property:sys.boot_completed=1
+ 
+ on init
+ 
+-    write /sys/block/zram0/comp_algorithm lz4
++    # Use the kernel's built-in default (LZO). This driver can accept an
++    # unavailable compressor name and then fail when setting disksize.
+     write /sys/block/zram0/max_comp_streams 4
+ 
++    write /proc/sys/vm/swappiness 70
+     write /proc/sys/vm/page-cluster 0
+ 
+     # Gadget is g_android (CONFIG_USB_G_ANDROID). init.talkman.usb.rc
+diff --git a/sepolicy/file.te b/sepolicy/file.te
+index 357e0ec..dc3a846 100644
+--- a/sepolicy/file.te
++++ b/sepolicy/file.te
+@@ -7,6 +7,7 @@ type sysfs_power_management, fs_type, sysfs_type;
+ type sysfs_surfaceflinger, fs_type, sysfs_type;
+ 
+ type sysfs_rndis, fs_type, sysfs_type;
++type talkman_proc_swappiness, fs_type, proc_type;
+ 
+ # file type for irqbalance socket
+ type msm_irqbalance_socket, file_type;
+diff --git a/sepolicy/genfs_contexts b/sepolicy/genfs_contexts
+index 35a91f1..291de07 100644
+--- a/sepolicy/genfs_contexts
++++ b/sepolicy/genfs_contexts
+@@ -1,4 +1,5 @@
+ # proc
++genfscon proc /sys/vm/swappiness                u:object_r:talkman_proc_swappiness:s0
+ genfscon proc /irq                               u:object_r:proc_irq:s0
+ genfscon proc /sys/kernel/sched_migration_fixup  u:object_r:proc_kernel_sched:s0
+ genfscon proc /sys/kernel/sched_upmigrate        u:object_r:proc_kernel_sched:s0
+diff --git a/sepolicy/init.te b/sepolicy/init.te
+index f101942..5b0a6f8 100644
+--- a/sepolicy/init.te
++++ b/sepolicy/init.te
+@@ -8,7 +8,9 @@ allow init sysfs_lge_handle_panic_param:dir search;
+ allow init sysfs_lge_handle_panic_param:file rw_file_perms;
+ allow init sysfs_usb:file { open read write getattr setattr };
+ allow init sysfs_usb:dir r_dir_perms;
+-allow init init-usb-sh_exec:file { read open getattr execute execute_no_trans };
++userdebug_or_eng(`
++    allow init init-usb-sh_exec:file { read open getattr execute execute_no_trans };
++')
+ allow init sysfs_devices_block:dir { search open };
+ allow init sysfs_devices_block:file { read write open getattr setattr };
+ allow init sysfs_wlan_fwpath:file { read open write getattr setattr open };
+@@ -23,8 +25,10 @@ allow init sysfs_rfkill0:file { read open write getattr setattr };
+ allow init sysfs_rfkill0:lnk_file rw_file_perms;
+ 
+ # init.talkman.bt.sh (post-fs exec): persist BD_ADDR chmod / strip sample / OTP
+-allow init vendor_shell_exec:file { read open getattr execute execute_no_trans };
+-allow init vendor_toolbox_exec:file rx_file_perms;
++userdebug_or_eng(`
++    allow init vendor_shell_exec:file { read open getattr execute execute_no_trans };
++    allow init vendor_toolbox_exec:file rx_file_perms;
++')
+ allow init persist_file:file { read write getattr setattr unlink };
+ 
+ allow init sysfs:file { setattr getattr };
+@@ -53,7 +57,9 @@ allow init persist_file:dir { search write add_name relabelfrom };
+ allow init persist_camera_file:dir create_dir_perms;
+ 
+ # chmod /vendor/etc/gps.conf izat.conf (on boot + post-fs-data)
+-allow init gps_conf_file:file { getattr setattr };
++userdebug_or_eng(`
++    allow init gps_conf_file:file { getattr setattr };
++')
+ allow init firmware_file:dir mounton;
+ 
+ # mkdir /data/misc/camera, /data/vendor/camera (qcamerasvr)
+diff --git a/sepolicy/vendor_init.te b/sepolicy/vendor_init.te
+index 12616b7..0ee77e3 100644
+--- a/sepolicy/vendor_init.te
++++ b/sepolicy/vendor_init.te
+@@ -1,5 +1,6 @@
+ allow vendor_init time_data_file:dir { search setattr };
+ allow vendor_init time_data_file:file setattr;
++allow vendor_init talkman_proc_swappiness:file w_file_perms;
+ 
+ # init.talkman.rc mkdir /persist/camera, /data/vendor/camera, /data/vendor/location
+ allow vendor_init persist_file:dir { search write add_name relabelfrom };
+@@ -9,7 +10,9 @@ allow vendor_init vendor_camera_data_file:dir create_dir_perms;
+ allow vendor_init location_data_file:dir create_dir_perms;
+ 
+ # chmod /vendor/etc/gps.conf
+-allow vendor_init gps_conf_file:file { getattr setattr };
++userdebug_or_eng(`
++    allow vendor_init gps_conf_file:file { getattr setattr };
++')
+ 
+ # init.talkman.rc on charger / on boot ICL
+ allow vendor_init sysfs_battery:dir r_dir_perms;
