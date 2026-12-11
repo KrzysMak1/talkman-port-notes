@@ -1,0 +1,271 @@
+diff --git a/packages/SystemUI/Android.bp b/packages/SystemUI/Android.bp
+index 26ff7b18..093e4e72 100644
+--- a/packages/SystemUI/Android.bp
++++ b/packages/SystemUI/Android.bp
+@@ -86,6 +86,8 @@ android_library {
+         "res",
+     ],
+     static_libs: [
++        // Talkman layouts inflate TalkmanGlassView in SystemUI.
++        "libtalkman-glass",
+         "WindowManager-Shell",
+         "SystemUIAnimationLib",
+         "SystemUIPluginLib",
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/connectivity/MobileSignalController.java b/packages/SystemUI/src/com/android/systemui/statusbar/connectivity/MobileSignalController.java
+index 523c12e4..d3f13bf2 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/connectivity/MobileSignalController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/connectivity/MobileSignalController.java
+@@ -330,12 +330,8 @@ public class MobileSignalController extends SignalController<MobileState, Mobile
+             if (mInflateSignalStrengths) {
+                 level++;
+             }
+-            boolean dataDisabled = mCurrentState.userSetup
+-                    && (mCurrentState.iconGroup == TelephonyIcons.DATA_DISABLED
+-                    || (mCurrentState.iconGroup == TelephonyIcons.NOT_DEFAULT_DATA
+-                            && mCurrentState.defaultDataOff));
+-            boolean noInternet = mCurrentState.inetCondition == 0;
+-            boolean cutOut = dataDisabled || noInternet;
++            // Talkman shows the full signal bars even with mobile data off.
++            boolean cutOut = false;
+             return SignalDrawable.getState(level, getNumLevels(), cutOut);
+         } else if (mCurrentState.enabled) {
+             return SignalDrawable.getEmptyState(getNumLevels());
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+index 63cb4ae3..8448df7c 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+@@ -32,7 +32,6 @@ import android.view.animation.PathInterpolator;
+ 
+ import com.android.internal.jank.InteractionJankMonitor;
+ import com.android.internal.jank.InteractionJankMonitor.Configuration;
+-import com.android.settingslib.Utils;
+ import com.android.systemui.Gefingerpoken;
+ import com.android.systemui.R;
+ import com.android.systemui.animation.Interpolators;
+@@ -77,6 +76,9 @@ public abstract class ActivatableNotificationView extends ExpandableOutlineView
+      * or {@link #setOverrideTintColor(int, float)}.
+      */
+     protected static final int NO_COLOR = 0;
++
++    private static final int FALLBACK_BACKGROUND_COLOR = 0xff111111;
++
+     /**
+      * The content of the view should start showing at animation progress value of
+      * #ALPHA_APPEAR_START_FRACTION.
+@@ -145,12 +147,21 @@ public abstract class ActivatableNotificationView extends ExpandableOutlineView
+     }
+ 
+     private void updateColors() {
+-        mNormalColor = Utils.getColorAttrDefaultColor(mContext,
+-                com.android.internal.R.attr.colorSurface);
+-        mTintedRippleColor = mContext.getColor(
+-                R.color.notification_ripple_tinted_color);
+-        mNormalRippleColor = mContext.getColor(
+-                R.color.notification_ripple_untinted_color);
++        mNormalColor = colorFromResource(R.color.notification_material_background_color);
++        mTintedRippleColor = colorFromResource(R.color.notification_ripple_tinted_color);
++        mNormalRippleColor = colorFromResource(R.color.notification_ripple_untinted_color);
++    }
++
++    private int colorFromResource(int resId) {
++        Context context = mContext != null ? mContext : getContext();
++        if (context != null) {
++            try {
++                return context.getColor(resId);
++            } catch (RuntimeException ignored) {
++                // Keep a dark background when an overlay cannot resolve the color.
++            }
++        }
++        return FALLBACK_BACKGROUND_COLOR;
+     }
+ 
+     /**
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+index c14e2f96..0215fcbc 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/stack/NotificationStackScrollLayout.java
+@@ -151,11 +151,6 @@ public class NotificationStackScrollLayout extends ViewGroup implements Dumpable
+      * Sentinel value for no current active pointer. Used by {@link #mActivePointerId}.
+      */
+     private static final int INVALID_POINTER = -1;
+-    /**
+-     * The distance in pixels between sections when the sections are directly adjacent (no visible
+-     * gap is drawn between them). In this case we don't want to round their corners.
+-     */
+-    private static final int DISTANCE_BETWEEN_ADJACENT_SECTIONS_PX = 1;
+     private boolean mKeyguardBypassEnabled;
+ 
+     private ExpandHelper mExpandHelper;
+@@ -720,11 +715,17 @@ public class NotificationStackScrollLayout extends ViewGroup implements Dumpable
+ 
+     @ShadeViewRefactor(RefactorComponent.DECORATOR)
+     protected void onDraw(Canvas canvas) {
++        if (canvas == null || (mShouldDrawNotificationBackground
++                && (mSections == null || mSections.length == 0 || mSections[0] == null
++                || mSections[mSections.length - 1] == null))) {
++            updateClipping();
++            return;
++        }
+         if (mShouldDrawNotificationBackground
+                 && (mSections[0].getCurrentBounds().top
+                 < mSections[mSections.length - 1].getCurrentBounds().bottom
+-                || mAmbientState.isDozing())) {
+-            drawBackground(canvas);
++                || (mAmbientState != null && mAmbientState.isDozing()))) {
++            updateBackgroundGeometry();
+         } else if (mInHeadsUpPinnedMode || mHeadsUpAnimatingAway) {
+             drawHeadsUpBackground(canvas);
+         }
+@@ -784,7 +785,7 @@ public class NotificationStackScrollLayout extends ViewGroup implements Dumpable
+     }
+ 
+     @ShadeViewRefactor(RefactorComponent.DECORATOR)
+-    private void drawBackground(Canvas canvas) {
++    private void updateBackgroundGeometry() {
+         int lockScreenLeft = mSidePaddings;
+         int lockScreenRight = getWidth() - mSidePaddings;
+         int lockScreenTop = mSections[0].getCurrentBounds().top;
+@@ -793,8 +794,8 @@ public class NotificationStackScrollLayout extends ViewGroup implements Dumpable
+         int hiddenTop = mTopPadding;
+ 
+         float yProgress = 1 - mInterpolatedHideAmount;
+-        float xProgress = mHideXInterpolator.getInterpolation(
+-                (1 - mLinearHideAmount) * mBackgroundXFactor);
++        float xProgress = mHideXInterpolator != null ? mHideXInterpolator.getInterpolation(
++                (1 - mLinearHideAmount) * mBackgroundXFactor) : 1f;
+ 
+         int left = (int) MathUtils.lerp(hiddenLeft, lockScreenLeft, xProgress);
+         int right = (int) MathUtils.lerp(hiddenLeft, lockScreenRight, xProgress);
+@@ -806,84 +807,10 @@ public class NotificationStackScrollLayout extends ViewGroup implements Dumpable
+                 right,
+                 bottom);
+ 
+-        int backgroundTopAnimationOffset = top - lockScreenTop;
+-        // TODO(kprevas): this may not be necessary any more since we don't display the shelf in AOD
+-        boolean anySectionHasVisibleChild = false;
+-        for (NotificationSection section : mSections) {
+-            if (section.needsBackground()) {
+-                anySectionHasVisibleChild = true;
+-                break;
+-            }
+-        }
+-        boolean shouldDrawBackground;
+-        if (mKeyguardBypassEnabled && onKeyguard()) {
+-            shouldDrawBackground = isPulseExpanding();
+-        } else {
+-            shouldDrawBackground = !mAmbientState.isDozing() || anySectionHasVisibleChild;
+-        }
+-        if (shouldDrawBackground) {
+-            drawBackgroundRects(canvas, left, right, top, backgroundTopAnimationOffset);
+-        }
+-
++        // Keep the clip geometry while leaving TalkmanGlassView visible between rows.
+         updateClipping();
+     }
+ 
+-    /**
+-     * Draws round rects for each background section.
+-     *
+-     * We want to draw a round rect for each background section as defined by {@link #mSections}.
+-     * However, if two sections are directly adjacent with no gap between them (e.g. on the
+-     * lockscreen where the shelf can appear directly below the high priority section, or while
+-     * scrolling the shade so that the top of the shelf is right at the bottom of the high priority
+-     * section), we don't want to round the adjacent corners.
+-     *
+-     * Since {@link Canvas} doesn't provide a way to draw a half-rounded rect, this means that we
+-     * need to coalesce the backgrounds for adjacent sections and draw them as a single round rect.
+-     * This method tracks the top of each rect we need to draw, then iterates through the visible
+-     * sections.  If a section is not adjacent to the previous section, we draw the previous rect
+-     * behind the sections we've accumulated up to that point, then start a new rect at the top of
+-     * the current section.  When we're done iterating we will always have one rect left to draw.
+-     */
+-    private void drawBackgroundRects(Canvas canvas, int left, int right, int top,
+-            int animationYOffset) {
+-        int backgroundRectTop = top;
+-        int lastSectionBottom =
+-                mSections[0].getCurrentBounds().bottom + animationYOffset;
+-        int currentLeft = left;
+-        int currentRight = right;
+-        boolean first = true;
+-        for (NotificationSection section : mSections) {
+-            if (!section.needsBackground()) {
+-                continue;
+-            }
+-            int sectionTop = section.getCurrentBounds().top + animationYOffset;
+-            int ownLeft = Math.min(Math.max(left, section.getCurrentBounds().left), right);
+-            int ownRight = Math.max(Math.min(right, section.getCurrentBounds().right), ownLeft);
+-            // If sections are directly adjacent to each other, we don't want to draw them
+-            // as separate roundrects, as the rounded corners right next to each other look
+-            // bad.
+-            if (sectionTop - lastSectionBottom > DISTANCE_BETWEEN_ADJACENT_SECTIONS_PX
+-                    || ((currentLeft != ownLeft || currentRight != ownRight) && !first)) {
+-                canvas.drawRoundRect(currentLeft,
+-                        backgroundRectTop,
+-                        currentRight,
+-                        lastSectionBottom,
+-                        mCornerRadius, mCornerRadius, mBackgroundPaint);
+-                backgroundRectTop = sectionTop;
+-            }
+-            currentLeft = ownLeft;
+-            currentRight = ownRight;
+-            lastSectionBottom =
+-                    section.getCurrentBounds().bottom + animationYOffset;
+-            first = false;
+-        }
+-        canvas.drawRoundRect(currentLeft,
+-                backgroundRectTop,
+-                currentRight,
+-                lastSectionBottom,
+-                mCornerRadius, mCornerRadius, mBackgroundPaint);
+-    }
+-
+     private void drawHeadsUpBackground(Canvas canvas) {
+         int left = mSidePaddings;
+         int right = getWidth() - mSidePaddings;
+@@ -1416,7 +1343,7 @@ public class NotificationStackScrollLayout extends ViewGroup implements Dumpable
+             mIsClipped = clipped;
+         }
+ 
+-        if (mAmbientState.isHiddenAtAll()) {
++        if (mAmbientState != null && mAmbientState.isHiddenAtAll()) {
+             clipToOutline = false;
+             invalidateOutline();
+             if (isFullyHidden()) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+index 4b678cc1..96c89bcc 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+@@ -137,9 +137,10 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+     }
+ 
+     /**
+-     * Default alpha value for most scrims.
++     * Lock-screen behind-scrim alpha. Stock 0.2f hides TalkmanGlassView
++     * under scrim_behind; 0.08f leaves the bevel readable.
+      */
+-    protected static final float KEYGUARD_SCRIM_ALPHA = 0.2f;
++    protected static final float KEYGUARD_SCRIM_ALPHA = 0.08f;
+     /**
+      * Scrim opacity when the phone is about to wake-up.
+      */
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
+index e388f160..b0777bcd 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimState.java
+@@ -79,6 +79,7 @@ public enum ScrimState {
+             mNotifTint = mClipQsScrim ? Color.BLACK : Color.TRANSPARENT;
+ 
+             mFrontAlpha = 0;
++            // With QS clipping enabled the notification scrim carries the keyguard dim.
+             mBehindAlpha = mClipQsScrim ? 1 : mScrimBehindAlphaKeyguard;
+             mNotifAlpha = mClipQsScrim ? mScrimBehindAlphaKeyguard : 0;
+             if (mClipQsScrim) {
+@@ -276,7 +277,7 @@ public enum ScrimState {
+     float mBehindAlpha;
+     float mNotifAlpha;
+ 
+-    float mScrimBehindAlphaKeyguard;
++    float mScrimBehindAlphaKeyguard = ScrimController.KEYGUARD_SCRIM_ALPHA;
+     float mDefaultScrimAlpha;
+     ScrimView mScrimInFront;
+     ScrimView mScrimBehind;

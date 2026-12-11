@@ -1,0 +1,723 @@
+diff --git a/arch/arm64/boot/Makefile b/arch/arm64/boot/Makefile
+index cb680efc..a5ca440a 100644
+--- a/arch/arm64/boot/Makefile
++++ b/arch/arm64/boot/Makefile
+@@ -26,6 +26,13 @@ DTB_LIST := $(dtb-y)
+ endif
+ DTB_OBJS := $(addprefix $(obj)/dts/,$(DTB_LIST))
+ 
++ifeq ($(TALKMAN_COMPAT_DTBS),1)
++TALKMAN_COMPAT_DIR := $(srctree)/arch/arm64/boot/dts/mmo/compat
++DTB_OBJS := $(TALKMAN_COMPAT_DIR)/talkman-camera-duke.dtb $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
++quiet_cmd_talkman_compat = CAT     $@
++      cmd_talkman_compat = (cd $(TALKMAN_COMPAT_DIR) && sha256sum -c SHA256SUMS) && cat $(obj)/Image.gz $(DTB_OBJS) > $@
++endif
++
+ $(obj)/Image: vmlinux FORCE
+ 	$(call if_changed,objcopy)
+ 
+@@ -35,8 +42,13 @@ $(obj)/Image-dtb: $(obj)/Image $(DTB_OBJS) FORCE
+ $(obj)/Image.gz: $(obj)/Image FORCE
+ 	$(call if_changed,gzip)
+ 
++ifeq ($(TALKMAN_COMPAT_DTBS),1)
++$(obj)/Image.gz-dtb: $(obj)/Image.gz $(DTB_OBJS) $(TALKMAN_COMPAT_DIR)/SHA256SUMS FORCE
++	$(call if_changed,talkman_compat)
++else
+ $(obj)/Image.gz-dtb: $(obj)/Image.gz $(DTB_OBJS) FORCE
+ 	$(call if_changed,cat)
++endif
+ 
+ install: $(obj)/Image
+ 	$(CONFIG_SHELL) $(srctree)/$(src)/install.sh $(KERNELRELEASE) \
+diff --git a/arch/arm64/boot/dts/mmo/common/sdhc.dtsi b/arch/arm64/boot/dts/mmo/common/sdhc.dtsi
+index 666dfc03..f2d7f305 100644
+--- a/arch/arm64/boot/dts/mmo/common/sdhc.dtsi
++++ b/arch/arm64/boot/dts/mmo/common/sdhc.dtsi
+@@ -36,7 +36,8 @@
+ 	qcom,vdd-current-level = <200 800000>;
+ 
+ 	vdd-io-supply = <&pm8994_l13>;
+-	qcom,vdd-io-voltage-level = <1800000 2950000>;
++	/* L13's existing regulator constraint starts at 1.85 V. */
++	qcom,vdd-io-voltage-level = <1850000 2950000>;
+ 	qcom,vdd-io-current-level = <200 22000>;
+ 
+ 	#address-cells = <0>;
+@@ -47,8 +48,12 @@
+ 	interrupt-map = <0 &intc 0 125 0
+ 			1 &intc 0 221 0>;
+ 	interrupt-names = "hc_irq", "pwr_irq", "status_irq";
+-	cd-gpios = <&pm8994_gpios 8 0x1
+-				&pm8994_gpios 100 0x0>;
++	/*
++	 * On the tested RM-1104 the CD input stays absent with a working SDXC
++	 * card. Probe the real card protocol at power-on instead. Access to
++	 * the slot requires battery removal, so no live hotplug is possible.
++	 */
++	qcom,nonhotplug;
+ 
+ 	pinctrl-names = "active", "sleep";
+ 	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on>;
+@@ -57,4 +62,4 @@
+ 	qcom,clk-rates = <400000 20000000 25000000 50000000 100000000 200000000>;
+ 	qcom,bus-speed-mode = "SDR12", "SDR25", "SDR50", "DDR50", "SDR104";
+ 	status = "ok";
+-};
+\ No newline at end of file
++};
+diff --git a/arch/arm64/boot/dts/mmo/msm8992-mmo-talkman.dts b/arch/arm64/boot/dts/mmo/msm8992-mmo-talkman.dts
+index 19befe4f..4330f598 100644
+--- a/arch/arm64/boot/dts/mmo/msm8992-mmo-talkman.dts
++++ b/arch/arm64/boot/dts/mmo/msm8992-mmo-talkman.dts
+@@ -17,6 +17,7 @@
+ #include "msm8992-chi.dtsi"
+ #include "common/talkman-modem.dtsi"
+ #include "common/talkman-gpu.dtsi"
++#include "common/talkman-hall.dtsi"
+ 
+ / {
+ 	model = "Microsoft Lumia 950";
+diff --git a/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.c b/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.c
+index 8829e121..908ef131 100755
+--- a/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.c
++++ b/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.c
+@@ -1147,6 +1147,8 @@ static int32_t msm_actuator_bivcm_set_position(
+ 	return rc;
+ }
+ 
++#include "talkman_eaca_actuator.inc"
++
+ static int32_t msm_actuator_set_param(struct msm_actuator_ctrl_t *a_ctrl,
+ 	struct msm_actuator_set_info_t *set_info) {
+ 	struct reg_settings_t *init_settings = NULL;
+@@ -1167,6 +1169,11 @@ static int32_t msm_actuator_set_param(struct msm_actuator_ctrl_t *a_ctrl,
+ 		pr_err("Actuator function table not found\n");
+ 		return rc;
+ 	}
++	if (talkman_eaca_node(a_ctrl)) {
++		if (set_info->actuator_params.act_type != ACTUATOR_BIVCM)
++			return -EINVAL;
++		a_ctrl->func_tbl = &talkman_eaca_func_tbl;
++	}
+ 	if (set_info->af_tuning_params.total_steps
+ 		>  MAX_ACTUATOR_AF_TOTAL_STEPS) {
+ 		pr_err("Max actuator totalsteps exceeded = %d\n",
+@@ -1483,6 +1490,98 @@ static long msm_actuator_subdev_ioctl(struct v4l2_subdev *sd,
+ }
+ 
+ #ifdef CONFIG_COMPAT
++
++/* Clark's 32-bit camera daemon has an extended actuator set-info wire ABI.
++ * Decode it only on the explicitly marked EACA node. Never change the ABI
++ * of existing actuator nodes or infer it from a user-controlled library name.
++ */
++struct talkman_clark_actuator_params32 {
++	u32 act_type;
++	u8 reg_tbl_size;
++	u8 reserved;
++	u16 data_size;
++	u16 init_setting_size;
++	u16 powerdown_setting_size;
++	u32 i2c_addr;
++	u32 i2c_addr_type;
++	u32 i2c_data_type;
++	compat_uptr_t reg_tbl_params;
++	compat_uptr_t init_settings;
++	compat_uptr_t powerdown_settings;
++	struct park_lens_data_t park_lens;
++};
++
++struct talkman_clark_set_info32 {
++	struct talkman_clark_actuator_params32 actuator_params;
++	struct msm_actuator_tuning_params_t32 af_tuning_params;
++	s16 min_code;
++	s16 max_code;
++};
++
++static bool talkman_clark_actuator_abi(struct v4l2_subdev *sd)
++{
++	struct msm_actuator_ctrl_t *a_ctrl = v4l2_get_subdevdata(sd);
++
++	return a_ctrl && a_ctrl->pdev &&
++		of_property_read_bool(a_ctrl->pdev->dev.of_node,
++			"microsoft,talkman-eaca-actuator");
++}
++
++static int talkman_clark_actuator_set_info32(
++	const struct msm_actuator_cfg_data32 *input,
++	struct msm_actuator_cfg_data *output)
++{
++	const struct talkman_clark_set_info32 *wire =
++		(const void *)&input->cfg.set_info;
++	struct msm_actuator_set_info_t *out = &output->cfg.set_info;
++
++	BUILD_BUG_ON(offsetof(struct talkman_clark_set_info32,
++		af_tuning_params) != 0x34);
++	BUILD_BUG_ON(offsetof(struct talkman_clark_actuator_params32,
++		powerdown_settings) != 0x20);
++	BUILD_BUG_ON(offsetof(struct talkman_clark_actuator_params32,
++		park_lens) != 0x24);
++	BUILD_BUG_ON(offsetof(struct talkman_clark_set_info32,
++		min_code) != 0x44);
++	BUILD_BUG_ON(sizeof(*wire) > sizeof(input->cfg));
++
++	/* This first decoder intentionally accepts no power-down sequence.
++	 * The EACA DCC mixed deinit block has not been validated on hardware.
++	 */
++	if (wire->actuator_params.powerdown_setting_size)
++		return -EOPNOTSUPP;
++	if (wire->actuator_params.act_type != ACTUATOR_BIVCM ||
++	    wire->actuator_params.i2c_addr != 0x7c ||
++	    wire->actuator_params.i2c_addr_type != MSM_ACTUATOR_WORD_ADDR ||
++	    wire->actuator_params.i2c_data_type != MSM_ACTUATOR_WORD_DATA ||
++	    wire->actuator_params.data_size != 16)
++		return -EINVAL;
++
++	memset(output, 0, sizeof(*output));
++	output->cfgtype = input->cfgtype;
++	output->is_af_supported = input->is_af_supported;
++	out->actuator_params.act_type = wire->actuator_params.act_type;
++	out->actuator_params.reg_tbl_size = wire->actuator_params.reg_tbl_size;
++	out->actuator_params.data_size = wire->actuator_params.data_size;
++	out->actuator_params.init_setting_size =
++		wire->actuator_params.init_setting_size;
++	out->actuator_params.i2c_addr = wire->actuator_params.i2c_addr;
++	out->actuator_params.i2c_addr_type = wire->actuator_params.i2c_addr_type;
++	out->actuator_params.i2c_data_type = wire->actuator_params.i2c_data_type;
++	out->actuator_params.reg_tbl_params =
++		compat_ptr(wire->actuator_params.reg_tbl_params);
++	out->actuator_params.init_settings =
++		compat_ptr(wire->actuator_params.init_settings);
++	out->actuator_params.park_lens = wire->actuator_params.park_lens;
++	out->af_tuning_params.initial_code = wire->af_tuning_params.initial_code;
++	out->af_tuning_params.pwd_step = wire->af_tuning_params.pwd_step;
++	out->af_tuning_params.region_size = wire->af_tuning_params.region_size;
++	out->af_tuning_params.total_steps = wire->af_tuning_params.total_steps;
++	out->af_tuning_params.region_params =
++		compat_ptr(wire->af_tuning_params.region_params);
++	return 0;
++}
++
+ static long msm_actuator_subdev_do_ioctl(
+ 	struct file *file, unsigned int cmd, void *arg)
+ {
+@@ -1498,6 +1597,14 @@ static long msm_actuator_subdev_do_ioctl(
+ 	case VIDIOC_MSM_ACTUATOR_CFG32:
+ 		switch (u32->cfgtype) {
+ 		case CFG_SET_ACTUATOR_INFO:
++			if (talkman_clark_actuator_abi(sd)) {
++				rc = talkman_clark_actuator_set_info32(u32,
++					&actuator_data);
++				if (rc < 0)
++					return rc;
++				parg = &actuator_data;
++				break;
++			}
+ 			actuator_data.cfgtype = u32->cfgtype;
+ 			actuator_data.is_af_supported = u32->is_af_supported;
+ 			actuator_data.cfg.set_info.actuator_params.act_type =
+diff --git a/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.h b/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.h
+index 948c209d..7ac92a9c 100644
+--- a/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.h
++++ b/drivers/media/platform/msm/camera_v2/sensor/actuator/msm_actuator.h
+@@ -105,6 +105,7 @@ struct msm_actuator_ctrl_t {
+ 	struct msm_actuator_vreg vreg_cfg;
+ 	struct park_lens_data_t park_lens;
+ 	uint32_t max_code_size;
++	bool talkman_eaca_verified;
+ };
+ 
+ #endif
+diff --git a/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c b/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
+index 885aaf69..31772982 100644
+--- a/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
++++ b/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
+@@ -19,6 +19,18 @@
+ #include "msm_camera_dt_util.h"
+ #include "msm_cci.h"
+ 
++/* talkman (Lumia 950 RM-1104): the camera flash LEDs are switched by TORCH_EN
++ * GPIO 12 (gpio-leds "led:flash_torch", DT default trigger
++ * talkman_flash_trigger). Measured: the PMI8994 flash/torch outputs of
++ * qcom,camera-flash do not light the scene. Every torch (low) or flash (high)
++ * request also lights the GPIO LED; off/release turn it off. */
++static struct led_trigger *talkman_flash_trigger;
++static void talkman_flash_led(int on)
++{
++	if (talkman_flash_trigger)
++		led_trigger_event(talkman_flash_trigger, on ? LED_FULL : 0);
++}
++
+ #undef CDBG
+ #define CDBG(fmt, args...) pr_debug(fmt, ##args)
+ 
+@@ -386,6 +398,7 @@ static int32_t msm_flash_off(struct msm_flash_ctrl_t *flash_ctrl,
+ 
+ 	CDBG("Enter\n");
+ 
++	talkman_flash_led(0);
+ 	for (i = 0; i < flash_ctrl->flash_num_sources; i++)
+ 		if (flash_ctrl->flash_trigger[i])
+ 			led_trigger_event(flash_ctrl->flash_trigger[i], 0);
+@@ -468,6 +481,16 @@ static int32_t msm_flash_init(
+ 			flash_data->flash_duration[i] =
+ 				flash_ctrl->flash_max_duration[i];
+ 		}
++	} else if (flash_ctrl->flash_driver_type == FLASH_DRIVER_PMIC &&
++		talkman_flash_trigger) {
++		/* talkman: the Clark sensor stack describes its sky81296 I2C
++		 * chip; keep the DT trigger driver and its current limits. */
++		pr_info_once("%s: userspace flash type %d, using DT LED triggers\n",
++			__func__, flash_data->cfg.flash_init_info->flash_driver_type);
++		flash_driver_type = flash_ctrl->flash_driver_type;
++		for (i = 0; i < MAX_LED_TRIGGERS; i++)
++			flash_data->flash_duration[i] =
++				flash_ctrl->flash_max_duration[i];
+ 	}
+ 
+ 	if (flash_driver_type == FLASH_DRIVER_DEFAULT) {
+@@ -573,6 +596,8 @@ static int32_t msm_flash_low(
+ 		if (flash_ctrl->flash_trigger[i])
+ 			led_trigger_event(flash_ctrl->flash_trigger[i], 0);
+ 
++	talkman_flash_led(1);
++
+ 	/* Turn on flash triggers */
+ 	for (i = 0; i < flash_ctrl->torch_num_sources; i++) {
+ 		if (flash_ctrl->torch_trigger[i]) {
+@@ -609,6 +634,7 @@ static int32_t msm_flash_high(
+ 		if (flash_ctrl->torch_trigger[i])
+ 			led_trigger_event(flash_ctrl->torch_trigger[i], 0);
+ 
++	talkman_flash_led(1);
+ 	/* Turn on flash triggers */
+ 	for (i = 0; i < flash_ctrl->flash_num_sources; i++) {
+ 		if (flash_ctrl->flash_trigger[i]) {
+@@ -1110,6 +1136,9 @@ static int32_t msm_flash_platform_probe(struct platform_device *pdev)
+ 	struct msm_camera_cci_client *cci_client = NULL;
+ 
+ 	CDBG("Enter");
++	if (!talkman_flash_trigger)
++		led_trigger_register_simple("talkman_flash_trigger",
++			&talkman_flash_trigger);
+ 	if (!pdev->dev.of_node) {
+ 		pr_err("of_node NULL\n");
+ 		return -EINVAL;
+diff --git a/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c b/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+index 7c79c31e..613d852c 100644
+--- a/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -95,12 +95,19 @@ static int msm_sensor_ensure_power_up(struct msm_sensor_ctrl_t *s_ctrl)
+ 	return 0;
+ }
+ 
++/* Synchronous register/clock tracing is opt-in: it changes capture timing. */
++static bool talkman_sensor_trace;
++module_param_named(talkman_sensor_trace, talkman_sensor_trace, bool, 0644);
++MODULE_PARM_DESC(talkman_sensor_trace, "Enable synchronous sensor stream diagnostics");
++
+ #ifdef CONFIG_COMPAT
+ static void msm_sensor_log_i2c_setting32(const char *tag, int state,
+ 	uint32_t setting, const uint32_t *raw,
+ 	const struct msm_camera_i2c_reg_setting32 *s32)
+ {
+-	pr_err("%s: %s state=%d setting=0x%x raw %08x %08x %08x %08x %08x ptr=0x%x size=%u addr_t=%d data_t=%d delay=%u\n",
++	if (!talkman_sensor_trace)
++		return;
++	pr_info("%s: %s state=%d setting=0x%x raw %08x %08x %08x %08x %08x ptr=0x%x size=%u addr_t=%d data_t=%d delay=%u\n",
+ 		__func__, tag, state, setting,
+ 		raw[0], raw[1], raw[2], raw[3], raw[4],
+ 		s32->reg_setting, s32->size, s32->addr_type,
+@@ -113,7 +120,7 @@ static void msm_sensor_log_i2c_regs(const char *tag,
+ {
+ 	int i, n;
+ 
+-	if (!r || !size)
++	if (!talkman_sensor_trace || !r || !size)
+ 		return;
+ 	n = size < 8 ? size : 8;
+ 	for (i = 0; i < n; i++)
+@@ -128,7 +135,7 @@ static void msm_sensor_stream_on_probe(struct msm_sensor_ctrl_t *s_ctrl,
+ 	int i, saw = 0;
+ 	uint16_t mode = 0xffff, model = 0xffff, lanes = 0xffff;
+ 
+-	if (!r || !size)
++	if (!talkman_sensor_trace || !r || !size)
+ 		return;
+ 	if (size == 1)
+ 		saw = 1;
+@@ -162,7 +169,7 @@ static void msm_sensor_stream_on_probe(struct msm_sensor_ctrl_t *s_ctrl,
+ 			pr_info("%s: 0x0114=0x%x is not 4-lane (0x3); CSI0 lane map comes from DT qcom,csi-lane-assign\n",
+ 				__func__, lanes);
+ 	}
+-	msleep(50);
++	/* Keep diagnostics from delaying the single-shot stream handoff. */
+ 	msm_csid_dump_all("after_stream_on");
+ 	msm_csiphy_dump_all("after_stream_on");
+ }
+@@ -818,9 +825,10 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
+ 	mutex_lock(s_ctrl->msm_sensor_mutex);
+ 	CDBG("%s:%d %s cfgtype = %d\n", __func__, __LINE__,
+ 		s_ctrl->sensordata->sensor_name, cdata->cfgtype);
+-	pr_info("%s: %s cfgtype=%d state=%d\n", __func__,
+-		s_ctrl->sensordata->sensor_name, cdata->cfgtype,
+-		s_ctrl->sensor_state);
++	if (talkman_sensor_trace)
++		pr_info("%s: %s cfgtype=%d state=%d\n", __func__,
++			s_ctrl->sensordata->sensor_name, cdata->cfgtype,
++			s_ctrl->sensor_state);
+ 	switch (cdata->cfgtype) {
+ 	case CFG_GET_SENSOR_INFO:
+ 		memcpy(cdata->cfg.sensor_info.sensor_name,
+@@ -930,8 +938,9 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
+ 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->
+ 			i2c_write_table(s_ctrl->sensor_i2c_client,
+ 			&conf_array);
+-		pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
+-			__func__, conf_array.size, rc);
++		if (talkman_sensor_trace)
++			pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
++				__func__, conf_array.size, rc);
+ 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+ 			conf_array.size, rc);
+ 		kfree(reg_setting);
+@@ -1055,16 +1064,18 @@ static int msm_sensor_config32(struct msm_sensor_ctrl_t *s_ctrl,
+ 		}
+ 
+ 		conf_array.reg_setting = reg_setting;
+-		pr_info("%s: SEQ_ARRAY size=%u addr[0]=0x%04x len=%u data=%02x %02x %02x %02x delay=%u\n",
+-			__func__, conf_array.size,
+-			reg_setting[0].reg_addr, reg_setting[0].reg_data_size,
+-			reg_setting[0].reg_data[0], reg_setting[0].reg_data[1],
+-			reg_setting[0].reg_data[2], reg_setting[0].reg_data[3],
+-			conf_array.delay);
++		if (talkman_sensor_trace)
++			pr_info("%s: SEQ_ARRAY size=%u addr[0]=0x%04x len=%u data=%02x %02x %02x %02x delay=%u\n",
++				__func__, conf_array.size,
++				reg_setting[0].reg_addr, reg_setting[0].reg_data_size,
++				reg_setting[0].reg_data[0], reg_setting[0].reg_data[1],
++				reg_setting[0].reg_data[2], reg_setting[0].reg_data[3],
++				conf_array.delay);
+ 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->
+ 			i2c_write_seq_table(s_ctrl->sensor_i2c_client,
+ 			&conf_array);
+-		pr_info("%s: SEQ_ARRAY rc=%d\n", __func__, rc);
++		if (talkman_sensor_trace)
++			pr_info("%s: SEQ_ARRAY rc=%d\n", __func__, rc);
+ 		if (reg_setting[0].reg_addr == 0x0100) {
+ 			struct msm_camera_i2c_reg_array tmp = {
+ 				.reg_addr = 0x0100,
+@@ -1302,8 +1313,9 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
+ 			reg_setting, conf_array.size);
+ 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_write_table(
+ 			s_ctrl->sensor_i2c_client, &conf_array);
+-		pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
+-			__func__, conf_array.size, rc);
++		if (talkman_sensor_trace)
++			pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
++				__func__, conf_array.size, rc);
+ 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+ 			conf_array.size, rc);
+ 		kfree(reg_setting);
+@@ -1480,16 +1492,18 @@ int msm_sensor_config(struct msm_sensor_ctrl_t *s_ctrl, void __user *argp)
+ 		}
+ 
+ 		conf_array.reg_setting = reg_setting;
+-		pr_info("%s: SEQ_ARRAY size=%u addr[0]=0x%04x len=%u data=%02x %02x %02x %02x delay=%u\n",
+-			__func__, conf_array.size,
+-			reg_setting[0].reg_addr, reg_setting[0].reg_data_size,
+-			reg_setting[0].reg_data[0], reg_setting[0].reg_data[1],
+-			reg_setting[0].reg_data[2], reg_setting[0].reg_data[3],
+-			conf_array.delay);
++		if (talkman_sensor_trace)
++			pr_info("%s: SEQ_ARRAY size=%u addr[0]=0x%04x len=%u data=%02x %02x %02x %02x delay=%u\n",
++				__func__, conf_array.size,
++				reg_setting[0].reg_addr, reg_setting[0].reg_data_size,
++				reg_setting[0].reg_data[0], reg_setting[0].reg_data[1],
++				reg_setting[0].reg_data[2], reg_setting[0].reg_data[3],
++				conf_array.delay);
+ 		rc = s_ctrl->sensor_i2c_client->i2c_func_tbl->
+ 			i2c_write_seq_table(s_ctrl->sensor_i2c_client,
+ 			&conf_array);
+-		pr_info("%s: SEQ_ARRAY rc=%d\n", __func__, rc);
++		if (talkman_sensor_trace)
++			pr_info("%s: SEQ_ARRAY rc=%d\n", __func__, rc);
+ 		if (reg_setting[0].reg_addr == 0x0100) {
+ 			struct msm_camera_i2c_reg_array tmp = {
+ 				.reg_addr = 0x0100,
+diff --git a/drivers/platform/msm/qpnp-power-on.c b/drivers/platform/msm/qpnp-power-on.c
+index cb660dd2..aff5a0ff 100644
+--- a/drivers/platform/msm/qpnp-power-on.c
++++ b/drivers/platform/msm/qpnp-power-on.c
+@@ -12,6 +12,7 @@
+ 
+ #include <linux/module.h>
+ #include <linux/init.h>
++#include <linux/string.h>
+ #include <linux/debugfs.h>
+ #include <linux/kernel.h>
+ #include <linux/errno.h>
+@@ -233,6 +234,23 @@ static const char * const qpnp_poff_reason[] = {
+ static int warm_boot;
+ module_param(warm_boot, int, 0);
+ 
++/*
++ * Talkman (Lumia 950) off-mode charging, 24.11.2026.
++ * A cold power-on caused by plugging in a charger while the phone is off is
++ * reported as PON1 (triggered by the secondary PMIC) on PM8994 (SID0) together
++ * with "USB charger insertion" on PMI8994 (SID2). Cold power-key boots report
++ * PON1 on SID0 with Hard Reset on SID2, so the USB bit on SID2 is what tells them
++ * apart ($PROJECT/archiwum/sprzet/offmode-charge-20261102 and rom-current-20261124 notes). For that
++ * combination only, ask Android to start its charger mode. The firmware
++ * (UEFI/BCD/LK) is not involved. Disable with qpnp-power-on.offmode_charger=0.
++ */
++static int offmode_charger = 1;
++module_param(offmode_charger, int, 0444);
++#define TALKMAN_PON_SIDS 16
++static u8 talkman_pon_sts[TALKMAN_PON_SIDS];
++static bool talkman_pon_seen[TALKMAN_PON_SIDS];
++static bool talkman_pon_cold[TALKMAN_PON_SIDS];
++
+ static int
+ qpnp_pon_masked_write(struct qpnp_pon *pon, u16 addr, u8 mask, u8 val)
+ {
+@@ -1800,6 +1818,11 @@ static int qpnp_pon_probe(struct spmi_device *spmi)
+ 
+ 	index = ffs(pon_sts) - 1;
+ 	cold_boot = !qpnp_pon_is_warm_reset();
++	if (pon->spmi->sid < TALKMAN_PON_SIDS) {
++		talkman_pon_sts[pon->spmi->sid] = pon_sts;
++		talkman_pon_cold[pon->spmi->sid] = cold_boot;
++		talkman_pon_seen[pon->spmi->sid] = true;
++	}
+ 	if (index >= ARRAY_SIZE(qpnp_pon_reason) || index < 0) {
+ 		dev_info(&pon->spmi->dev,
+ 			"PMIC@SID%d Power-on reason: Unknown and '%s' boot\n",
+@@ -1998,6 +2021,35 @@ static struct spmi_driver qpnp_pon_driver = {
+ 	.remove		= qpnp_pon_remove,
+ };
+ 
++#define TALKMAN_PON_BIT_USB	(1 << 4)
++#define TALKMAN_PON_BIT_PON1	(1 << 5)
++#define TALKMAN_PON_BIT_KPD	(1 << 7)
++
++static int __init talkman_offmode_charger_init(void)
++{
++	u8 sid0 = talkman_pon_sts[0], sid2 = talkman_pon_sts[2];
++	char *cmdline;
++
++	if (!offmode_charger || !talkman_pon_seen[0] || !talkman_pon_seen[2])
++		return 0;
++	if (!talkman_pon_cold[0] || !talkman_pon_cold[2])
++		return 0;
++	if (!(sid0 & TALKMAN_PON_BIT_PON1) || !(sid2 & TALKMAN_PON_BIT_USB))
++		return 0;
++	if ((sid0 | sid2) & TALKMAN_PON_BIT_KPD)
++		return 0;
++	if (strstr(saved_command_line, "androidboot.mode="))
++		return 0;
++	cmdline = kasprintf(GFP_KERNEL, "%s androidboot.mode=charger", saved_command_line);
++	if (!cmdline)
++		return 0;
++	saved_command_line = cmdline;
++	pr_info("qpnp-power-on: charger power-on (SID0 0x%02x, SID2 0x%02x): androidboot.mode=charger\n",
++		sid0, sid2);
++	return 0;
++}
++late_initcall_sync(talkman_offmode_charger_init);
++
+ static int __init qpnp_pon_init(void)
+ {
+ 	return spmi_driver_register(&qpnp_pon_driver);
+diff --git a/drivers/soc/qcom/pil-msa.c b/drivers/soc/qcom/pil-msa.c
+index 749aa88b..e08db51d 100644
+--- a/drivers/soc/qcom/pil-msa.c
++++ b/drivers/soc/qcom/pil-msa.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/slab.h>
+ #include <linux/device.h>
+ #include <linux/firmware.h>
+ #include <linux/io.h>
+@@ -91,6 +92,10 @@ module_param(modem_auth_timeout_ms, int, S_IRUGO | S_IWUSR);
+ static uint modem_trigger_panic;
+ module_param(modem_trigger_panic, uint, S_IRUGO | S_IWUSR);
+ 
++/* Bounded diagnostic pause so early MPSS failures can be streamed over ADB. */
++static uint metadata_delay_ms;
++module_param(metadata_delay_ms, uint, S_IRUGO | S_IWUSR);
++
+ /*
+  * talkman lab knobs (/sys/module/pil_msa/parameters/). The Lumia 950 boot
+  * chain (Windows UEFI + its TZ) answers every MBA staging address tried so
+@@ -149,8 +154,9 @@ module_param(lab_unlock, uint, S_IRUGO | S_IWUSR);
+  */
+ static uint lab_code_span;
+ module_param(lab_code_span, uint, S_IRUGO | S_IWUSR);
+-/* PAS_INIT_IMAGE(cmd 1) with packed metadata (SCM_RW). 0 disables. */
+-static uint lab_init_image = 1;
++/* Optional historical PAS experiment. The MSA path authenticates through
++ * MBA/RMB; this extra call hangs the retail Windows TZ and must stay off. */
++static uint lab_init_image;
+ module_param(lab_init_image, uint, S_IRUGO | S_IWUSR);
+ /* lab: if nonzero, this value is written to RMB_MBA_IMAGE instead of the staging address (0xffffffff writes 0) */
+ static uint lab_rmb_image;
+@@ -1160,11 +1166,36 @@ void *pil_mss_mba_alloc(struct modem_data *md, size_t size, bool mdata,
+ 	pr_err("talkman lab: ioremap %#llx+%zx failed%s\n",
+ 	       (u64)base, size, mdata ? " (no dma)" : ", dma fallback");
+ dma:
+-	if (mdata) {
+-		pr_err("talkman lab: metadata dma fallback refused\n");
++	/* The ordinary CAF path owns both buffers through mba_mem_dev.
++	 * Refusing metadata here even with no fixed/lab mappings prevents
++	 * authentication before MBA can inspect the unmodified MDT.
++	 * Keep failed explicit metadata mappings fail-closed: their matching
++	 * free path is an iounmap, not a dma_free_attrs. */
++	if (mdata && (md->mba_region_size || lab_mba_stage || lab_mdata_stage)) {
++		pr_err("talkman lab: explicit metadata mapping failed; no dma fallback\n");
++		return NULL;
++	}
++	if (mdata && metadata_delay_ms) {
++		pr_emerg("MBA metadata diagnostic: entering DMA allocator, size %zx\n", size);
++		msleep(2000);
++	}
++	virt = dma_alloc_attrs(&md->mba_mem_dev, size, phys, GFP_KERNEL, attrs);
++	/* RMB_PMI_META_DATA is a 32-bit address register. */
++	if (mdata && virt && ((u64)*phys + size > (1ULL << 32))) {
++		pr_err("MBA metadata DMA address exceeds RMB range: %pad+%zx\n",
++		       phys, size);
++		dma_free_attrs(&md->mba_mem_dev, size, virt, *phys, attrs);
+ 		return NULL;
+ 	}
+-	return dma_alloc_attrs(&md->mba_mem_dev, size, phys, GFP_KERNEL, attrs);
++	if (mdata) {
++		if (virt)
++			pr_info("MBA metadata DMA buffer %pad+%zx\n", phys, size);
++		else
++			pr_err("MBA metadata DMA allocation failed (size %zx)\n", size);
++		if (metadata_delay_ms)
++			msleep(2000);
++	}
++	return virt;
+ }
+ 
+ void pil_mss_mba_free(struct modem_data *md, size_t size, void *virt,
+@@ -1610,6 +1641,12 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
+ 	drv->lab_auth_start = 0;
+ 	drv->lab_auth_span_len = 0;
+ 	drv->lab_auth_filesz_len = 0;
++	if (metadata_delay_ms) {
++		unsigned int delay = min(metadata_delay_ms, 30000U);
++
++		dev_warn(pil->dev, "MBA metadata diagnostic pause %u ms\n", delay);
++		msleep(delay);
++	}
+ 	drv->mba_mem_dev.coherent_dma_mask =
+ 		DMA_BIT_MASK(sizeof(dma_addr_t) * 8);
+ 	dma_set_attr(DMA_ATTR_STRONGLY_ORDERED, &attrs);
+@@ -1621,6 +1658,7 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
+ 	 */
+ 	{
+ 		size_t alloc_sz = ALIGN(size, SZ_16K);
++		u8 *staging;
+ 
+ 		if (alloc_sz < SZ_16K)
+ 			alloc_sz = SZ_16K;
+@@ -1633,8 +1671,22 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
+ 			ret = -ENOMEM;
+ 			goto fail;
+ 		}
+-		memset(mdata_virt, 0, alloc_sz);
+-		packed = lab_pack_pmi_metadata(mdata_virt, alloc_sz,
++		/* STRONGLY_ORDERED DMA is Device memory on this arm64 tree.
++		 * memset may issue DC ZVA and memcpy may use unaligned stores;
++		 * neither is valid for that mapping. Pack in ordinary RAM, then
++		 * transfer the complete zero-padded buffer with I/O-safe stores. */
++		staging = kzalloc(alloc_sz, GFP_KERNEL);
++		if (!staging) {
++			pil_mss_mba_free(drv, alloc_sz, mdata_virt,
++					 mdata_phys, &attrs);
++			ret = -ENOMEM;
++			goto fail;
++		}
++		if (metadata_delay_ms) {
++			pr_emerg("MBA metadata diagnostic: normal-RAM zero-fill complete\n");
++			msleep(2000);
++		}
++		packed = lab_pack_pmi_metadata(staging, alloc_sz,
+ 					       metadata, size, mdata_phys);
+ 		if (!packed) {
+ 			dev_err(pil->dev,
+@@ -1642,11 +1694,14 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
+ 				size);
+ 			pil_mss_mba_free(drv, alloc_sz, mdata_virt,
+ 					 mdata_phys, &attrs);
++			kfree(staging);
+ 			ret = -EINVAL;
+ 			goto fail;
+ 		}
+ 		if (lab_reloc_headers && !lab_identity)
+-			pil_reloc_elf_paddrs_in_mdt(pil, mdata_virt, packed);
++			pil_reloc_elf_paddrs_in_mdt(pil, staging, packed);
++		memcpy_toio((void __iomem *)mdata_virt, staging, alloc_sz);
++		kfree(staging);
+ 		hash_pa = lab_hash_paddr(mdata_virt, packed);
+ 		talkman_mba_emerg("talkman-mba MBA metadata: mdt %zu packed %zu mapped %zu at %pad (hash paddr %08x align_ok=%d win_hash=%u)\n",
+ 		       size, packed, alloc_sz, &mdata_phys, hash_pa,
+@@ -1656,6 +1711,10 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
+ 		/* Keep alloc_sz so the matching free uses the same length. */
+ 		size = alloc_sz;
+ 	}
++	if (metadata_delay_ms) {
++		pr_emerg("MBA metadata diagnostic: metadata pack complete\n");
++		msleep(2000);
++	}
+ 	/* wmb() drains write-combine; mapping is PROT_NORMAL_NC. */
+ 	wmb();
+ 	if (lab_virt_is_linear(mdata_virt, mdata_phys))
+@@ -1711,6 +1770,10 @@ static int pil_msa_auth_modem_mdt(struct pil_desc *pil, const u8 *metadata,
+ 
+ 	/* After any preload so a successful SHARE cannot lock AP out. */
+ 	lab_share_memory(pil->dev);
++	if (metadata_delay_ms) {
++		pr_emerg("MBA metadata diagnostic: share complete; init-image next=%u\n", lab_init_image);
++		msleep(2000);
++	}
+ 	if (lab_init_image && lab_tz_pas_id)
+ 		lab_scm_pas_init_image(pil->dev, lab_tz_pas_id, mdata_phys);
+ 
+diff --git a/drivers/staging/qcacld-2.0/CORE/HDD/src/wlan_hdd_main.c b/drivers/staging/qcacld-2.0/CORE/HDD/src/wlan_hdd_main.c
+index 7712f84c..1b28a0a5 100644
+--- a/drivers/staging/qcacld-2.0/CORE/HDD/src/wlan_hdd_main.c
++++ b/drivers/staging/qcacld-2.0/CORE/HDD/src/wlan_hdd_main.c
+@@ -15376,14 +15376,25 @@ int hdd_wlan_startup(struct device *dev, v_VOID_t *hif_sc)
+                                   NET_NAME_UNKNOWN,
+                                   rtnl_lock_enable);
+    } else {
+-      pAdapter = hdd_open_adapter(pHddCtx, WLAN_HDD_INFRA_STATION, "wlan%d",
++      tANI_U8 initial_mode = WLAN_HDD_INFRA_STATION;
++#ifndef MODULE
++      /* Android selects the built-in driver's firmware role through fwpath.
++       * Create the AP before the HAL opens wlan0. Starting as STA makes
++       * hostapd lower the last interface to change its type, which unloads
++       * this static driver before NL80211_CMD_SET_INTERFACE can finish.
++       */
++      if (!strncmp(fwpath_mode_local, "ap", 2) &&
++          (!fwpath_mode_local[2] || fwpath_mode_local[2] == '\n'))
++         initial_mode = WLAN_HDD_SOFTAP;
++#endif
++      pAdapter = hdd_open_adapter(pHddCtx, initial_mode, "wlan%d",
+                                   wlan_hdd_get_intf_addr(pHddCtx),
+                                   NET_NAME_UNKNOWN,
+                                   rtnl_lock_enable);
+ 
+ #ifdef WLAN_OPEN_P2P_INTERFACE
+       /* Open P2P device interface */
+-      if (pAdapter != NULL) {
++      if (pAdapter != NULL && initial_mode != WLAN_HDD_SOFTAP) {
+          if (pHddCtx->cfg_ini->isP2pDeviceAddrAdministrated &&
+              !(pHddCtx->cfg_ini->intfMacAddr[0].bytes[0] & 0x02)) {
+             vos_mem_copy(pHddCtx->p2pDeviceAddress.bytes,

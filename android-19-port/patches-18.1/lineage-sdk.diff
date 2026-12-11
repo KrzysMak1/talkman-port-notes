@@ -1,0 +1,28 @@
+diff --git a/packages/LineageSettingsProvider/res/values/defaults.xml b/packages/LineageSettingsProvider/res/values/defaults.xml
+index 489365a..7ec894d 100644
+--- a/packages/LineageSettingsProvider/res/values/defaults.xml
++++ b/packages/LineageSettingsProvider/res/values/defaults.xml
+@@ -57,6 +57,9 @@
+     <!-- Defaults for LineageSettings.System.FORCE_SHOW_NAVBAR -->
+     <integer name="def_force_show_navbar">0</integer>
+ 
++    <!-- Long press of the hardware camera key launches the camera (device overlay). -->
++    <integer name="def_camera_launch">0</integer>
++
+     <!-- Default for LineageSettings.Global.HEADS_UP_NOTIFICATIONS_ENABLED
+          1==on -->
+     <integer name="def_heads_up_enabled">1</integer>
+diff --git a/packages/LineageSettingsProvider/src/org/lineageos/lineagesettings/LineageDatabaseHelper.java b/packages/LineageSettingsProvider/src/org/lineageos/lineagesettings/LineageDatabaseHelper.java
+index 24ce1e1..1174f77 100644
+--- a/packages/LineageSettingsProvider/src/org/lineageos/lineagesettings/LineageDatabaseHelper.java
++++ b/packages/LineageSettingsProvider/src/org/lineageos/lineagesettings/LineageDatabaseHelper.java
+@@ -559,6 +559,9 @@ public class LineageDatabaseHelper extends SQLiteOpenHelper{
+             loadIntegerSetting(stmt, LineageSettings.System.FORCE_SHOW_NAVBAR,
+                     R.integer.def_force_show_navbar);
+ 
++            loadIntegerSetting(stmt, LineageSettings.System.CAMERA_LAUNCH,
++                    R.integer.def_camera_launch);
++
+             loadIntegerSetting(stmt, LineageSettings.System.STATUS_BAR_QUICK_QS_PULLDOWN,
+                     R.integer.def_qs_quick_pulldown);
+ 

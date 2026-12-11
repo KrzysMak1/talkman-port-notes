@@ -1,0 +1,21 @@
+diff --git a/charger/Android.mk b/charger/Android.mk
+index 2fce7c4..77c3eb8 100644
+--- a/charger/Android.mk
++++ b/charger/Android.mk
+@@ -16,6 +16,10 @@
+ 
+ LOCAL_PATH := $(call my-dir)
+ 
++# talkman (24.11.2026): with WITH_LINEAGE_CHARGER := false the device ships its own
++# /product/etc/res charger files; defining these modules anyway would override them.
++ifneq ($(WITH_LINEAGE_CHARGER),false)
++
+ # Set lineage_charger_density to the density bucket of the device.
+ lineage_charger_density := mdpi
+ ifneq (,$(TARGET_SCREEN_DENSITY))
+@@ -56,3 +60,5 @@ LOCAL_MODULE_CLASS := ETC
+ LOCAL_MODULE_PATH := $(TARGET_OUT_PRODUCT_ETC)/res/values/charger
+ LOCAL_REQUIRED_MODULES := lineage_charger_battery_scale lineage_charger_battery_fail
+ include $(BUILD_PREBUILT)
++
++endif # WITH_LINEAGE_CHARGER

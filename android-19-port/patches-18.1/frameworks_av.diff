@@ -1,0 +1,23 @@
+diff --git a/services/camera/libcameraservice/CameraService.cpp b/services/camera/libcameraservice/CameraService.cpp
+index c08810f..d43487b 100644
+--- a/services/camera/libcameraservice/CameraService.cpp
++++ b/services/camera/libcameraservice/CameraService.cpp
+@@ -1726,6 +1726,18 @@ Status CameraService::connectHelper(const sp<CALLBACK>& cameraCb, const String8&
+                     "Unable to get camera device \"%s\" facing", cameraId.string());
+         }
+ 
++        // Talkman exports two genuine interfaces for each sensor. Keep API1
++        // applications on its native HAL1 implementation instead of translating
++        // them through Camera2Client; API2 retains native HAL3/manual/RAW.
++        // Only opt in when the provider actually publishes a version1 device.
++        if (effectiveApiLevel == API_1 && halVersion < 0 &&
++                property_get_bool("persist.camera.talkman.nativehal1", false) &&
++                mCameraProviderManager->isValidDevice(cameraId.string(), 1)) {
++            halVersion = CAMERA_DEVICE_API_VERSION_1_0;
++            ALOGI("%s: Native HAL1 for API1 camera %s; HAL3 remains available for API2",
++                    __FUNCTION__, cameraId.string());
++        }
++
+         sp<BasicClient> tmp = nullptr;
+         if(!(ret = makeClient(this, cameraCb, clientPackageName, clientFeatureId,
+                 cameraId, api1CameraId, facing,
