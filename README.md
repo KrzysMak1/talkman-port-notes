@@ -1,110 +1,127 @@
 # talkman-port-notes
 
-Research log of an unofficial port of **LineageOS 19.1 (Android 12L)** to the
-**Microsoft Lumia 950 XL (`talkman`, Snapdragon 810 / msm8994)**.
-This is a work in progress, not a finished ROM: the repository publishes the
-notes, per-round patches, offline analysis tools and flashing tools that
-came out of the work, cleaned of anything specific to the author's phone.
+Research log of the unofficial **LineageOS 19.1 (Android 12L)** port to the **Microsoft Lumia 950**
+(`talkman`, RM-1104, Qualcomm MSM8992 / Snapdragon 808).
 
-## Related repositories (branch `lineage-19.1` where applicable)
+This repository holds what came out of the work besides the ROM sources: reports, the patches of
+each working round, offline analysis tools, reverse-engineering notes about the Windows 10 Mobile
+drivers, and the flashing tools. It is a **work in progress**, published to share the work in its
+current state, not a finished product. Everything specific to the author's own phone (logs, dumps,
+serial numbers and similar) was removed.
 
-- Device tree: https://github.com/KrzysMak1/android_device_msft_talkman
-- Kernel: https://github.com/KrzysMak1/android_kernel_mmo_msm8994
-- Camera app: https://github.com/KrzysMak1/talkman_camera_app
+Most reports are written in **Polish**; prompts and some reports are in English.
 
-Credits for upstream projects, community work and firmware sources are
-listed in `CREDITS.md` of the device repository; this repository only
-reuses their ideas and cites them in the individual notes.
+## Related repositories
 
-## Layout
+| Repository | Branch | Role |
+|---|---|---|
+| [android_device_msft_talkman](https://github.com/KrzysMak1/android_device_msft_talkman) | `lineage-19.1` | Device tree, build and install guides, [CREDITS.md](https://github.com/KrzysMak1/android_device_msft_talkman/blob/lineage-19.1/CREDITS.md) |
+| [android_kernel_mmo_msm8994](https://github.com/KrzysMak1/android_kernel_mmo_msm8994) | `lineage-19.1` | Linux 3.10 kernel |
+| [talkman_camera_app](https://github.com/KrzysMak1/talkman_camera_app) | `talkman` | "Aparat Lumia" camera app (Open Camera fork) |
 
-One folder per working round, named `<topic>-<YYYYMMDD>` (date the round was
-started; `camera-re*` are the numbered camera reverse-engineering rounds,
-`tel*` telephony/VoLTE rounds). Typical contents of a round folder:
+The code in those repositories is the current state. The patches here are history: each one was
+made against the tree of its time and may not apply to the current branches.
 
-- `README.md` / `*.md`: reports, findings, continuation notes (mostly in
-  Polish; some English);
-- `patches/*.patch`: the code changes of that round against the device,
-  kernel or frameworks trees;
-- `tests/`, `tools/`, top-level `*.py` `*.sh` `*.c`: offline tests and
-  analysis tools (decoders, replays, model checks);
-- `*.asm`: short disassembly excerpts used as evidence (each about 20 KB or
-  less, instructions only). There are about 950 such short excerpts of Windows
-  driver disassembly (~3.9 MB in total), quoted for interoperability research.
+## How a round folder looks
 
-Other folders: `android-19-port/` (port notes, patches, tools, flash-day
-scripts), `flash-route/` and `flash-12l-*/` (flashing and TWRP-zip
-preparation tools), `tools/` (loose flashing / verification scripts),
-`research/`, `vendor-audit/` (provenance and audit notes).
+Folders are named `<topic>-<YYYYMMDD>` (the day the round started). Typical contents:
 
-Paths like `work/<round>/...` in the notes refer to the folders of this
-repository (some rounds were not published).
+- `README.md` and other `*.md`: findings, decisions, test results;
+- `patches/*.patch`: the code changes of that round (device tree, kernel or frameworks);
+- `tests/`, `tools/` and loose `*.py`, `*.sh`, `*.c`: offline tests and analysis tools (decoders,
+  replays, model checks);
+- `prompts/`: task descriptions given to the AI coding agents that did parts of the work;
+- `*.asm`: short excerpts of Windows driver disassembly used as evidence (about 950 files,
+  3.9 MB in total, each about 20 KB or less, instructions only), quoted for interoperability
+  research.
 
-## Round index
+Paths like `work/<round>/...` in the notes refer to these folders; some rounds were not published.
+Placeholders `$WORK`, `$PROJECT`, `$HOME`, `<SERIAL>`, `<SHA>` replace private values.
 
-- `android-19-port/` - Przejście ROM-u Lumii 950 na LineageOS 19.1 / Android 12L (25.11.2026)
-- `camera-12l-20261129/` - Aparat na 12L v15: inwentarz i stan (29.11.2026)
-- `camera-ae-inputs-20261107/` - Current deployment: camera-ae-inputs-20261107
-- `camera-af-brightness-20261106/` - Current camera deployment — 7 November 2026
-- `camera-autofocus-20261106/` - Newer verified state
-- `camera-awb-solver-20261107/` - Original AUTO AWB deployment, 7 November 2026
-- `camera-community-refs-20261204/` - Publiczne repozytoria o aparacie Lumii 950/950 XL: kopie lokalne (4.12.2026)
-- `camera-coordinate-20261106/` - CURRENT deployed camera state, 6 November 2026
-- `camera-feature-restore/` - Active continuation state, 28 Oct2026
-- `camera-lsc-20261105/` - Live camera continuation — 5 November 2026
-- `camera-original-aec-actuation-20261108/` - Oryginalny regulator ekspozycji — Lumia 950, 8 listopada 2026
-- `camera-original-aec-controller-20261107/` - Aparaty Lumia950 — oryginalna kalibracja przy ręcznej i długiej ekspozycji
-- `camera-original-aec-live-20261107/` - Aparat Lumia950 — dokładny czas ekspozycji w oryginalnym AWB i AF
-- `camera-original-wb-consumers-20261107/` - Continuation
-- `camera-parity-20261113/` - Lumia 950 — zapis sprawdzonego stanu aparatu, 13 listopada 2026
-- `camera-re-20261129/` - Lumia 950 RM-1104 · analiza offline, 29.11.2026
-- `camera-re10-20261204/`
-- `camera-re11-20261205/`
-- `camera-re12-20261207/`
-- `camera-re13-20261207/`
-- `camera-re14-20261210/` - RE14 — natywne okna IMX230 dla ROM-u v26
-- `camera-re15-20261210/` - RE15 — PDAF w natywnym wizjerze DCC 12 (10.12.2026)
-- `camera-re2-20261129/`
-- `camera-re3-20261130/` - Lumia 950 RM-1104 · PDAF i ostrość · 30.11.2026
-- `camera-re4-20261130/`
-- `camera-re5-20261130/` - Lumia 950 RM-1104 · aparat · runda 5
-- `camera-re6-20261203/`
-- `camera-re7-20261203/`
-- `camera-re8-20261203/`
-- `camera-re9-20261204/`
-- `camera-resume-20261104/`
-- `camera-wb-presets-20261107/` - Exact continuation
-- `camera-windows-ae-awb-20261107/` - Deployment: original global AWB lux into AF, 7 November 2026
-- `flash-route/`
-- `hotspot-20261103/` - COMPLETED — 2026-11-03
-- `lte-plus-20261124/` - LTE+ w ROM-ie Lumii 950 (24.11.2026)
-- `research/`
-- `small-20261129/`
-- `small2-20261129/` - Do zlecenia Codexowi 30.11 (limit do 01:03)
-- `small3-20261203/`
-- `tel1-20261206/`
-- `tel2-20261206/`
-- `tel3-20261206/`
-- `tel4-20261207/`
-- `tel5-20261207/`
-- `tools/`
-- `vendor-audit/` - APN build compatibility: LineageOS 18.1 and moving vendor/apn
-- `windows-display-20261125/` - Lumia 950 Color profile specification for Android 12L
+## Index
 
-## What is deliberately NOT here
+### Port and ROM
 
-Phone-specific data (logs, logcat/dmesg, bugreports, screenshots, NVM / OTP /
-EEPROM / calibration dumps, modem EFS/NV, partition images, serial numbers,
-IMEI/IMSI/ICCID, phone numbers, MAC addresses, Wi-Fi names, coordinates,
-local paths and user names), proprietary binaries and firmware (Windows
-drivers, Qualcomm / Motorola / Google blobs, APKs, extracted Windows files),
-build outputs and copies of third-party trees. Paths in
-the notes use `$WORK`, `$PROJECT` and `$HOME` placeholders and some scripts
-refer to input files (for example a private NVM dump or an extracted Windows
-driver) that you must supply yourself; they will not run as-is.
+| Folder | Content |
+|---|---|
+| `android-19-port/` | Move from LineageOS 18.1 to 19.1 (Android 12L): decisions, patches, build and flash-day tools, regression checks |
+| `small-20261129/`, `small2-20261129/`, `small3-20261203/` | Small ROM clean-ups, tool tests, post-flash regression checker |
+| `vendor-audit/` | Provenance and build checks of vendor files (APN, blob origin) |
+| `research/` | Patch checks, Clark blob download helper, APN compatibility |
+| `windows-display-20261125/` | Lumia colour profiles from Windows: specification for the Settings page |
+| `hotspot-20261103/` | Wi-Fi hotspot (2.4 / 5 GHz) on the 3.10 kernel |
+| `lte-plus-20261124/` | LTE+ (carrier aggregation) indicator |
+
+### Telephony
+
+| Folder | Content |
+|---|---|
+| `tel1-20261206/` | Call state between qcril and Android 12; first VoLTE analysis |
+| `tel2-20261206/` | Remaining telephony features; modem IMS / VoLTE state |
+| `tel3-20261206/` | IMS settings in modem EFS: DIAG authentication, write tests, write lock |
+| `tel4-20261207/` | How Windows 10 Mobile enabled VoLTE on this phone (WMRil, QMI IMS settings) |
+| `tel5-20261207/` | Offline EFS2 editor and audit of a modemst backup |
+
+### Camera: Windows camera pipeline (November 2026)
+
+| Folder | Content |
+|---|---|
+| `camera-feature-restore/`, `camera-resume-20261104/` | Restoring camera features on the ROM; camera enumeration, Camera2, colour |
+| `camera-lsc-20261105/` | Original Windows colour matrices and dynamic lens shading on both cameras |
+| `camera-coordinate-20261106/`, `camera-autofocus-20261106/`, `camera-af-brightness-20261106/` | Original Windows autofocus: coordinates, histogram input, brightness |
+| `camera-ae-inputs-20261107/`, `camera-windows-ae-awb-20261107/` | Exposure inputs; scene lux from the Windows AWB into AF |
+| `camera-awb-solver-20261107/`, `camera-wb-presets-20261107/`, `camera-original-wb-consumers-20261107/` | Original Windows auto white balance, presets and their consumers |
+| `camera-original-aec-controller-20261107/`, `camera-original-aec-live-20261107/`, `camera-original-aec-actuation-20261108/` | Original Windows exposure controller: calibration, live timing, actuation |
+| `camera-parity-20261113/` | Checked camera state and remaining differences from Windows |
+| `camera-12l-20261129/` | Camera on the 12L ROM: inventory, comparison with 18.1 |
+| `camera-community-refs-20261204/` | Pointers to public Lumia camera repositories used as references |
+
+### Camera: reverse-engineering rounds (RE, from 29.11.2026)
+
+| Folder | Content |
+|---|---|
+| `camera-re-20261129/` | Image pipeline gaps: LTM, gamma, viewfinder vs ARC contrast |
+| `camera-re2-20261129/` | Camera drivers: autofocus (IMX230, BU24210), UI notes |
+| `camera-re3-20261130/` | PDAF: IMX230 phase data packing and the Windows NIPS controller |
+| `camera-re4-20261130/` | Detail and noise reduction (CPP), flash, Rich Capture, Low Light Fusion, tone |
+| `camera-re5-20261130/` | Round 5: source patches and proposals for ROM v17 |
+| `camera-re6-20261203/` | Windows AF branches, colour round 2, gain and EIS, posture |
+| `camera-re7-20261203/` | A/B test kit, Windows EIS port, front camera, video |
+| `camera-re8-20261203/` | Viewfinder contrast and full sRGB matrix, detail 2, EIS warp, tone index |
+| `camera-re9-20261204/` | Auto-flash, PDAF round 2, temporal noise, tone index 2 |
+| `camera-re10-20261204/` | Black level, BPC and TNR; front camera colour; Hill flash; sensor modes |
+| `camera-re11-20261205/` | Quality pass and property catalogue; ARC / HDR speed; sRGB |
+| `camera-re12-20261207/` | PDAF: phase metadata from RDI into the Windows AF |
+| `camera-re13-20261207/` | HDR render rebase and four known camera fixes |
+| `camera-re14-20261210/` | Native IMX230 sensor windows (Windows DCC modes) for stills and viewfinder |
+| `camera-re15-20261210/` | PDAF in the native 2496x1872 viewfinder: RAW8 transport fixed, phase format checked against Windows |
+
+### Flashing
+
+| Folder | Content |
+|---|---|
+| `flash-route/` | TWRP zip preparation and updater-script checks |
+| `tools/` | Backup before flashing, image validation, firmware and ROM verification |
+
+## What is deliberately not here
+
+Phone-specific data (logs, logcat / dmesg, bug reports, screenshots, NVM / OTP / EEPROM /
+calibration dumps, modem EFS / NV, partition images, serial numbers, IMEI / IMSI / ICCID, phone
+numbers, MAC addresses, Wi-Fi names, local paths), proprietary binaries and firmware (Windows
+drivers, Qualcomm / Motorola / Google files, APKs, extracted Windows files), build outputs and
+copies of third-party trees. Some scripts expect such inputs (for example an NVM dump or an
+extracted Windows driver); you must supply your own, so they will not run as they are.
+
+## Credits
+
+The port builds on the work of many people: LineageOS, the Android4Lumia950 community, archienz,
+EpicLPer, hraj9258, giannoccarol, ET-dev-ops, Open Camera and others. The full list with links is in
+[CREDITS.md](https://github.com/KrzysMak1/android_device_msft_talkman/blob/lineage-19.1/CREDITS.md)
+of the device repository. Much of the analysis and code was done with AI coding agents (Claude,
+Codex); the `prompts/` folders show the tasks they were given.
 
 ## Licence
 
-See `LICENSE.md`: documentation CC BY 4.0, tools and scripts Apache-2.0, kernel patches
-GPL-2.0, other patches Apache-2.0. Disassembly excerpts are quoted, not relicensed.
-Third-party snippets keep their own licences.
+See [LICENSE.md](LICENSE.md): documentation CC BY 4.0, tools and scripts Apache-2.0, kernel patches
+GPL-2.0, other patches Apache-2.0. Disassembly excerpts are quoted, not relicensed. Third-party
+snippets keep their own licences.
