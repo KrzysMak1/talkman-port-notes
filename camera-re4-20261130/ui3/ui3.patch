@@ -1,0 +1,1166 @@
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/CameraPageOverlay.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/CameraPageOverlay.java
+@@ -14,6 +14,17 @@
+ 
+ import androidx.activity.OnBackPressedCallback;
+ 
++import android.hardware.camera2.CameraAccessException;
++import android.hardware.camera2.CameraManager;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++import android.view.ViewGroup;
++import android.widget.TextView;
++
++import java.util.HashMap;
++import java.util.Map;
++
+ import net.sourceforge.opencamera.LumiaControls;
+ import net.sourceforge.opencamera.LumiaWindowsArc;
+ import net.sourceforge.opencamera.MainActivity;
+@@ -40,6 +51,31 @@
+     private final RelativeLayout legacyControls;
+     private final List<View> originalChildren;
+     private boolean windowsUi;
++    private final boolean remainingScreens = WindowsScreens.enabled();
++    private final Runnable screenTick = this::updateRemainingScreens;
++    private long panoramaStoppedAt = -1;
++    private boolean panoramaCancelled;
++    private TextView panoramaSaving;
++    private SdCardIconView sdCard;
++    private boolean sdDestination;
++    private long reviewClickedAt = -1;
++    private boolean returningFromReview;
++    private long cameraWaitStarted = -1;
++    private WindowsScreensState.CameraPage currentPage = WindowsScreensState.CameraPage.VIEWFINDER;
++    private FtuOverlayView ftu;
++    private CameraManager availabilityManager;
++    private final Map<String, Boolean> availability = new HashMap<>();
++    private final CameraManager.AvailabilityCallback availabilityCallback = new CameraManager.AvailabilityCallback() {
++        @Override
++        public void onCameraAvailable(String id) {
++            cameraAvailabilityChanged(id, true);
++        }
++
++        @Override
++        public void onCameraUnavailable(String id) {
++            cameraAvailabilityChanged(id, false);
++        }
++    };
+     private boolean videoOperation;
+     private final PanoramaPreviewView panoramaPreview;
+     private final OnBackPressedCallback cancelPanorama;
+@@ -104,16 +140,36 @@
+         legacyControls.setVisibility(INVISIBLE);
+         preferences = PreferenceManager.getDefaultSharedPreferences(activity);
+ 
+-        panoramaPreview = new PanoramaPreviewView(activity);
++        panoramaPreview = new PanoramaPreviewView(activity, remainingScreens);
+         addView(panoramaPreview, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+         cancelPanorama = new OnBackPressedCallback(false) {
+             @Override
+             public void handleOnBackPressed() {
+                 setEnabled(false);
++                if (remainingScreens) panoramaCancelled = true;
+                 activity.clickedCancelPanorama(panoramaPreview);
+             }
+         };
+         activity.getOnBackPressedDispatcher().addCallback(activity, cancelPanorama);
++        if (remainingScreens) {
++            activity.getOnBackPressedDispatcher().addCallback(activity, new OnBackPressedCallback(true) {
++                @Override
++                public void handleOnBackPressed() {
++                    if (errorShown()) {
++                        errorOverlay.dismiss();
++                    } else if (ftu != null && ftu.isShown()) {
++                        ftu.dismissHint();
++                    } else {
++                        setEnabled(false);
++                        try {
++                            activity.getOnBackPressedDispatcher().onBackPressed();
++                        } finally {
++                            setEnabled(true);
++                        }
++                    }
++                }
++            });
++        }
+ 
+         // CameraPage.xaml names the slots; placement measured on the Windows screenshot wp_ss_20261120_0015
+         // (1440x2560, 1 epx = 4 px, measured from the top of the 48 epx system bar). Windows has no bottom panel:
+@@ -151,7 +207,10 @@
+                 ViewfinderGeometry.PAUSE_BOTTOM, ViewfinderGeometry.VIEWFINDER_FACE, 46,
+                 ViewfinderGeometry.PAUSE_GLYPH);
+         pause.setVisibility(GONE);
+-        gallery.setOnClickListener(activity::clickedLumiaReview);
++        gallery.setOnClickListener(v -> {
++            if (remainingScreens) reviewClickedAt = SystemClock.uptimeMillis();
++            activity.clickedLumiaReview(v);
++        });
+         gallery.setOnLongClickListener(v -> trimLatestVideo());
+         settings.setOnClickListener(v -> WinSettingsActivity.start(activity)); // stage 5: Windows settings panel
+         pause.setOnClickListener(activity::clickedPauseVideo);
+@@ -331,6 +390,14 @@
+             setVisibility(GONE);
+         }
+         Preview preview = activity.getPreview();
++        if (remainingScreens) {
++            if (visible && !activity.isAppPaused() && preview != null) {
++                observeAvailability(preview);
++                scheduleScreenTick(0);
++            } else {
++                stopRemainingScreens();
++            }
++        }
+         if (!visible || preview == null || activity.isAppPaused()) {
+             capture.setEnabled(false);
+             panoramaPreview.setState(PanoramaPreviewView.State.HIDDEN);
+@@ -343,16 +410,19 @@
+         }
+ 
+         boolean ready = preview.getCameraController() != null;
++        if (remainingScreens && ready && (batteryCheckPending || displayedCameraId < 0)) {
++            sdDestination = SdCardIconView.removableDestination(activity, preferences);
++        }
+         if (ready && batteryCheckPending) {
+             batteryCheckPending = false;
+             checkBatteryState();
+         }
+         removeCallbacks(suspendedCheck);
+         // review 23.11 #9: Give opening/closing cameras time to settle and keep errors in front.
+-        if (suspended != null && (ready || errorShown() || !preview.openCameraFailed())) {
++        if (!remainingScreens && suspended != null && (ready || errorShown() || !preview.openCameraFailed())) {
+             suspended.hide();
+         }
+-        if (!ready && !errorShown() && (preview.isOpeningCamera() || preview.openCameraFailed())) {
++        if (!remainingScreens && !ready && !errorShown() && (preview.isOpeningCamera() || preview.openCameraFailed())) {
+             postDelayed(suspendedCheck, SUSPENDED_DELAY_MS);
+         }
+         removeCallbacks(stage4Tick);
+@@ -377,19 +447,41 @@
+             resetFocus();
+             resetZoom(null);
+         }
++        if (remainingScreens) {
++            if (panoramaActive && !panoramaPreview.isCapturing()) {
++                panoramaCancelled = false;
++                panoramaStoppedAt = -1;
++                WindowsScreens.log("panorama capturing");
++            } else if (panorama && !panoramaActive && panoramaPreview.isCapturing()) {
++                if (!panoramaCancelled) {
++                    panoramaStoppedAt = SystemClock.uptimeMillis();
++                    WindowsScreens.log("panorama finishing");
++                } else {
++                    WindowsScreens.log("panorama cancelled");
++                }
++            } else if (!panorama) {
++                panoramaStoppedAt = -1;
++            }
++            if (panoramaStoppedAt >= 0 && !WindowsScreensState.panoramaFinishing(
++                    SystemClock.uptimeMillis() - panoramaStoppedAt, savesPending())) {
++                panoramaStoppedAt = -1;
++                WindowsScreens.log("panorama ready");
++            }
++        }
++        boolean finishingPanorama = panoramaStoppedAt >= 0;
+         PanoramaPreviewView.State panoramaState = PanoramaPreviewView.State.HIDDEN;
+         if (panoramaActive) {
+             panoramaState = PanoramaPreviewView.State.CAPTURING;
+-        } else if (panorama && panoramaReady) {
++        } else if (panorama && (panoramaReady || finishingPanorama)) {
+             panoramaState = PanoramaPreviewView.State.READY;
+         }
+         panoramaPreview.setState(panoramaState);
+         cancelPanorama.setEnabled(panoramaActive);
+-        info.setVisibility(panoramaActive ? INVISIBLE : VISIBLE);
++        info.setVisibility(panoramaActive || finishingPanorama ? INVISIBLE : VISIBLE);
+         dashboard.setVisibility(panorama ? INVISIBLE : VISIBLE);
+         capture.setMode(panoramaActive ? CaptureButtonState.Mode.PANORAMA_RECORDING : state.captureMode);
+         // Retain the touch target through a timer or burst so the user can cancel it.
+-        capture.setEnabled(panorama ? panoramaActive || panoramaReady : ready && !state.startingVideo);
++        capture.setEnabled(panorama ? panoramaActive || (panoramaReady && !finishingPanorama) : ready && !state.startingVideo);
+         capture.setCountdown(!panoramaActive && ready && preview.isOnTimer());
+         if (panoramaActive) {
+             capture.setContentDescription(activity.getString(R.string.win_WindowsCameraAccessibilityStopCapture)
+@@ -399,12 +491,13 @@
+                     : inVideo ? R.string.win_NLNokiaCameraRecordVideoText : R.string.take_photo));
+         }
+ 
+-        boolean showIdleControls = state.showIdleControls && !panoramaActive;
++        boolean showIdleControls = state.showIdleControls && !panoramaActive && !finishingPanorama;
+         boolean idle = ready && showIdleControls && (!panorama || panoramaReady)
+                 && !preview.isTakingPhotoOrOnTimer();
+         updateModeButton(leftMode, state.leftGlyph, idle);
+         updateModeButton(rightMode, state.rightGlyph, idle);
+         setIdleControlsVisible(showIdleControls, panoramaActive);
++        if (remainingScreens) showPanoramaSaving(finishingPanorama && !errorShown());
+         pause.setVisibility(state.pauseGlyph == null ? GONE : VISIBLE);
+         if (state.pauseGlyph != null) {
+             pause.setGlyph(state.pauseGlyph);
+@@ -702,6 +795,11 @@
+      *  first refresh with an open camera after each resume. */
+     public void onActivityResumed() {
+         batteryCheckPending = true;
++        if (remainingScreens && windowsUi) {
++            sdDestination = SdCardIconView.removableDestination(activity, preferences);
++            if (returningFromReview) WindowsScreens.log("gallery returning");
++            scheduleScreenTick(0);
++        }
+     }
+ 
+     private void checkBatteryState() {
+@@ -743,6 +841,16 @@
+     }
+ 
+     public void onActivityPaused() {
++        if (remainingScreens) {
++            if (!returningFromReview && reviewClickedAt >= 0
++                    && SystemClock.uptimeMillis() - reviewClickedAt < 2000) {
++                returningFromReview = true;
++                WindowsScreens.log("gallery opened");
++            }
++            reviewClickedAt = -1;
++            stopRemainingScreens();
++            panoramaPreview.setState(PanoramaPreviewView.State.HIDDEN);
++        }
+         stopBatteryMonitor();
+         stopOverlayCallbacks();
+         disablePro();
+@@ -801,10 +909,172 @@
+         }
+     }
+ 
++    private void scheduleScreenTick(long delay) {
++        removeCallbacks(screenTick);
++        postDelayed(screenTick, delay);
++    }
++
++    private boolean savesPending() {
++        return activity.getApplicationInterface().getImageSaver().getNRealImagesToSave() > 0;
++    }
++
++    private void showPanoramaSaving(boolean show) {
++        if (show && panoramaSaving == null) {
++            panoramaSaving = new TextView(activity);
++            panoramaSaving.setBackgroundColor(0x80000000);
++            panoramaSaving.setText(R.string.win_NLNokiaCameraProcessingText);
++            panoramaSaving.setTextColor(WinPalette.GLYPH);
++            panoramaSaving.setTypeface(WinFonts.LIGHT.get(activity));
++            panoramaSaving.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, Epx.px(activity, 42));
++            panoramaSaving.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
++            panoramaSaving.setIncludeFontPadding(false);
++            panoramaSaving.setClickable(true);
++            panoramaSaving.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
++            addView(panoramaSaving, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++        }
++        if (panoramaSaving != null) panoramaSaving.setVisibility(show ? VISIBLE : GONE);
++    }
++
++    private void observeAvailability(Preview preview) {
++        if (availabilityManager != null || !preview.usingCamera2API()) return;
++        CameraManager manager = activity.getSystemService(CameraManager.class);
++        if (manager == null) return;
++        try {
++            manager.registerAvailabilityCallback(availabilityCallback, new Handler(Looper.getMainLooper()));
++            availabilityManager = manager;
++        } catch (RuntimeException e) {
++            WindowsScreens.log("camera availability unavailable");
++        }
++    }
++
++    private String selectedCameraId() {
++        if (availabilityManager == null) return null;
++        try {
++            String[] ids = availabilityManager.getCameraIdList();
++            int index = activity.getApplicationInterface().getCameraIdPref();
++            return index >= 0 && index < ids.length ? ids[index] : null;
++        } catch (CameraAccessException | RuntimeException e) {
++            return null;
++        }
++    }
++
++    private void cameraAvailabilityChanged(String id, boolean available) {
++        if (availabilityManager == null || activity.isAppPaused()) return;
++        availability.put(id, available);
++        Preview preview = activity.getPreview();
++        if (available && currentPage == WindowsScreensState.CameraPage.BUSY && preview != null
++                && preview.openCameraFailed() && id.equals(selectedCameraId())) {
++            WindowsScreens.log("camera retry after busy");
++            preview.retryOpenCamera();
++        }
++    }
++
++    private void updateRemainingScreens() {
++        Preview preview = activity.getPreview();
++        if (!windowsUi || activity.isCameraInBackground() || !isShown() || !isAttachedToWindow()
++                || activity.isAppPaused() || preview == null) return;
++        long now = SystemClock.uptimeMillis();
++        boolean ready = preview.getCameraController() != null && preview.isPreviewStarted();
++        if (ready && returningFromReview) {
++            returningFromReview = false;
++            WindowsScreens.log("gallery preview ready");
++        }
++        boolean failed = preview.openCameraFailed() && preview.hasPermissions();
++        if (errorShown()) errorOverlay.setContentRotation(-preview.getDeviceOrientationDegrees());
++        boolean waiting = !ready && (returningFromReview || preview.isOpeningCamera() || preview.isPreviewStarting());
++        if ((waiting || failed) && cameraWaitStarted < 0) cameraWaitStarted = now;
++        if (!waiting && !failed) cameraWaitStarted = -1;
++        WindowsScreensState.CameraPage page = WindowsScreensState.cameraPage(errorShown(), failed,
++                failed ? availability.get(selectedCameraId()) : null, waiting, now - cameraWaitStarted);
++        if (page != currentPage) {
++            WindowsScreens.log("camera page=" + page);
++            currentPage = page;
++        }
++        if (page == WindowsScreensState.CameraPage.ERROR && !errorShown()) {
++            showCameraError(R.string.win_WindowsCameraCameraInitExhaustedAllRetriesTitleText,
++                    R.string.win_WindowsCameraCameraInitExhaustedAllRetriesMobileText);
++        }
++        if (page == WindowsScreensState.CameraPage.SUSPENDED || page == WindowsScreensState.CameraPage.BUSY) {
++            if (suspended == null) {
++                suspended = new SuspendedView(activity);
++                addView(suspended, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++            }
++            int message = page == WindowsScreensState.CameraPage.BUSY
++                    ? R.string.win_WindowsCameraAppAlreadyRunningInAnotherWindowText
++                    : R.string.win_WindowsCameraCameraUnavailableTitleText;
++            if (suspended.getVisibility() != VISIBLE || suspendedMessage != message) {
++                if (ftu != null) ftu.remove();
++                suspendedMessage = message;
++                suspended.setMessage(activity.getText(message));
++                suspended.bringToFront();
++                suspended.show();
++            }
++        } else if (suspended != null) {
++            suspended.hide();
++        }
++
++        boolean queued = savesPending();
++        if (panoramaStoppedAt >= 0 && !WindowsScreensState.panoramaFinishing(now - panoramaStoppedAt, queued)) {
++            refresh();
++            return;
++        }
++        boolean writing = sdDestination && (queued || preview.isVideoRecording());
++        if (writing && sdCard == null) {
++            sdCard = new SdCardIconView(activity);
++            LayoutParams params = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
++                    Gravity.LEFT | Gravity.BOTTOM);
++            params.leftMargin = Math.round(Epx.px(activity, 12));
++            params.bottomMargin = Math.round(Epx.px(activity, 8));
++            addView(sdCard, params);
++        }
++        if (sdCard != null) {
++            sdCard.setRotation(iconRotation);
++            sdCard.setWriting(writing && page == WindowsScreensState.CameraPage.VIEWFINDER);
++        }
++        if ((!ready && preview.hasPermissions()) || sdDestination || panoramaStoppedAt >= 0 || errorShown()) {
++            scheduleScreenTick(100);
++        }
++    }
++
++    private int suspendedMessage;
++
++    private void stopRemainingScreens() {
++        removeCallbacks(screenTick);
++        if (availabilityManager != null) {
++            availabilityManager.unregisterAvailabilityCallback(availabilityCallback);
++            availabilityManager = null;
++        }
++        availability.clear();
++        if (sdCard != null) sdCard.setWriting(false);
++        if (ftu != null) ftu.remove();
++        if (errorOverlay != null) errorOverlay.hide();
++        if (suspended != null) suspended.hide();
++        currentPage = WindowsScreensState.CameraPage.VIEWFINDER;
++        cameraWaitStarted = -1;
++        panoramaStoppedAt = -1;
++        showPanoramaSaving(false);
++    }
++
+     /** Windows ErrorOverlay over the camera page; returns false when the Windows interface is off. */
+     public boolean showError(int title, int text) {
+         if (!windowsUi) {
+             return false;
++        }
++        if (remainingScreens) {
++            activity.runOnUiThread(() -> {
++                if (!activity.isAppPaused() && isShown()) showCameraError(title, text);
++            });
++            return true;
++        }
++        showCameraError(title, text);
++        return true;
++    }
++
++    private void showCameraError(int title, int text) {
++        if (remainingScreens) {
++            if (ftu != null) ftu.remove();
++            showPanoramaSaving(false);
++            WindowsScreens.log("camera error overlay");
+         }
+         if (errorOverlay == null) {
+             errorOverlay = new ErrorOverlayView(activity);
+@@ -816,13 +1086,31 @@
+         errorOverlay.bringToFront();
+         disablePro();
+         errorOverlay.show(activity.getText(title), activity.getText(text));
+-        return true;
++        if (remainingScreens) {
++            errorOverlay.setContentRotation(iconRotation);
++            errorOverlay.setOnDismiss(() -> {
++                Preview preview = activity.getPreview();
++                cameraWaitStarted = -1;
++                if (preview != null && !preview.isOpeningCamera() && !preview.isPreviewStarted()) {
++                    if (preview.getCameraController() == null) preview.retryOpenCamera();
++                    else activity.reopenCamera(true);
++                }
++                refresh();
++            });
++        }
+     }
+ 
+     /** Windows contextual first-use hint (FTUScreen), each kind shown once (ui-ftu-20261123). */
+     public void showHint(FtuOverlayView.Page page) {
+         if (windowsUi && getParent() instanceof android.view.ViewGroup) {
+-            new FtuOverlayView(activity).show((android.view.ViewGroup) getParent(), page);
++            if (!remainingScreens) {
++                new FtuOverlayView(activity).show((ViewGroup) getParent(), page);
++                return;
++            }
++            if (activity.isAppPaused() || errorShown() || (ftu != null && ftu.isShown())
++                    || (suspended != null && suspended.getVisibility() == VISIBLE)) return;
++            ftu = new FtuOverlayView(activity, true);
++            if (ftu.show(this, page)) WindowsScreens.log("ftu show " + page.name());
+         }
+     }
+ 
+@@ -854,6 +1142,10 @@
+             return;
+         }
+         if (panoramaPreview.isCapturing()) {
++            if (remainingScreens && !activity.getApplicationInterface().getGyroSensor().isRecording()) {
++                refresh();
++                return;
++            }
+             panoramaPreview.invalidate();
+             postDelayed(stage4Tick, VIEWFINDER_TICK_MS);
+             return;
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/ErrorOverlayView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/ErrorOverlayView.java
+@@ -37,6 +37,8 @@
+     private final TextView title;
+     private final TextView message;
+     private final Button dismiss;
++    private final ScrollView scroll;
++    private Runnable onDismiss;
+     private final Map<View, Integer> siblingAccessibility = new IdentityHashMap<>();
+ 
+     public ErrorOverlayView(Context context) {
+@@ -45,8 +47,8 @@
+         setClickable(true);
+         setVisibility(GONE);
+ 
+-        ScrollView scroll = new ScrollView(context);
+-        addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++        scroll = new ScrollView(context);
++        addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER));
+         LinearLayout panel = new LinearLayout(context);
+         panel.setOrientation(LinearLayout.VERTICAL);
+         panel.setPadding(0, px(TOP), 0, 0);
+@@ -83,7 +85,7 @@
+         dismiss.setBackground(new RippleDrawable(ColorStateList.valueOf(WinPalette.DISABLED_GLYPH),
+                 new ColorDrawable(ACCENT), null));
+         dismiss.setText(R.string.win_NLNokiaCameraOkButtonText);
+-        dismiss.setOnClickListener(v -> hide());
++        dismiss.setOnClickListener(v -> dismiss());
+         LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(
+                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+         buttonParams.gravity = Gravity.CENTER_HORIZONTAL;
+@@ -100,6 +102,39 @@
+         concealSiblings();
+         message.setText(text);
+         dismiss.requestFocus();
++    }
++
++    void setOnDismiss(Runnable action) {
++        onDismiss = action;
++    }
++
++    void setContentRotation(float angle) {
++        if (scroll.getRotation() == angle) return;
++        scroll.setRotation(angle);
++        updateContentSize(getWidth(), getHeight());
++    }
++
++    @Override
++    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
++        super.onSizeChanged(width, height, oldWidth, oldHeight);
++        updateContentSize(width, height);
++    }
++
++    private void updateContentSize(int width, int height) {
++        boolean sideways = Math.abs(scroll.getRotation() % 180) == 90;
++        LayoutParams params = (LayoutParams) scroll.getLayoutParams();
++        int targetWidth = sideways ? height : LayoutParams.MATCH_PARENT;
++        int targetHeight = sideways ? width : LayoutParams.MATCH_PARENT;
++        if (params.width != targetWidth || params.height != targetHeight) {
++            params.width = targetWidth;
++            params.height = targetHeight;
++            scroll.setLayoutParams(params);
++        }
++    }
++
++    void dismiss() {
++        hide();
++        if (onDismiss != null) onDismiss.run();
+     }
+ 
+     public void hide() {
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/FtuOverlayView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/FtuOverlayView.java
+@@ -76,6 +76,7 @@
+     }
+ 
+     private final SharedPreferences preferences;
++    private final boolean remainingScreens;
+     private final FrameLayout canvas;
+     private final FrameLayout content;
+     private final android.widget.ImageView icon;
+@@ -84,10 +85,16 @@
+     private final Button dismiss;
+     private Page page;
+     private AnimatorSet animation;
++    private boolean dismissing;
+     private OnFinishListener listener;
+ 
+     public FtuOverlayView(Context context) {
++        this(context, false);
++    }
++
++    FtuOverlayView(Context context, boolean remainingScreens) {
+         super(context);
++        this.remainingScreens = remainingScreens;
+         preferences = android.preference.PreferenceManager.getDefaultSharedPreferences(context);
+         setBackgroundColor(Color.BLACK); // FTUScreen.xaml LayoutRoot.Background.
+         setVisibility(GONE);
+@@ -105,7 +112,7 @@
+         content.addView(icon, iconParams);
+ 
+         heading = text(TITLE_SIZE, WinFonts.SEMIBOLD, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+-        heading.setPadding(0, 0, 0, px(TITLE_CLEARANCE));
++        if (!remainingScreens) heading.setPadding(0, 0, 0, px(TITLE_CLEARANCE));
+         place(heading, COPY_WIDTH, TITLE_HEIGHT, TITLE_TOP);
+         body = text(BODY_SIZE, WinFonts.LIGHT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+         float lineSpacing = Epx.px(context, BODY_LINE_HEIGHT) - body.getPaint().getFontSpacing();
+@@ -140,6 +147,7 @@
+             }
+         }
+         this.page = page;
++        dismissing = false;
+         setAlpha(0f);
+         setVisibility(VISIBLE);
+         parent.addView(this, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+@@ -155,50 +163,58 @@
+ 
+     @Override
+     protected void onDetachedFromWindow() {
++        cancelAnimation();
++        super.onDetachedFromWindow();
++    }
++
++    private void showPage() {
++        icon.setVisibility(page.image != 0 ? VISIBLE : GONE);
++        if (page.image != 0) {
++            icon.setImageResource(page.image);
++        }
++        heading.setText(page.title != 0 ? getContext().getText(page.title) : "");
++        body.setText(page.body);
++        dismiss.setText(R.string.win_NLNokiaCameraJITCloseButtonText);
++        animatePage(true, () -> { });
++    }
++
++    private void advance() {
++        if (dismissing || (!remainingScreens && animation != null)) return;
++        cancelAnimation();
++        dismissing = true;
++        animatePage(false, () -> {
++            preferences.edit().putBoolean(page.flag, true).apply();
++            if (remainingScreens) WindowsScreens.log("ftu dismissed " + page.name());
++            remove();
++            if (listener != null) listener.onFinish();
++        });
++    }
++
++    void dismissHint() {
++        advance();
++    }
++
++    void remove() {
++        setVisibility(GONE);
++        if (getParent() instanceof ViewGroup) ((ViewGroup) getParent()).removeView(this);
++    }
++
++    private void cancelAnimation() {
+         if (animation != null) {
+             animation.removeAllListeners();
+             animation.cancel();
+             animation = null;
+         }
+-        super.onDetachedFromWindow();
+-    }
+-
+-    private void showPage() {
+-        icon.setVisibility(page.image != 0 ? VISIBLE : GONE);
+-        if (page.image != 0) {
+-            icon.setImageResource(page.image);
+-        }
+-        heading.setText(page.title != 0 ? getContext().getText(page.title) : "");
+-        body.setText(page.body);
+-        dismiss.setText(R.string.win_NLNokiaCameraJITCloseButtonText);
+-        animatePage(true, () -> { });
+-    }
+-
+-    private void advance() {
+-        if (animation == null) {
+-            animatePage(false, () -> {
+-                {
+-                    preferences.edit().putBoolean(page.flag, true).apply();
+-                    setVisibility(GONE);
+-                    if (getParent() instanceof ViewGroup) {
+-                        ((ViewGroup) getParent()).removeView(this);
+-                    }
+-                    if (listener != null) {
+-                        listener.onFinish();
+-                    }
+-                }
+-            });
+-        }
+     }
+ 
+     private void animatePage(boolean entering, Runnable onEnd) {
+         ObjectAnimator fade = ObjectAnimator.ofFloat(this, View.ALPHA,
+-                entering ? 0f : OPACITY, entering ? OPACITY : 0f);
++                entering ? 0f : getAlpha(), entering ? OPACITY : 0f);
+         fade.setDuration(entering ? FADE_IN : FADE_OUT);
+         fade.setInterpolator(new LinearInterpolator());
+ 
+         float offset = Epx.px(getContext(), SLIDE_DISTANCE);
+-        content.setTranslationY(entering ? -offset : 0f);
++        if (entering || !remainingScreens) content.setTranslationY(entering ? -offset : 0f);
+         ObjectAnimator slide = ObjectAnimator.ofFloat(content, View.TRANSLATION_Y, entering ? 0f : offset);
+         slide.setStartDelay(entering ? SLIDE_DELAY : 0);
+         slide.setDuration(entering ? SLIDE_IN : SLIDE_OUT);
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/PanoramaPreviewView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/PanoramaPreviewView.java
+@@ -21,6 +21,9 @@
+     enum State { HIDDEN, READY, CAPTURING }
+ 
+     private final MainActivity activity;
++    private final boolean remainingScreens;
++    private final GuidanceLine panLine = new GuidanceLine();
++    private final GuidanceLine tiltLine = new GuidanceLine();
+     private State state = State.HIDDEN;
+     private long transitionStarted;
+     private final TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+@@ -29,9 +32,10 @@
+     private final Rect arrowBounds = new Rect();
+     private final RectF frameBounds = new RectF();
+ 
+-    PanoramaPreviewView(MainActivity activity) {
++    PanoramaPreviewView(MainActivity activity, boolean remainingScreens) {
+         super(activity);
+         this.activity = activity;
++        this.remainingScreens = remainingScreens;
+         setVisibility(GONE);
+         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+     }
+@@ -46,6 +50,8 @@
+         transitionStarted = next == State.READY && state == State.HIDDEN
+                 ? now - PanoramaGuidanceState.PLACEHOLDER_DURATION_MS : now;
+         state = next;
++        panLine.reset();
++        tiltLine.reset();
+         setVisibility(next == State.HIDDEN ? GONE : VISIBLE);
+         if (next != State.HIDDEN) {
+             updateDisplaySize();
+@@ -131,13 +137,19 @@
+         int panningText = panning == PanoramaGuidanceState.Panning.SLOWLY
+                 ? R.string.win_WindowsCameraPanoramaSlowlyRotateRight
+                 : R.string.win_WindowsCameraPanoramaContinueToRight;
+-        drawGuidance(canvas, panningText, centerX, PanoramaGuidanceState.topBaseline(centerY));
+-
+         PanoramaGuidanceState.Tilt tilt = PanoramaGuidanceState.tilt(pitch, gyro.getTargetAngleTolerance());
+-        if (tilt != PanoramaGuidanceState.Tilt.NONE) {
+-            int tiltText = tilt == PanoramaGuidanceState.Tilt.UP
+-                    ? R.string.win_WindowsCameraPanoramaTiltUp : R.string.win_WindowsCameraPanoramaTiltDown;
+-            drawGuidance(canvas, tiltText, centerX, PanoramaGuidanceState.bottomBaseline(centerY));
++        int tiltText = tilt == PanoramaGuidanceState.Tilt.NONE ? 0
++                : tilt == PanoramaGuidanceState.Tilt.UP ? R.string.win_WindowsCameraPanoramaTiltUp
++                : R.string.win_WindowsCameraPanoramaTiltDown;
++        float upper = PanoramaGuidanceState.topBaseline(centerY);
++        float lower = PanoramaGuidanceState.bottomBaseline(centerY);
++        if (remainingScreens) {
++            long now = SystemClock.uptimeMillis();
++            panLine.draw(canvas, panningText, centerX, upper, now);
++            tiltLine.draw(canvas, tiltText, centerX, lower, now);
++        } else {
++            drawGuidance(canvas, panningText, centerX, upper);
++            if (tiltText != 0) drawGuidance(canvas, tiltText, centerX, lower);
+         }
+         canvas.restore();
+     }
+@@ -157,6 +169,35 @@
+         paint.setStyle(Paint.Style.FILL);
+     }
+ 
++    private final class GuidanceLine {
++        private int previous;
++        private int current;
++        private long changedAt;
++
++        void reset() {
++            previous = 0;
++            current = 0;
++        }
++
++        void draw(Canvas canvas, int text, float x, float baseline, long now) {
++            if (text != current) {
++                previous = current;
++                current = text;
++                changedAt = now;
++            }
++            float fraction = WindowsScreensState.guidanceProgress(now - changedAt);
++            if (previous != 0 && fraction < 1) {
++                paint.setAlpha(Math.round(255 * (1 - fraction)));
++                drawGuidance(canvas, previous, x, baseline);
++            }
++            if (current != 0) {
++                paint.setAlpha(Math.round(255 * fraction));
++                drawGuidance(canvas, current, x, baseline);
++            }
++            paint.setAlpha(255);
++        }
++    }
++
+     private void drawGuidance(Canvas canvas, int resource, float centerX, float baseline) {
+         String text = TextUtils.ellipsize(getResources().getText(resource), paint,
+                 PanoramaGuidanceState.GUIDANCE_WIDTH, TextUtils.TruncateAt.END).toString();
+--- /dev/null
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/SdCardIconView.java
+@@ -0,0 +1,82 @@
++package net.sourceforge.opencamera.lumiaui;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.net.Uri;
++import android.os.SystemClock;
++import android.os.storage.StorageManager;
++import android.os.storage.StorageVolume;
++import android.provider.DocumentsContract;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.widget.TextView;
++
++import net.sourceforge.opencamera.MainActivity;
++import net.sourceforge.opencamera.PreferenceKeys;
++
++import java.io.File;
++
++/** SDCardIcon.xaml. The host starts the storyboard only while writing to removable storage. */
++final class SdCardIconView extends TextView {
++    private long started;
++
++    SdCardIconView(Context context) {
++        super(context);
++        setTypeface(WinFonts.MDL2.get(context));
++        setText("\uE7F1");
++        setTextColor(WinPalette.GLYPH);
++        setTextSize(TypedValue.COMPLEX_UNIT_PX, Epx.px(context, 25));
++        setGravity(Gravity.CENTER);
++        setIncludeFontPadding(false);
++        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
++        setVisibility(GONE);
++    }
++
++    private final Runnable animate = new Runnable() {
++        @Override
++        public void run() {
++            if (getVisibility() != VISIBLE) return;
++            setAlpha(WindowsScreensState.sdOpacity(SystemClock.uptimeMillis() - started));
++            postOnAnimation(this);
++        }
++    };
++
++    void setWriting(boolean writing) {
++        if (writing == (getVisibility() == VISIBLE)) return;
++        removeCallbacks(animate);
++        setVisibility(writing ? VISIBLE : GONE);
++        if (writing) {
++            started = SystemClock.uptimeMillis();
++            setAlpha(0);
++            postOnAnimation(animate);
++        }
++        WindowsScreens.log(writing ? "sd writing" : "sd idle");
++    }
++
++    static boolean removableDestination(Context context, SharedPreferences preferences) {
++        StorageManager manager = context.getSystemService(StorageManager.class);
++        if (manager == null) return false;
++        try {
++            if (preferences.getBoolean(PreferenceKeys.UsingSAFPreferenceKey, false)) {
++                Uri tree = Uri.parse(preferences.getString(PreferenceKeys.SaveLocationSAFPreferenceKey, ""));
++                if (tree == null || !"com.android.externalstorage.documents".equals(tree.getAuthority())) {
++                    return false;
++                }
++                String document = DocumentsContract.getTreeDocumentId(tree);
++                int separator = document.indexOf(':');
++                if (separator <= 0) return false;
++                String uuid = document.substring(0, separator);
++                for (StorageVolume volume : manager.getStorageVolumes()) {
++                    if (volume.isRemovable() && uuid.equalsIgnoreCase(volume.getUuid())) return true;
++                }
++                return false;
++            }
++            String path = preferences.getString(PreferenceKeys.SaveLocationPreferenceKey, "");
++            if (MainActivity.useScopedStorage() || !path.startsWith("/")) return false;
++            StorageVolume volume = manager.getStorageVolume(new File(path));
++            return volume != null && volume.isRemovable();
++        } catch (RuntimeException ignored) {
++            return false;
++        }
++    }
++}
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/VideoTrimActivity.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/VideoTrimActivity.java
+@@ -59,6 +59,7 @@
+     private static final int SAVING_SCRIM = 0x80000000; // SavingImageText.xaml black rectangle at 0.5 opacity.
+     private static final float SAVING_SIZE = 42; // SavingImageText.xaml TextBlock FontSize and LineHeight.
+ 
++    private final boolean remainingScreens = WindowsScreens.enabled();
+     private final Runnable tick = this::updatePlayback;
+     private Uri source;
+     private VideoTrimModel model;
+@@ -85,6 +86,7 @@
+             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::cancel);
+         }
++        if (remainingScreens) WindowsScreens.log("trim opened");
+         setTitle(R.string.win_NLNokiaCameraCaptureTrimButtonText);
+         source = getIntent().getData();
+         restoredState = state;
+@@ -174,7 +176,12 @@
+         root.addView(page, new FrameLayout.LayoutParams(-1, -1));
+ 
+         preview = new FrameLayout(this);
+-        page.addView(preview, new LinearLayout.LayoutParams(-1, 0, 1f));
++        if (remainingScreens) {
++            root.addView(preview, 0, new FrameLayout.LayoutParams(-1, -1));
++            page.setGravity(Gravity.BOTTOM);
++        } else {
++            page.addView(preview, new LinearLayout.LayoutParams(-1, 0, 1f));
++        }
+         video = new VideoView(this);
+         video.setFocusable(false);
+         video.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+@@ -208,7 +215,7 @@
+         row.setBaselineAligned(false);
+         bar.addView(row, new LinearLayout.LayoutParams(-1, px(VideoTrimTimelineView.HEIGHT)));
+         position = timeLabel(row, true);
+-        timeline = new VideoTrimTimelineView(this, timeUs -> {
++        timeline = new VideoTrimTimelineView(this, remainingScreens, timeUs -> {
+             pausePlayback();
+             seekTo(timeUs);
+             refreshTimeline();
+@@ -241,7 +248,17 @@
+         label.setText(formatTime(0));
+         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+         int x = px(TIME_MARGIN_X);
+-        params.setMargins(x, px(TIME_MARGIN_Y), x, 0);
++        if (remainingScreens) {
++            // Retain the XAML margins on ordinary displays and reserve a usable drag target on narrow ones.
++            label.setSingleLine();
++            label.setMaxWidth(px(44));
++            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
++            int inner = Math.round(WindowsScreensState.trimLabelInset(
++                    getResources().getDisplayMetrics().widthPixels, x, px(44), px(80), px(20)));
++            params.setMargins(first ? x : inner, px(TIME_MARGIN_Y), first ? inner : x, px(TIME_MARGIN_Y));
++        } else {
++            params.setMargins(x, px(TIME_MARGIN_Y), x, 0);
++        }
+         if (first) {
+             row.addView(label, 0, params);
+         } else {
+@@ -392,6 +409,7 @@
+         export = new Export();
+         export.attach(this::onExportFinished);
+         setSaving(true);
++        if (remainingScreens) WindowsScreens.log("trim saving");
+         export.start(getApplicationContext(), source, model.startUs(), model.endUs());
+     }
+ 
+@@ -414,6 +432,7 @@
+         export.attach(null);
+         export = null;
+         setSaving(false);
++        if (remainingScreens) WindowsScreens.log(output == null ? "trim failed" : "trim saved");
+         if (output == null) {
+             showError(R.string.win_WindowsCameraVideoCaptureFailedText);
+         } else {
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/VideoTrimTimelineView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/VideoTrimTimelineView.java
+@@ -37,6 +37,9 @@
+         void onScrub(long positionUs);
+     }
+ 
++    private final boolean remainingScreens;
++    private int activePointer = MotionEvent.INVALID_POINTER_ID;
++    private final Path seekArrow = new Path();
+     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+     private final float edge;
+     private final Knob start;
+@@ -47,9 +50,10 @@
+     private Knob active;
+     private float grabOffset;
+ 
+-    VideoTrimTimelineView(Context context, Listener listener) {
++    VideoTrimTimelineView(Context context, boolean remainingScreens, Listener listener) {
+         super(context);
+         this.listener = listener;
++        this.remainingScreens = remainingScreens;
+         setWillNotDraw(false);
+         edge = px(SEEK_SIZE / 2);
+         start = addKnob(Handle.START, R.string.win_WindowsCameraAccessibilityTrimStart);
+@@ -97,7 +101,19 @@
+         line(canvas, edge, getWidth() - edge, Color.BLACK); // ApplicationPageBackgroundThemeBrush.
+         float left = center(model.startUs());
+         line(canvas, left, center(model.endUs()), SELECTION);
+-        line(canvas, left, center(model.seekUs()), WinPalette.GLYPH); // AppBarItemForegroundThemeBrush.
++        float seekX = center(model.seekUs());
++        line(canvas, left, seekX, WinPalette.GLYPH); // AppBarItemForegroundThemeBrush.
++        if (remainingScreens) {
++            float top = px(SEEK_TOP);
++            float half = px(ARROW_HALF_WIDTH);
++            seekArrow.rewind();
++            seekArrow.moveTo(seekX - half, top);
++            seekArrow.lineTo(seekX + half, top);
++            seekArrow.lineTo(seekX, top - px(ARROW_HEIGHT));
++            seekArrow.close();
++            paint.setColor(seek.isPressed() || seek.isFocused() ? ACCENT : WinPalette.GLYPH);
++            canvas.drawPath(seekArrow, paint);
++        }
+     }
+ 
+     @Override
+@@ -105,13 +121,18 @@
+         if (!isEnabled() || model == null || trackWidth() == 0) {
+             return false;
+         }
+-        float x = event.getX();
++        if (remainingScreens && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
++            activePointer = event.getPointerId(0);
++        }
++        int index = remainingScreens ? event.findPointerIndex(activePointer) : 0;
++        if (index < 0) return true;
++        float x = event.getX(index);
+         switch (event.getActionMasked()) {
+             case MotionEvent.ACTION_DOWN:
+                 float startDistance = Math.abs(x - center(model.startUs()));
+                 float endDistance = Math.abs(x - center(model.endUs()));
+-                boolean trim = event.getY() < px(SEEK_TOP)
+-                        && Math.min(startDistance, endDistance) <= px(TRIM_SIZE / 2);
++                boolean trim = WindowsScreensState.useTrimHandle(event.getY(index), px(SEEK_TOP),
++                        Math.min(startDistance, endDistance), px(TRIM_SIZE / 2));
+                 active = trim ? (startDistance <= endDistance ? start : end) : seek;
+                 grabOffset = trim ? x - center(active.timeUs()) : 0;
+                 active.setPressed(true);
+@@ -124,6 +145,12 @@
+                     move(active.handle, model.timeAt(x - grabOffset - edge, trackWidth()));
+                 }
+                 if (event.getActionMasked() == MotionEvent.ACTION_UP) {
++                    releaseKnob();
++                }
++                return true;
++            case MotionEvent.ACTION_POINTER_UP:
++                if (remainingScreens && active != null && event.getActionIndex() == index) {
++                    move(active.handle, model.timeAt(x - grabOffset - edge, trackWidth()));
+                     releaseKnob();
+                 }
+                 return true;
+@@ -154,9 +181,11 @@
+     }
+ 
+     private void releaseKnob() {
++        activePointer = MotionEvent.INVALID_POINTER_ID;
+         if (active != null) {
+             active.setPressed(false);
+             active = null;
++            if (remainingScreens) getParent().requestDisallowInterceptTouchEvent(false);
+         }
+     }
+ 
+@@ -175,7 +204,7 @@
+     }
+ 
+     private float trackWidth() {
+-        return Math.max(0, getWidth() - 2 * edge);
++        return WindowsScreensState.trimTrackWidth(getWidth(), edge);
+     }
+ 
+     private void line(Canvas canvas, float start, float end, int color) {
+@@ -226,7 +255,7 @@
+             paint.setStrokeWidth(stroke);
+             paint.setColor(cursor ? (highlighted ? ACCENT : WinPalette.GLYPH) : BAR_BACKGROUND);
+             canvas.drawCircle(x, y, radius, paint);
+-            if (cursor) {
++            if (cursor && !remainingScreens) {
+                 paint.setStyle(Paint.Style.FILL);
+                 arrow.rewind();
+                 arrow.moveTo(x - px(ARROW_HALF_WIDTH), px(ARROW_HEIGHT));
+@@ -241,6 +270,7 @@
+         protected void drawableStateChanged() {
+             super.drawableStateChanged();
+             invalidate();
++            if (remainingScreens) VideoTrimTimelineView.this.invalidate();
+         }
+ 
+         @Override
+--- /dev/null
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/WindowsScreens.java
+@@ -0,0 +1,19 @@
++package net.sourceforge.opencamera.lumiaui;
++
++import android.util.Log;
++import net.sourceforge.opencamera.LumiaWindowsArc;
++
++final class WindowsScreens {
++    static final String PROPERTY = "persist.debug.lumia.ui3";
++    private static final String TAG = "LumiaUi3";
++
++    private WindowsScreens() {}
++
++    static boolean enabled() {
++        return LumiaWindowsArc.flag(PROPERTY);
++    }
++
++    static void log(String event) {
++        Log.i(TAG, event);
++    }
++}
+--- /dev/null
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/WindowsScreensState.java
+@@ -0,0 +1,50 @@
++package net.sourceforge.opencamera.lumiaui;
++
++/** Presentation decisions that do not depend on an Android View or the camera service. */
++final class WindowsScreensState {
++    enum CameraPage { VIEWFINDER, SUSPENDED, BUSY, ERROR }
++
++    static final long SUSPEND_DELAY_MS = 1500;
++    static final long PANORAMA_STOP_MS = 500;
++    static final long SD_DELAY_MS = 200;
++    static final long SD_HALF_PERIOD_MS = 500;
++    private static final long GUIDANCE_FADE_MS = 200;
++
++    private WindowsScreensState() {}
++
++    static CameraPage cameraPage(boolean error, boolean failed, Boolean available,
++                                 boolean waiting, long waitMs) {
++        if (error) return CameraPage.ERROR;
++        if (failed && Boolean.FALSE.equals(available)) return CameraPage.BUSY;
++        if (waitMs < SUSPEND_DELAY_MS) return CameraPage.VIEWFINDER;
++        if (failed) return CameraPage.ERROR;
++        return waiting ? CameraPage.SUSPENDED : CameraPage.VIEWFINDER;
++    }
++
++    static boolean panoramaFinishing(long sinceStopMs, boolean queued) {
++        return sinceStopMs < PANORAMA_STOP_MS || queued;
++    }
++
++    static float sdOpacity(long elapsedMs) {
++        if (elapsedMs < SD_DELAY_MS) return 0f;
++        long phase = (elapsedMs - SD_DELAY_MS) % (2 * SD_HALF_PERIOD_MS);
++        return Math.abs(phase - SD_HALF_PERIOD_MS) / (float) SD_HALF_PERIOD_MS;
++    }
++
++    static float guidanceProgress(long elapsedMs) {
++        return Math.max(0f, Math.min(1f, elapsedMs / (float) GUIDANCE_FADE_MS));
++    }
++
++    static float trimTrackWidth(float width, float inset) {
++        return Math.max(0f, width - 2 * inset);
++    }
++
++    static float trimLabelInset(float width, float nominal, float label, float minimumTrack, float edge) {
++        float available = width - 2 * (nominal + label + edge) - minimumTrack;
++        return Math.max(0f, Math.min(nominal, available / 2f));
++    }
++
++    static boolean useTrimHandle(float y, float seekTop, float distance, float radius) {
++        return y < seekTop && distance <= radius;
++    }
++}
+--- /dev/null
++++ b/app/src/test/java/net/sourceforge/opencamera/lumiaui/WindowsScreensStateTest.java
+@@ -0,0 +1,63 @@
++package net.sourceforge.opencamera.lumiaui;
++
++import org.junit.Test;
++
++import static net.sourceforge.opencamera.lumiaui.WindowsScreensState.CameraPage.*;
++import static net.sourceforge.opencamera.lumiaui.WindowsScreensState.*;
++import static org.junit.Assert.*;
++
++public class WindowsScreensStateTest {
++    @Test
++    public void cameraErrorTakesPriorityOverBusyAndSuspended() {
++        assertEquals(ERROR, cameraPage(true, true, false, true, 3000));
++        assertEquals(BUSY, cameraPage(false, true, false, false, 0));
++        assertEquals(VIEWFINDER, cameraPage(false, false, false, false, 3000));
++    }
++
++    @Test
++    public void openingAndGalleryReturnWaitUntilThePreviewSettles() {
++        assertEquals(VIEWFINDER, cameraPage(false, false, null, true, 1499));
++        assertEquals(SUSPENDED, cameraPage(false, false, null, true, 1500));
++        assertEquals(VIEWFINDER, cameraPage(false, false, null, false, 1501));
++        assertEquals(VIEWFINDER, cameraPage(false, true, null, true, 1499));
++        assertEquals(ERROR, cameraPage(false, true, null, true, 1500));
++        assertEquals(ERROR, cameraPage(false, true, true, false, 1500));
++    }
++
++    @Test
++    public void panoramaWaitsForBothStopAnimationAndSaveQueue() {
++        assertTrue(panoramaFinishing(499, false));
++        assertFalse(panoramaFinishing(500, false));
++        assertTrue(panoramaFinishing(2000, true));
++        assertFalse(panoramaFinishing(2000, false));
++    }
++
++    @Test
++    public void guidanceEntersAndLeavesOverTwoHundredMs() {
++        assertEquals(0f, guidanceProgress(-1), 0f);
++        assertEquals(.5f, guidanceProgress(100), 0f);
++        assertEquals(1f, guidanceProgress(201), 0f);
++    }
++
++    @Test
++    public void sdStartsAfterDelayAndRepeatsWithAutoReverse() {
++        assertEquals(0f, sdOpacity(199), 0f);
++        assertEquals(1f, sdOpacity(200), 0f);
++        assertEquals(.5f, sdOpacity(450), 0f);
++        assertEquals(0f, sdOpacity(700), 0f);
++        assertEquals(.5f, sdOpacity(950), 0f);
++        assertEquals(1f, sdOpacity(1200), 0f);
++    }
++
++    @Test
++    public void trimGeometryPreservesHandleHitBandsAndTrackRoom() {
++        assertEquals(40, trimLabelInset(640, 40, 44, 80, 20), 0f);
++        assertEquals(36, trimLabelInset(360, 40, 44, 80, 20), 0f);
++        assertEquals(0, trimLabelInset(240, 40, 44, 80, 20), 0f);
++        assertEquals(0, trimTrackWidth(39, 20), 0f);
++        assertEquals(80, trimTrackWidth(120, 20), 0f);
++        assertTrue(useTrimHandle(29, 30, 15, 15));
++        assertFalse(useTrimHandle(30, 30, 15, 15));
++        assertFalse(useTrimHandle(29, 30, 15.1f, 15));
++    }
++}

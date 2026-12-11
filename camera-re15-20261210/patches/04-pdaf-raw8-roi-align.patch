@@ -1,0 +1,150 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
+@@ -55,11 +55,19 @@
+     unsigned x0, y0, dx, dy;
+ };
+ 
++/* Every PD window pitch the Clark tables program is a multiple of 8
++ * (320 for the full-width modes, 280 for the 0.875 scaled modes), every
++ * origin a multiple of 4 (112/88/224 and 92/192). DCC 12 with pitch 156
++ * (RE14) returned only the invalid code 0x200 with confidence 0 in all
++ * 192 cells (C27-pdaf-transport). Keep the pitch and origin on the
++ * Clark grid alignment. */
++enum { AF_PD_NATIVE_PITCH_ALIGN = 8, AF_PD_NATIVE_ORIGIN_ALIGN = 4 };
++
+ static inline unsigned af_pd_native_pitch(unsigned extent, unsigned cells, unsigned binning)
+ {
+     const unsigned clark = AF_PD_CLARK_PITCH / binning;
+     const unsigned fits = extent / cells;
+-    return (fits < clark ? fits : clark) & ~1u;
++    return (fits < clark ? fits : clark) & ~(AF_PD_NATIVE_PITCH_ALIGN - 1u);
+ }
+ 
+ /* Model a centered regular Clark grid in the DCC output coordinates.
+@@ -70,8 +78,8 @@
+     unsigned dx = af_pd_native_pitch(mode->width, AF_PD_COLUMNS, mode->binning);
+     unsigned dy = af_pd_native_pitch(mode->height, AF_PD_ROWS, mode->binning);
+     return (struct af_pd_geometry){
+-        ((mode->width - AF_PD_COLUMNS * dx) / 2) & ~1u,
+-        ((mode->height - AF_PD_ROWS * dy) / 2) & ~1u,
++        ((mode->width - AF_PD_COLUMNS * dx) / 2) & ~(AF_PD_NATIVE_ORIGIN_ALIGN - 1u),
++        ((mode->height - AF_PD_ROWS * dy) / 2) & ~(AF_PD_NATIVE_ORIGIN_ALIGN - 1u),
+         dx, dy
+     };
+ }
+@@ -130,25 +138,79 @@
+ 
+ /* CID1/DT36 on the native Clark queue has one header group and then
+  * confidence/phase groups. Validate the observed fixed bits before accepting
+- * a plane whose producer does not supply bytesused. */
+-static inline int af_pd_rdi_groups_valid(const uint8_t *raw, size_t groups)
++ * a plane whose producer does not supply bytesused.
++ *
++ * With CSI_DATA_FORMAT 0a0a (RAW10) every group is the MIPI RAW10 packing of
++ * four words: 4 MSB bytes and one LSB byte (0x55). With 0a08 (DPCM 10->8,
++ * native DCC 11/12 preview) the sensor sends the same DT 0x36 line as RAW8:
++ * the four MSB bytes only, header 00 15 55 55 and groups such as the invalid
++ * cell 00 80 15 55 (C27-pdaf-transport frames 3/4). The decoder reads bytes
++ * 0..3 of a group only, so both strides compact to the same 4-byte cells. */
++enum { AF_PD_RAW10_STRIDE = 5, AF_PD_RAW8_STRIDE = 4 };
++
++static inline int af_pd_rdi_groups_valid_stride(const uint8_t *raw, size_t groups,
++                                                unsigned stride)
+ {
+     if (!raw || !groups || groups > 1 + AF_PD_CELLS ||
+-        raw[0] != 0 || raw[1] != 0x15 || raw[2] != 0x55 || raw[3] != 0x55 || raw[4] != 0x55)
++        (stride != AF_PD_RAW10_STRIDE && stride != AF_PD_RAW8_STRIDE) ||
++        raw[0] != 0 || raw[1] != 0x15 || raw[2] != 0x55 || raw[3] != 0x55 ||
++        (stride == AF_PD_RAW10_STRIDE && raw[4] != 0x55))
+         return 0;
+     for (size_t i = 1; i < groups; ++i) {
+-        const uint8_t *p = raw + 5 * i;
+-        if ((p[2] & 0x3f) != 0x15 || p[3] != 0x55 || p[4] != 0x55)
++        const uint8_t *p = raw + stride * i;
++        if ((p[2] & 0x3f) != 0x15 || p[3] != 0x55 ||
++            (stride == AF_PD_RAW10_STRIDE && p[4] != 0x55))
+             return 0;
+     }
+     return 1;
+ }
+ 
++static inline int af_pd_rdi_groups_valid(const uint8_t *raw, size_t groups)
++{
++    return af_pd_rdi_groups_valid_stride(raw, groups, AF_PD_RAW10_STRIDE);
++}
++
++/* Returns the detected group stride (5 RAW10, 4 RAW8) or 0. RAW10 is tried
++ * first; a RAW8 line fails it at raw[4] (first cell byte, not 0x55). A RAW10
++ * line would have to match the RAW8 fixed bits in all 192 misaligned groups. */
++static inline unsigned af_pd_rdi_compact_stride(uint8_t *compact, const uint8_t *raw,
++                                                size_t bytes)
++{
++    static const unsigned strides[] = { AF_PD_RAW10_STRIDE, AF_PD_RAW8_STRIDE };
++    if (!compact || !raw)
++        return 0;
++    for (unsigned s = 0; s < 2; ++s) {
++        const unsigned stride = strides[s];
++        if (bytes < (size_t)stride * (1 + AF_PD_CELLS) ||
++            !af_pd_rdi_groups_valid_stride(raw, 1 + AF_PD_CELLS, stride))
++            continue;
++        for (unsigned i = 0; i <= AF_PD_CELLS; ++i)
++            for (unsigned b = 0; b < 4; ++b)
++                compact[4 * i + b] = raw[stride * i + b];
++        return stride;
++    }
++    return 0;
++}
++
+ static inline int af_pd_rdi_compact(uint8_t *compact, const uint8_t *raw, size_t bytes)
+ {
+-    return bytes >= AF_PD_PACKED_BYTES &&
+-        af_pd_rdi_groups_valid(raw, 1 + AF_PD_CELLS) &&
+-        af_pd_compact(compact, raw, AF_PD_PACKED_BYTES) == 0;
++    return af_pd_rdi_compact_stride(compact, raw, bytes) != 0;
++}
++
++/* Diagnostic: cells that carry a phase (not the invalid code -512) and
++ * cells at or above the NIPS confidence threshold, from compact bytes. */
++static inline void af_pd_compact_census(const uint8_t *compact, unsigned *phase_cells,
++                                        unsigned *confident)
++{
++    unsigned phased = 0, strong = 0;
++    for (unsigned i = 1; i <= AF_PD_CELLS; ++i) {
++        const uint8_t *p = compact + 4 * i;
++        const int code = (p[1] << 2) | (p[2] >> 6);
++        phased += code != 512;
++        strong += code != 512 && p[0] >= AF_PD_NIPS_MIN_CONFIDENCE;
++    }
++    *phase_cells = phased;
++    *confident = strong;
+ }
+ 
+ static inline struct af_pd_cell af_pd_decode_cell(const uint8_t *p)
+--- a/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
+@@ -94,14 +94,21 @@
+  const int rdi=af_pd_rdi_enabled();
+  struct af_pd_sample *sample=m->pd+frame%4;
+  uint8_t compact[AF_PD_COMPACT_BYTES];
++ const unsigned stride=rdi&&mapped
++     ? af_pd_rdi_compact_stride(compact,raw,used?used:capacity) : 0;
+  const int usable=rdi
+-     ? mapped&&af_pd_rdi_compact(compact,raw,used?used:capacity)
++     ? stride!=0
+      : frame&&raw&&used>=AF_PD_PACKED_BYTES&&used<=capacity&&
+          af_pd_compact(compact,raw,AF_PD_PACKED_BYTES)==0;
+  unsigned report=m->pd_reports++;
+- if(report<8||(rdi&&report%120==0))
+-  LOG("PDAF_DIVERT frame=%u type=%u used=%u bytesused=%u capacity=%u usable=%d rdi=%d",
+-      frame,buffer.type,usable?AF_PD_PACKED_BYTES:0,used,capacity,usable,rdi);
++ if(report<8||(rdi&&report%120==0)){
++  unsigned phased=0,confident=0;
++  if(usable)af_pd_compact_census(compact,&phased,&confident);
++  LOG("PDAF_DIVERT frame=%u type=%u used=%u bytesused=%u capacity=%u usable=%d rdi=%d"
++      " stride=%u phased=%u confident=%u",
++      frame,buffer.type,usable?(stride?stride:5)*(1+AF_PD_CELLS):0,used,capacity,usable,rdi,
++      stride,phased,confident);
++ }
+  if(report<8&&af_pd_property("persist.camera.talkman.pdafdiag")){
+   LOG("PDAF2_DIVERT id=%08x frame=%u idx=%u memory=%u planes=%u"
+       " flags=0x%x used=%u capacity=%u mapped=%d",

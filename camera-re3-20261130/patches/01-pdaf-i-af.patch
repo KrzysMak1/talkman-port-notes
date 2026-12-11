@@ -1,0 +1,902 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/Android.mk
++++ b/android-19/device/msft/talkman/camera/windows_af/Android.mk
+@@ -15,4 +15,5 @@
+ LOCAL_MULTILIB := 32
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror
+ LOCAL_INIT_RC := talkman-stock-af.rc
++LOCAL_SHARED_LIBRARIES := liblog
+ include $(BUILD_EXECUTABLE)
+--- a/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -1,8 +1,5 @@
+-/* Guarded original single autofocus integration. Full Windows parity is NOT
+- * claimed: continuous/manual/zoom/face modes remain native; unavailable AE,
+- * motion and unavailable auxiliary AE inputs retain original defaults.
+- * Measured same-frame global histogram analysis uses original Windows math.
+- */
++/* Original single and continuous autofocus. Same-frame histogram and BG
++ * feed original Windows math. PDAF metadata can be examined in the worker. */
+ #define _GNU_SOURCE
+ #include <stdint.h>
+ #include <stddef.h>
+@@ -15,11 +12,15 @@
+ #include <pthread.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <sys/uio.h>
+ #include <sys/time.h>
+ #include <time.h>
+ #include <sys/system_properties.h>
+ #include <android/log.h>
++#include <linux/videodev2.h>
+ #include "af_geometry.h"
++#include "af_regions.h"
++#include "af_pdaf_wire.h"
+ #include "af_lens_command.h"
+ #include "af_lens_frame.h"
+ #include "af_bf_hpf.h"
+@@ -34,7 +35,7 @@
+ typedef void (*process_fn)(void *,void *,void *);
+ static pthread_mutex_t guard=PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+ struct af_live {
+- uint8_t *object;int fd,owned,full,roi_ok,roi_active,phase;uint16_t roi[4];uint32_t physical,sequence,last_frame,frames,invalid_frames,last_status;
++ uint8_t *object;int fd,owned,full,roi_ok,roi_active,phase;struct af_region roi;uint32_t physical,sequence,last_frame,frames,invalid_frames,last_status;
+  uint64_t settling,deadline,search_deadline,sensor_start;struct af_geometry geometry;uint8_t backup[0xf8];
+  unsigned analysis_reports,analysis_missing,ae_reports,lux_reports;struct af_native_aec aec;
+  struct af_rgb_request *rgb_wire;unsigned rgb_reports;
+@@ -42,7 +43,8 @@
+   * video run mode (native type22 value2). caf_terminal is the last original
+   * terminal state (4 focused /5 failed) for monitor state6 and locks. */
+  struct af_lens_frame lens_frame;
+- int frame_gate,windows_hpf;uint32_t pending_terminal;
++ int frame_gate,windows_hpf,pd_motor;uint32_t pending_terminal;
++ struct af_region viewport;int cropped,roi_extended;
+  int caf,caf_locked;uint32_t runmode,caf_terminal;uint64_t caf_hold;
+ };
+ static struct af_live slots[4];
+@@ -55,6 +57,19 @@
+ /* Original continuous AF; persist.camera.talkman.windowscaf=0 keeps native
+  * CAF (A/B for optical tests) while single AF stays original. */
+ static int caf_enabled(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.windowscaf",v);return strcmp(v,"0")!=0;}
++static int af_opt_in(const char *property){
++ char value[PROP_VALUE_MAX]={0};__system_property_get(property,value);
++ return value[0]=='1'&&!value[1];
++}
++static int af_regions_enabled(void){return af_opt_in("persist.camera.talkman.afregions");}
++static int af_video_enabled(void){return af_opt_in("persist.camera.talkman.afvideocaf");}
++static int af_roi_supported(const struct af_live *s){
++ return s->roi_ok&&(!s->roi_extended||af_regions_enabled());
++}
++static int af_view_supported(const struct af_live *s){return s->full||(s->cropped&&af_regions_enabled());}
++static struct af_region af_sensor_view(const struct af_live *s){
++ return (struct af_region){0,0,get32(s->object,0x3b64),get32(s->object,0x3b60)};
++}
+ static struct af_live *find(void *obj,int create){
+  for(unsigned i=0;i<4;++i)if(slots[i].object==obj)return slots+i;
+  if(create)for(unsigned i=0;i<4;++i)if(!slots[i].object){slots[i].object=obj;slots[i].fd=-1;return slots+i;}
+@@ -103,15 +118,39 @@
+    }
+   }
+  }
++ struct af_region sensor=af_sensor_view(s),view=sensor;
++ if(s->cropped&&af_regions_enabled()){
++  view=s->viewport;
++  if(!af_region_inside(view,sensor.width,sensor.height))return -4;
++  af_region_normalize(q->viewport,view,sensor);
++  q->zoom=1.0f/fmaxf(q->viewport[2],q->viewport[3]);
++ }
+  if(s->roi_active){
+-  uint32_t w=get32(s->object,0x3b64),h=get32(s->object,0x3b60);if(!w||!h)return -4;
+-  q->flags|=1;q->roi[0]=(float)s->roi[0]/w;q->roi[1]=(float)s->roi[1]/h;
+-  q->roi[2]=(float)s->roi[2]/w;q->roi[3]=(float)s->roi[3]/h;
++  struct af_region roi=af_region_clip(s->roi,view);
++  if(roi.width&&roi.height){
++   q->flags|=1;
++   af_region_normalize(q->roi,roi,view);
++  }
+  }
+  const void *wire=q;size_t wire_bytes=sizeof(*q),reply_bytes=sizeof(*r);struct af_rgb_reply full={0};void *reply=r;
+  int rgb=q->command==2&&s->rgb_wire&&s->rgb_wire->rgb.frame==q->frame;
+  if(rgb){s->rgb_wire->base=*q;s->rgb_wire->base.version=TALKMAN_AF_RGB_VERSION;wire=s->rgb_wire;wire_bytes=sizeof(*s->rgb_wire);reply=&full;reply_bytes=sizeof(full);}
+- if(send(s->fd,wire,wire_bytes,MSG_NOSIGNAL)!=(ssize_t)wire_bytes||recv(s->fd,reply,reply_bytes,MSG_TRUNC)!=(ssize_t)reply_bytes){disconnect_worker(s);return -3;}
++ struct af_pd_sample phase;
++ ssize_t sent;
++ uint32_t sensor_height=get32(s->object,0x3b60);
++ if(q->command==2&&get32(s->object,0x3b64)==5344&&
++    (sensor_height==3006||sensor_height==3008)&&af_pd_enabled()&&
++    af_measure_attach_pd(s,q->frame,&phase)){
++  /* This permission is sampled on begin and carries no stale-frame override. */
++  phase.motor=s->pd_motor&&s->frame_gate;
++  struct iovec iov[]={{(void *)wire,wire_bytes},{&phase,sizeof(phase)}};
++  struct msghdr message={.msg_iov=iov,.msg_iovlen=2};
++  sent=sendmsg(s->fd,&message,MSG_NOSIGNAL);
++  wire_bytes+=sizeof(phase);
++ }else{
++  sent=send(s->fd,wire,wire_bytes,MSG_NOSIGNAL);
++ }
++ if(sent!=(ssize_t)wire_bytes||recv(s->fd,reply,reply_bytes,MSG_TRUNC)!=(ssize_t)reply_bytes){disconnect_worker(s);return -3;}
+  if(rgb){*r=full.base;
+   if(full.version!=TALKMAN_AF_RGB_VERSION||full.source_frame!=q->frame||full.identity!=s->rgb_wire->rgb.identity||full.h!=64||full.v!=48){disconnect_worker(s);return -6;}
+   if(s->rgb_reports++<8)LOG("ORIGINAL_AF_RGB frame=%u sourceFrame=%u identity=%08x grid=%ux%u normalizedFnv=%08x producer=completed-ISP44-BG converter=original493368 sameFrame=true",q->frame,full.source_frame,full.identity,full.h,full.v,full.normalized_fnv);
+@@ -170,10 +209,11 @@
+  publish(s,out,status);
+ }
+ static int begin(struct af_live *s,void *out,int caf){
+- if(!utilities()||!s->owned||!s->full||!s->roi_ok||get32(s->object,0x3d5c)!=(caf?3u:2u))return 0;
++ if(!utilities()||!s->owned||!af_view_supported(s)||!af_roi_supported(s)||get32(s->object,0x3d5c)!=(caf?3u:2u))return 0;
+  uint32_t index=get32(s->object,0x10d4);if(index>999)return 0;
+  if(!s->physical)s->physical=621+860*(999-index)/1000u;
+- struct af_request q={.command=1,.mode=caf?1u:0u};struct af_reply r={0};q.frame=get32(s->object,0x5984);
++ struct af_request q={.command=1,.mode=caf?1u:0u,
++  .controls=caf&&s->runmode==2&&af_video_enabled()?4u:0u};struct af_reply r={0};q.frame=get32(s->object,0x5984);
+  if(exchange(s,&q,&r))return 0;
+  struct af_geometry g;
+  /* Config IDs are the requesting SOF, not arbitrary generation numbers.
+@@ -186,6 +226,7 @@
+  s->caf=caf;s->caf_locked=0;s->caf_terminal=0;
+  char frame_gate[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.afframe",frame_gate);
+  s->frame_gate=!strcmp(frame_gate,"1");s->pending_terminal=0;
++ s->pd_motor=s->frame_gate&&af_pd_motor_enabled();
+  s->lens_frame=(struct af_lens_frame){0};
+  char hpf[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.afhpf",hpf);
+  s->windows_hpf=!strcmp(hpf,"1");
+@@ -193,7 +234,8 @@
+  clear_output(s,out,q.frame);af_geometry_config(&g,s->object+0x3c18);config_output(s);
+  if(move(s,&r,q.frame)){restore(s,out,"initial-actuator-ACK",q.frame);return 1;}
+  publish(s,out,3);
+- LOG("ORIGINAL_AF_BEGIN mode=%s controls=%u frame=%u physical=%u ROI=%u/%u/%u/%u grid=%ux%u pixels=%u generation=%u touch=%d requested=%u/%u/%u/%u aux=measured-global-histogram-when-matched",caf?"continuous":"single",caf?(s->runmode==2?4u:0u):1u,q.frame,s->physical,g.left,g.top,g.width,g.height,g.h,g.v,g.pixels,g.generation,s->roi_active,s->roi[0],s->roi[1],s->roi[2],s->roi[3]);return 1;
++ if(s->roi_extended)LOG("ORIGINAL_AF_EXTENDED_ROI crop=%d rect=%u/%u/%u/%u",s->cropped,s->roi.x,s->roi.y,s->roi.width,s->roi.height);
++ LOG("ORIGINAL_AF_BEGIN mode=%s controls=%u frame=%u physical=%u ROI=%u/%u/%u/%u grid=%ux%u pixels=%u generation=%u touch=%d requested=%u/%u/%u/%u aux=measured-global-histogram-when-matched",caf?"continuous":"single",caf?(s->runmode==2?4u:0u):1u,q.frame,s->physical,g.left,g.top,g.width,g.height,g.h,g.v,g.pixels,g.generation,s->roi_active,s->roi.x,s->roi.y,s->roi.width,s->roi.height);return 1;
+ }
+ __attribute__((visibility("default")))
+ int talkman_af_set(void *parameter,void *out,void *obj,set_fn original){
+@@ -211,33 +253,59 @@
+  }
+  if(s&&type==2){Dl_info info={0};const void *p=(void *)(uintptr_t)get32(parameter,16);s->owned=p&&dladdr(p,&info)&&info.dli_fname&&strstr(info.dli_fname,"libactuator_talkman_bu24210_")!=NULL;s->roi_ok=1;}
+  if(s&&type==13){
+-  /* The pinned ELF copies exactly0x4c bytes from parameter+8 to context3d10.
+-   * Its first rectangle at+0x10 is already CAMIF coordinates from the port.
+-   * Preserve the caller's rectangle, not the donor's expanded BF window.
+-   * Face/multiple regions require their original semantics and stay native.
+-   */
+-  uint32_t kind=get32(parameter,12),count=get32(parameter,20),w=get32(obj,0x3b64),h=get32(obj,0x3b60);
+-  uint16_t roi[4]={0};memcpy(roi,(const uint8_t *)parameter+24,8);
+-  int active=count==1&&(kind==0||kind==2),ok=(kind==0||kind==2)&&count<=1;
+-  if(active)ok=ok&&w&&h&&roi[2]&&roi[3]&&(uint32_t)roi[0]+roi[2]<=w&&(uint32_t)roi[1]+roi[3]<=h;
+-  if((s->phase==1||s->phase==3)&&(!ok||active!=s->roi_active||(active&&memcmp(roi,s->roi,8))))
++  /* The pinned core copies 0x4c bytes at parameter+8. Rectangles start
++   * at +24, stride 8, with space for up to ten before the struct ends. */
++  uint32_t kind=get32(parameter,12),count=get32(parameter,20);
++  struct af_region sensor=af_sensor_view(s),view=sensor,roi={0};
++  int expanded=af_regions_enabled()&&s->owned;
++  int ok=(expanded?kind<=2:(kind==0||kind==2))&&count<=(expanded?5u:1u);
++  if(s->cropped&&expanded)view=s->viewport;
++  if(ok&&count){
++   if(expanded){
++    struct af_region candidates[5];memcpy(candidates,(const uint8_t *)parameter+24,count*sizeof(roi));
++    roi=af_region_choose(candidates,count,view,sensor);
++    if(s->roi_active&&(kind==1||count>1)&&roi.width&&
++       af_region_inside(s->roi,sensor.width,sensor.height)&&af_region_close(roi,s->roi,view))
++     roi=s->roi;
++   }else{
++    memcpy(&roi,(const uint8_t *)parameter+24,sizeof(roi));
++   }
++   ok=af_region_inside(roi,sensor.width,sensor.height);
++  }
++  int active=ok&&count!=0;
++  if((s->phase==1||s->phase==3)&&(!ok||active!=s->roi_active||
++     (active&&memcmp(&roi,&s->roi,sizeof(roi)))))
+    restore(s,out,"ROI-change",get32(obj,0x5984));
+-  s->roi_ok=ok;s->roi_active=ok&&active;memcpy(s->roi,roi,8);
++  s->roi_ok=ok;s->roi_active=active;s->roi=roi;
++  s->roi_extended=expanded&&(kind==1||count>1);
+  }
+  if(s&&type==21){
+-  /* Full viewport: zero offsets and the whole sensor output. The 16:9
+-   * readout reports a 2-line shorter ISP viewport (5344x3006 of 3008);
+-   * accept up to 8 pixels of border trim, nothing else (no zoom/crop). */
+-  uint32_t w=get32(obj,0x3b64),h=get32(obj,0x3b60),vw=get32(parameter,16),vh=get32(parameter,20);
+-  int full=w&&h&&!get32(parameter,8)&&!get32(parameter,12)&&vw<=w&&vh<=h&&w-vw<=8&&h-vh<=8&&!get32(parameter,24)&&!get32(parameter,28);
+-  if(full!=s->full)LOG("AF_VIEWPORT full=%d viewport=%ux%u sensor=%ux%u",full,vw,vh,w,h);
+-  s->full=full;
++  /* VFE map precedes PP crop. Include a cropped viewport when its VFE
++   * rectangle is in CAMIF and PP requests no extra crop. */
++  struct af_region sensor=af_sensor_view(s);
++  uint32_t x=get32(parameter,8),y=get32(parameter,12);
++  uint32_t w=get32(parameter,16),h=get32(parameter,20);
++  uint32_t ppw=get32(parameter,32),pph=get32(parameter,36);
++  int pp_origin_zero=!get32(parameter,24)&&!get32(parameter,28);
++  int full=sensor.width&&sensor.height&&!x&&!y&&w<=sensor.width&&h<=sensor.height&&
++    sensor.width-w<=8&&sensor.height-h<=8&&pp_origin_zero;
++  int cropped=!full&&s->owned&&af_regions_enabled()&&pp_origin_zero&&
++    ((!ppw&&!pph)||(ppw&&pph&&ppw==get32(parameter,40)&&pph==get32(parameter,44)))&&
++    x<=sensor.width&&y<=sensor.height&&w<=sensor.width-x&&h<=sensor.height-y&&
++    w>=64&&h>=64&&((w*16>=sensor.width)||(h*16>=sensor.height));
++  struct af_region viewport=cropped?(struct af_region){x,y,w,h}:sensor;
++  if(full!=s->full)LOG("AF_VIEWPORT full=%d viewport=%ux%u sensor=%ux%u",full,w,h,sensor.width,sensor.height);
++  if(cropped!=s->cropped||(cropped&&memcmp(&viewport,&s->viewport,sizeof(viewport)))){
++   LOG("ORIGINAL_AF_CROP enabled=%d crop=%u/%u/%u/%u",cropped,x,y,w,h);
++   if(s->phase==1||s->phase==3)restore(s,out,"crop-change",get32(obj,0x5984));
++  }
++  s->full=full;s->cropped=cropped;s->viewport=viewport;
+  }
+  /* Actual pinned enum:11=CANCEL,12=BESTSHOT,13=ROI,14=no-op. Public
+   * headers from other Qualcomm versions insert STOP and shift these values.
+   * Camera2 repeats unchanged mode/scene settings with its preview requests.
+   */
+- if(s&&(s->phase==1||s->phase==3)&&(!enabled()||(type==9&&get32(parameter,8)!=get32(obj,0x3d5c))||type==10||type==11||(type==12&&get32(parameter,8)!=get32(obj,0x4824))||(type==21&&!s->full))){
++ if(s&&(s->phase==1||s->phase==3)&&(!enabled()||(type==9&&get32(parameter,8)!=get32(obj,0x3d5c))||type==10||type==11||(type==12&&get32(parameter,8)!=get32(obj,0x4824))||(type==21&&!af_view_supported(s)))){
+   LOG("ORIGINAL_AF_CONTROL type=%u value=%u mode=%u fullViewport=%d",type,get32(parameter,8),get32(obj,0x3d5c),s->full);
+   restore(s,out,"control-or-mode-change",get32(obj,0x5984));
+  }
+@@ -248,6 +316,10 @@
+    * BU24210 and ignores it when OIS is disabled. */
+   uint32_t mode=get32(parameter,8);
+   if(mode!=s->runmode){
++   if(af_video_enabled()&&s->caf&&(s->phase==1||s->phase==3)&&(mode==2||s->runmode==2)){
++    LOG("ORIGINAL_CAF_RUNMODE from=%u to=%u",s->runmode,mode);
++    restore(s,out,"CAF-runmode-change",get32(obj,0x5984));
++   }
+    int fd=open("/sys/module/msm_actuator/parameters/talkman_eaca_ois_runtime",O_WRONLY|O_CLOEXEC);
+    if(fd>=0){const char *v=mode==2?"2":"1";ssize_t n=write(fd,v,1);close(fd);
+     LOG("WINDOWS_OIS_RUNMODE runmode=%u ois=%s result=%zd",mode,mode==2?"video":"viewfinder-still",n);}
+@@ -299,7 +371,7 @@
+   if((get32(stats,0)&4)&&bf&&bf->config_id==get32(obj,0x3c18)){s->phase=0;pthread_mutex_unlock(&guard);original(stats,out,obj);return;}
+   clear_output(s,out,frame);config_output(s);publish(s,out,2);pthread_mutex_unlock(&guard);return;
+  }
+- if(!enabled()||(s->caf&&!caf_enabled())){restore(s,out,"disabled",frame);pthread_mutex_unlock(&guard);return;}
++ if(!enabled()||!af_view_supported(s)||!af_roi_supported(s)||(s->caf&&!caf_enabled())){restore(s,out,"disabled",frame);pthread_mutex_unlock(&guard);return;}
+  if(s->phase==3){
+   /* Keep the real terminal state without re-announcing completion on every
+    * BF frame. The donor forces its done flag for statuses1/2 even when its
+@@ -373,7 +445,7 @@
+  (void)unused;original(obj);pthread_mutex_lock(&guard);struct af_live *s=find(obj,0);
+  if(s){
+   if(s->phase==1||s->phase==3){
+-   if(!s->roi_ok)restore(s,s->object+0x4cb0,"unsupported-ROI",get32(obj,0x5984));
++   if(!af_roi_supported(s))restore(s,s->object+0x4cb0,"unsupported-ROI",get32(obj,0x5984));
+    else{af_geometry_config(&s->geometry,s->object+0x3c18);config_output(s);}
+   }
+  }
+--- a/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
+@@ -1,6 +1,7 @@
+ /* Frozen AF-port ABI: event kind+0,identity+4,direction+8,module kind+12,
+  * payload+20. Stats extension+8 -> heap header (frame+8,mask+12,20B entries).
+- * Only completed ISP44 heap data is copied. No driver/ION mapping is read.
++ * BF/BG/BHIST use completed ISP44 heap data. The optional PDAF observer
++ * copies bounded data synchronously from a completed V4L2 meta divert.
+  *
+  * Lock order: AF controller -> measurement cache. The event observer NEVER
+  * takes the AF controller mutex or invokes native handlers under our locks.
+@@ -10,7 +11,14 @@
+  */
+ typedef int (*af_event_fn)(void *,void *);
+ static af_event_fn native_af_event;
+-struct af_measure_port {void *port;unsigned epoch;struct af_measure_cache measured;struct af_rgb_cache rgb;};
++struct af_measure_port {
++ void *port;
++ unsigned epoch;
++ struct af_measure_cache measured;
++ struct af_rgb_cache rgb;
++ struct af_pd_sample pd[4];
++ unsigned pd_reports;
++};
+ static struct af_measure_port measure_ports[4];
+ static pthread_mutex_t measure_guard=PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t measure_ready;
+@@ -21,17 +29,58 @@
+  if(!pthread_condattr_setclock(&a,CLOCK_MONOTONIC)&&!pthread_cond_init(&measure_ready,&a))measure_cond_ok=1;
+  pthread_condattr_destroy(&a);
+ }
++/* Clark iface 0x14eca/0x14f58/0x14f6e supplies address, v4l2_buffer and
++ * ISP sequence. AF port 0x21d70 accepts metadata kind 2. Payload bytes
++ * are readable only during the divert and within the completed plane. */
++_Static_assert(offsetof(struct v4l2_buffer,sequence)==0x2c,"Clark V4L2 sequence offset");
++_Static_assert(sizeof(struct v4l2_buffer)==0x44,"Clark V4L2 buffer size");
++static void af_measure_pd_event(struct af_measure_port *m,const void *event,uint32_t identity)
++{
++ const void *divert=(const void *)(uintptr_t)get32(event,20);
++ if(!divert||get32(divert,0x74)!=2)return;
++ struct v4l2_buffer buffer;
++ memcpy(&buffer,(const uint8_t *)divert+0xc,sizeof(buffer));
++ uint32_t frame=buffer.sequence,used=0,capacity=0;
++ const uint8_t *raw=(const uint8_t *)(uintptr_t)get32(divert,4);
++ if(buffer.type==V4L2_BUF_TYPE_VIDEO_CAPTURE){
++  used=buffer.bytesused;capacity=buffer.length;
++ }else if(buffer.type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE&&buffer.length==1&&buffer.m.planes&&
++          !buffer.m.planes[0].data_offset){
++  used=buffer.m.planes[0].bytesused;capacity=buffer.m.planes[0].length;
++ }
++ int usable=frame&&raw&&used>=AF_PD_PACKED_BYTES&&used<=capacity;
++ if(m->pd_reports++<8)LOG("PDAF_DIVERT frame=%u type=%u used=%u capacity=%u usable=%d",
++                         frame,buffer.type,used,capacity,usable);
++ if(!usable)return;
++ struct af_pd_sample *sample=m->pd+frame%4;
++ *sample=(struct af_pd_sample){.magic=AF_PD_WIRE_MAGIC,.frame=frame,
++    .identity=identity,.received_us=af_pd_now()};
++ af_pd_compact(sample->data,raw,AF_PD_PACKED_BYTES);
++}
++static int af_measure_attach_pd(struct af_live *s,uint32_t frame,struct af_pd_sample *out)
++{
++ pthread_mutex_lock(&measure_guard);
++ struct af_measure_port *m=measure_ports+(s-slots);
++ struct af_pd_sample *sample=m->pd+frame%4;
++ int found=m->port&&af_pd_sample_valid(sample,frame,m->measured.session,af_pd_now());
++ if(found){*out=*sample;sample->magic=0;}
++ pthread_mutex_unlock(&measure_guard);
++ return found;
++}
+ static int af_measure_event(void *port,void *event) {
+  af_event_fn original=__atomic_load_n(&native_af_event,__ATOMIC_ACQUIRE);
+  if(!event||get32(event,8)!=1)return original?original(port,event):0;
+  uint32_t kind=get32(event,0),type=get32(event,12);
+- if(!((kind==1&&(type==1||type==2))||(kind==2&&(type==12||type==26))))return original?original(port,event):0;
++ int pd=kind==2&&type==0x3d&&af_pd_enabled();
++ if(!pd&&!((kind==1&&(type==1||type==2))||(kind==2&&(type==12||type==26))))return original?original(port,event):0;
+  pthread_mutex_lock(&measure_guard);struct af_measure_port *m=NULL;
+  for(unsigned i=0;i<4;++i)if(measure_ports[i].port==port){m=measure_ports+i;break;}
+  if(m){
+   void *priv=(void *)(uintptr_t)get32(port,0x3c);uint32_t identity=get32(event,4);
+   if(priv&&(get32(priv,0)&0xffff0000u)==(identity&0xffff0000u)){
+-   if(kind==1){af_measure_clear(&m->measured,identity);af_rgb_clear(&m->rgb,identity);++m->epoch;}
++   if(kind==1){af_measure_clear(&m->measured,identity);af_rgb_clear(&m->rgb,identity);
++    memset(m->pd,0,sizeof(m->pd));m->pd_reports=0;++m->epoch;}
++   if(pd)af_measure_pd_event(m,event,identity);
+    if(kind==2&&type==12){
+     const void *awb=(const void *)(uintptr_t)get32(event,20);
+     if(awb){float gains[3];memcpy(gains,(const uint8_t *)awb+8,12);af_measure_wb(&m->measured,identity,gains,now_us());}
+@@ -88,6 +137,7 @@
+   af_event_fn original=__atomic_load_n(&native_af_event,__ATOMIC_RELAXED);
+   __atomic_compare_exchange_n(slot,&expected,original,0,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+   m->port=NULL;++m->epoch;af_measure_clear(&m->measured,0);af_rgb_clear(&m->rgb,0);
++  memset(m->pd,0,sizeof(m->pd));m->pd_reports=0;
+   if(measure_cond_ok)pthread_cond_broadcast(&measure_ready);
+  }
+  pthread_mutex_unlock(&measure_guard);
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
+@@ -0,0 +1,217 @@
++#ifndef TALKMAN_AF_PDAF_H
++#define TALKMAN_AF_PDAF_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++enum {
++    AF_PD_COLUMNS = 16,
++    AF_PD_ROWS = 12,
++    AF_PD_CELLS = AF_PD_COLUMNS * AF_PD_ROWS,
++    AF_PD_PACKED_BYTES = 5 * (1 + AF_PD_CELLS),
++    AF_PD_COMPACT_BYTES = 4 * (1 + AF_PD_CELLS),
++    AF_PD_INFO_BYTES = 0x50 + AF_PD_COMPACT_BYTES,
++    AF_PD_CLARK_SLOPES = 8 * 6,
++    AF_PD_CLARK_CAL_BYTES = 2 * AF_PD_CLARK_SLOPES,
++    AF_PD_CLARK_X0 = 112,
++    AF_PD_CLARK_Y0 = 224,
++    AF_PD_CLARK_PITCH = 320,
++    AF_PD_SENSOR_WIDTH = 5344,
++    AF_PD_SENSOR_HEIGHT = 4016,
++    AF_PD_NIPS_MIN_CONFIDENCE = 230,
++};
++
++struct af_pd_cell {
++    int16_t phase;
++    uint8_t confidence;
++    uint8_t opaque;
++};
++
++struct af_pd_grid {
++    uint8_t header[4];
++    struct af_pd_cell cells[AF_PD_CELLS];
++};
++
++static inline uint16_t af_pd_le16(const uint8_t *p)
++{
++    return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
++}
++
++static inline uint32_t af_pd_le32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
++        (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++/* Windows EACA, packed layout, sensor VA 0x40ecc2. The caller must
++ * already have selected the layout; the driver also has a direct-copy arm. */
++static inline int af_pd_compact(uint8_t *compact, const uint8_t *packed, size_t bytes)
++{
++    if (!compact || !packed || bytes != AF_PD_PACKED_BYTES)
++        return -1;
++    for (unsigned i = 0; i <= AF_PD_CELLS; ++i)
++        for (unsigned b = 0; b < 4; ++b)
++            compact[4 * i + b] = packed[5 * i + b];
++    return 0;
++}
++
++/* Clark 0x1c22..0x1c34 on the groups retained by Windows. The -512
++ * code can be surfaced for diagnosis; Sony treats it as invalid. */
++static inline int af_pd_decode(struct af_pd_grid *grid, const uint8_t *compact, size_t bytes)
++{
++    if (!grid || !compact || bytes != AF_PD_COMPACT_BYTES)
++        return -1;
++    for (unsigned i = 0; i < 4; ++i)
++        grid->header[i] = compact[i];
++    for (unsigned i = 0; i < AF_PD_CELLS; ++i) {
++        const uint8_t *p = compact + 4 * (1 + i);
++        int phase = (p[1] << 2) | (p[2] >> 6);
++        grid->cells[i] = (struct af_pd_cell) {
++            .phase = (int16_t)(phase >= 512 ? phase - 1024 : phase),
++            .confidence = p[0],
++            .opaque = p[3],
++        };
++    }
++    return 0;
++}
++
++/* Full Windows metadata. The producer pads short inputs to 772 bytes and
++ * discards the original length. A caller must independently establish the
++ * EACA 16x12 layout and complete payload before interpreting its cells. */
++static inline const uint8_t *af_pd_info_payload(const uint8_t *packet, size_t bytes)
++{
++    if (!packet || bytes != AF_PD_INFO_BYTES ||
++        af_pd_le32(packet) != AF_PD_INFO_BYTES || af_pd_le32(packet + 4) != 0x20000u ||
++        af_pd_le32(packet + 0x4c) != AF_PD_COMPACT_BYTES)
++        return NULL;
++    return packet + 0x50;
++}
++
++/* Clark callback ABI, 0x19dc. Input is a standalone array of LE u16
++ * slopes. This function does not search an OTP image for that array. */
++static inline int af_pd_clark_slopes(uint16_t *slopes, const uint8_t *bytes, size_t length)
++{
++    if (!slopes || !bytes || length != AF_PD_CLARK_CAL_BYTES)
++        return -1;
++    int valid = 0;
++    for (unsigned i = 0; i < AF_PD_CLARK_SLOPES; ++i) {
++        uint16_t value = af_pd_le16(bytes + 2 * i);
++        slopes[i] = value;
++        valid |= value != 0 && value != UINT16_MAX;
++    }
++    return valid ? 0 : -1;
++}
++/* EACA parsed NVM binary directory from sensor VA 0x41a760.
++ * Entry type 1 has 96 BE bytes on the owner's module. Decode as a
++ * candidate Sony slope grid for offline/shadow comparison. */
++static inline int af_pd_eaca_slopes(uint16_t *slopes, const uint8_t *nvm, size_t length)
++{
++    if (!slopes || !nvm || length < 0xb8)
++        return -1;
++    unsigned count = af_pd_le16(nvm + 0x80);
++    size_t directory = af_pd_le16(nvm + 0xb6);
++    if (!count || directory < 0xb8 || directory > length ||
++        count > (length - directory) / 8)
++        return -1;
++
++    const uint8_t *grid = NULL;
++    for (unsigned i = 0; i < count; ++i) {
++        const uint8_t *entry = nvm + directory + 8 * i;
++        if (af_pd_le16(entry + 2) != 1)
++            continue;
++        size_t offset = af_pd_le16(entry);
++        if (grid || af_pd_le16(entry + 4) != AF_PD_CLARK_CAL_BYTES ||
++            offset < 8 * (count - i) || offset > length - (entry - nvm) ||
++            AF_PD_CLARK_CAL_BYTES > length - (entry - nvm) - offset)
++            return -1;
++        grid = entry + offset;
++    }
++    if (!grid)
++        return -1;
++    for (unsigned i = 0; i < AF_PD_CLARK_SLOPES; ++i) {
++        uint16_t slope = (uint16_t)((uint16_t)grid[2 * i] << 8 | grid[2 * i + 1]);
++        if (!slope || slope == UINT16_MAX)
++            return -1;
++        slopes[i] = slope;
++    }
++    return 0;
++}
++
++static inline int32_t af_pd_interpolate(int a, int b, int position)
++{
++    if (position <= 0)
++        return a;
++    if (position >= 640)
++        return b;
++    return (int32_t)(a + ((double)(b - a) * position) / 640.0);
++}
++
++/* Sony 0xc10/0x1410, with the Clark 0x1b1e..0x1bb8 setup:
++ * slope only, zero affine offsets and scale 2304 / 2304.
++ * Coordinates are centers in the Sony grid domain. Output is library units. */
++static inline int32_t af_pd_clark_defocus(const uint16_t slopes[AF_PD_CLARK_SLOPES],
++                                          int phase, int x, int y)
++{
++    int dx = x - 432, dy = y - 408;
++    int column = dx <= 0 ? 0 : dx >= 4480 ? 6 : dx / 640;
++    int row = dy <= 0 ? 0 : dy >= 3200 ? 4 : dy / 640;
++    int index = row * 8 + column;
++    dx -= column * 640;
++    dy -= row * 640;
++    int top = af_pd_interpolate(slopes[index] * phase, slopes[index + 1] * phase, dx);
++    int bottom = af_pd_interpolate(slopes[index + 8] * phase, slopes[index + 9] * phase, dx);
++    return af_pd_interpolate(top, bottom, dy);
++}
++static inline int32_t af_pd_mft_defocus(int32_t raw)
++{
++    return raw / 8192 - (raw < 0 && raw % 8192 != 0);
++}
++
++struct af_pd_vectors {
++    int32_t defocus[AF_PD_CELLS];
++    uint32_t confidence[AF_PD_CELLS];
++};
++
++/* LumiaDeviceMFT 0x10032514. The metadata is row-major and the MFT
++ * exports column-major. Its shift is arithmetic, including on negatives. */
++static inline void af_pd_windows_vectors(struct af_pd_vectors *out,
++    const struct af_pd_grid *grid,const uint16_t slopes[AF_PD_CLARK_SLOPES])
++{
++    for (int col = 0; col < AF_PD_COLUMNS; ++col) {
++        int x = AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH;
++        for (int row = 0; row < AF_PD_ROWS; ++row) {
++            int y = AF_PD_CLARK_Y0 + row * AF_PD_CLARK_PITCH;
++            const struct af_pd_cell *cell = grid->cells + row * AF_PD_COLUMNS + col;
++            unsigned i = col * AF_PD_ROWS + row;
++            out->confidence[i] = cell->confidence;
++            out->defocus[i] = 0;
++            if (x + AF_PD_CLARK_PITCH <= AF_PD_SENSOR_WIDTH &&
++                y + AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT && cell->phase != -512) {
++                int32_t raw = af_pd_clark_defocus(slopes, cell->phase,
++                    x + AF_PD_CLARK_PITCH / 2, y + AF_PD_CLARK_PITCH / 2);
++                out->defocus[i] = af_pd_mft_defocus(raw);
++            }
++        }
++    }
++}
++
++/* Port guard. Keep the original NIPS selection, with invalid samples and
++ * targets outside this module's calibrated actuator travel masked out. */
++static inline unsigned af_pd_limit_vectors(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid,uint32_t physical)
++{
++    unsigned usable = 0;
++    for (int col = 0; col < AF_PD_COLUMNS; ++col) {
++        for (int row = 0; row < AF_PD_ROWS; ++row) {
++            unsigned i = col * AF_PD_ROWS + row;
++            int target = (int)physical - vectors->defocus[i];
++            if (grid->cells[row * AF_PD_COLUMNS + col].phase == -512 ||
++                AF_PD_CLARK_Y0 + (row + 1) * AF_PD_CLARK_PITCH > AF_PD_SENSOR_HEIGHT ||
++                target < 621 || target > 1481)
++                vectors->confidence[i] = 0;
++            usable += vectors->confidence[i] >= AF_PD_NIPS_MIN_CONFIDENCE;
++        }
++    }
++    return usable;
++}
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
+@@ -0,0 +1,57 @@
++#ifndef TALKMAN_AF_PDAF_WIRE_H
++#define TALKMAN_AF_PDAF_WIRE_H
++
++#include "af_pdaf.h"
++#include <sys/system_properties.h>
++#include <time.h>
++
++#define AF_PD_WIRE_MAGIC 0x31444650u
++#define AF_PD_MAX_AGE_US 200000u
++
++struct af_pd_sample {
++    uint32_t magic, frame, identity, motor;
++    uint64_t received_us;
++    uint8_t data[AF_PD_COMPACT_BYTES];
++    uint32_t padding;
++};
++
++_Static_assert(sizeof(struct af_pd_sample) == 800, "PDAF wire extension");
++
++static inline int af_pd_property(const char *name)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get(name, value);
++    return value[0] == '1' && !value[1];
++}
++
++static inline int af_pd_enabled(void)
++{
++    return af_pd_property("persist.camera.talkman.pdaf");
++}
++
++static inline int af_pd_motor_enabled(void)
++{
++    return af_pd_enabled() && af_pd_property("persist.camera.talkman.pdafprobe") &&
++        af_pd_property("persist.camera.talkman.pdafmotor") &&
++        af_pd_property("persist.camera.talkman.afframe");
++}
++
++static inline uint64_t af_pd_now(void)
++{
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC, &now))
++        return 0;
++    return (uint64_t)now.tv_sec * 1000000u + now.tv_nsec / 1000u;
++}
++
++static inline int af_pd_sample_valid(const struct af_pd_sample *sample, uint32_t frame,
++                                    uint32_t identity, uint64_t now)
++{
++    return sample->magic == AF_PD_WIRE_MAGIC && frame && frame == sample->frame &&
++        (sample->identity & 0xffff0000u) &&
++        (!identity || (sample->identity >> 16) == (identity >> 16)) &&
++        sample->motor <= 1 && !sample->padding && sample->received_us &&
++        now >= sample->received_us && now - sample->received_us <= AF_PD_MAX_AGE_US;
++}
++
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_af/af_regions.h
+@@ -0,0 +1,80 @@
++#ifndef TALKMAN_AF_REGIONS_H
++#define TALKMAN_AF_REGIONS_H
++
++#include <stdint.h>
++
++struct af_region {
++    uint16_t x, y, width, height;
++};
++
++static inline unsigned af_region_end(unsigned origin, unsigned size)
++{
++    return origin + size;
++}
++
++static inline int af_region_inside(struct af_region region, unsigned width, unsigned height)
++{
++    return region.width && region.height &&
++        af_region_end(region.x, region.width) <= width &&
++        af_region_end(region.y, region.height) <= height;
++}
++
++static inline unsigned af_region_min(unsigned a, unsigned b)
++{
++    return a < b ? a : b;
++}
++
++static inline unsigned af_region_max(unsigned a, unsigned b)
++{
++    return a > b ? a : b;
++}
++
++static inline struct af_region af_region_clip(struct af_region region, struct af_region view)
++{
++    unsigned left = af_region_max(region.x, view.x);
++    unsigned top = af_region_max(region.y, view.y);
++    unsigned right = af_region_min(af_region_end(region.x, region.width),
++                                   af_region_end(view.x, view.width));
++    unsigned bottom = af_region_min(af_region_end(region.y, region.height),
++                                    af_region_end(view.y, view.height));
++    if (right <= left || bottom <= top)
++        return (struct af_region){0};
++    return (struct af_region){left, top, right - left, bottom - top};
++}
++
++static inline struct af_region af_region_choose(const struct af_region *regions,
++                                                unsigned count, struct af_region view,
++                                                struct af_region sensor)
++{
++    struct af_region best = {0};
++    unsigned area = 0;
++    for (unsigned i = 0; i < count; ++i) {
++        if (!af_region_inside(regions[i], sensor.width, sensor.height))
++            continue;
++        struct af_region r = af_region_clip(regions[i], view);
++        unsigned candidate = (unsigned)r.width * r.height;
++        if (candidate > area) {
++            best = r;
++            area = candidate;
++        }
++    }
++    return best;
++}
++
++static inline void af_region_normalize(float out[4], struct af_region r,
++                                       struct af_region reference)
++{
++    out[0] = (float)(r.x - reference.x) / reference.width;
++    out[1] = (float)(r.y - reference.y) / reference.height;
++    out[2] = (float)r.width / reference.width;
++    out[3] = (float)r.height / reference.height;
++}
++
++static inline int af_region_close(struct af_region a, struct af_region b, struct af_region view)
++{
++    int dx = (int)a.x * 2 + a.width - ((int)b.x * 2 + b.width);
++    int dy = (int)a.y * 2 + a.height - ((int)b.y * 2 + b.height);
++    return dx >= -(int)view.width / 25 && dx <= view.width / 25 &&
++           dy >= -(int)view.height / 25 && dy <= view.height / 25;
++}
++#endif
+--- a/android-19/device/msft/talkman/camera/windows_af/original_af_engine.h
++++ b/android-19/device/msft/talkman/camera/windows_af/original_af_engine.h
+@@ -8,13 +8,21 @@
+ #ifndef TALKMAN_ORIGINAL_AF_ENGINE_H
+ #define TALKMAN_ORIGINAL_AF_ENGINE_H
+ #include "native_af_abi.h"
++#include "af_pdaf.h"
+ #include <string.h>
+- struct original_af_engine {uintptr_t adapter,settings,statistics,aec,tuning,rgb_statistics;uint32_t lens[4];};
++struct original_af_engine {
++ uintptr_t adapter,settings,statistics,aec,tuning,rgb_statistics;
++ uint32_t lens[4];
++ uint16_t pd_slopes[AF_PD_CLARK_SLOPES];
++ int pd_calibrated;
++ unsigned pd_report_count;
++};
+ typedef uintptr_t (*af_f2)(uintptr_t,uintptr_t);
+ static int original_af_construct(struct original_af_engine *e) {
+  void *nvm=read_file("/data/vendor/camera/windows-owner-parsed-nvm.bin",1932);
+  void *dcc=read_file("/vendor/etc/camera/windows-rear.dcc",DCC_SIZE);
+  if(!nvm||!dcc||fnv(nvm,1932)!=OWNER_NVM_FNV||fnv(dcc,DCC_SIZE)!=DCC_FNV)return 1;
++ e->pd_calibrated=!af_pd_eaca_slopes(e->pd_slopes,nvm,1932);
+  uintptr_t wrapper=FN(f0,0x456c88)();if(!wrapper)return 2;
+  uintptr_t parser=*(uint32_t *)(wrapper+4);
+  if(FN(f4,0x49b348)(parser,(uintptr_t)dcc,DCC_SIZE,0))return 3;
+--- a/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
+@@ -11,6 +11,8 @@
+ #include "original_scene_lux.h"
+ #include "af_protocol.h"
+ #include "original_af_rgb.h"
++#include "af_pdaf_wire.h"
++#include <android/log.h>
+ #include <sys/system_properties.h>
+ #include <time.h>
+ static void capture_af_rgb(const struct original_af_engine *e,const struct af_rgb_request *q,
+@@ -30,8 +32,49 @@
+  if(ok&&planes)for(unsigned c=0;c<3;c++)if(fwrite(*(const void **)(e->rgb_statistics+0x12c+4*c),3072,1,f)!=1)ok=0;
+  if(fclose(f))ok=0;if(ok)count++;
+ }
++static void capture_pdaf(const struct af_request *request,const struct af_pd_sample *sample,
++ unsigned ordinal){
++ char token[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.pdafcap",token);
++ if(!token[0]||!strcmp(token,"0")||strlen(token)>30)return;
++ for(unsigned i=0;token[i];++i)
++  if(!isalnum((unsigned char)token[i])&&token[i]!='-'&&token[i]!='_')return;
++ char path[128];snprintf(path,sizeof(path),"/data/vendor/camera/pdaf-%s-%02u.bin",token,ordinal);
++ FILE *f=fopen(path,"wbx");if(!f)return;
++ uint32_t header[]={1,request->sequence,request->physical,request->busy,request->bf.config_id};
++ int ok=fwrite(header,sizeof(header),1,f)==1&&fwrite(sample,sizeof(*sample),1,f)==1;
++ if(fclose(f)||!ok){unlink(path);return;}
++ __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF","PDAF_CAPTURE frame=%u file=%s",
++   request->frame,path);
++}
++static void inspect_pdaf(const struct original_af_engine *engine,const struct af_request *request,const struct af_rgb_payload *rgb,
++ const struct af_pd_sample *sample,unsigned *reports){
++ if(!sample||request->command!=2||!af_pd_enabled()||*reports>=16||
++    !af_pd_sample_valid(sample,request->frame,rgb?rgb->identity:0,af_pd_now()))return;
++ struct af_pd_grid grid;
++ if(af_pd_decode(&grid,sample->data,sizeof(sample->data)))return;
++ uint32_t valid=0,peak=0;
++ for(unsigned i=0;i<AF_PD_CELLS;++i){
++  if(grid.cells[i].phase==-512)continue;
++  ++valid;
++  if(grid.cells[i].confidence>peak)peak=grid.cells[i].confidence;
++ }
++ const unsigned col=8,row=6;
++ const int phase=grid.cells[row*AF_PD_COLUMNS+col].phase;
++ const int calibrated=engine->pd_calibrated&&phase!=-512;
++ const int32_t defocus=calibrated?af_pd_clark_defocus(engine->pd_slopes,phase,
++     AF_PD_CLARK_X0+AF_PD_CLARK_PITCH*(int)col+AF_PD_CLARK_PITCH/2,
++     AF_PD_CLARK_Y0+AF_PD_CLARK_PITCH*(int)row+AF_PD_CLARK_PITCH/2):0;
++ ++*reports;
++ __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d fnv=%08x",
++   request->frame,sample->identity,grid.header[0],grid.header[1],grid.header[2],
++   grid.header[3],valid,peak,phase,calibrated,defocus,
++   af_pd_mft_defocus(defocus),fnv(sample->data,sizeof(sample->data)));
++ capture_pdaf(request,sample,*reports);
++}
+ static int reset_af(struct original_af_engine *e) {
+  if(e->adapter)FN(f1,0x48b41c)(e->adapter);
++ e->pd_report_count=0;
+  memset((void *)e->adapter,0,0xdc);
+  if(FN(f3,0x48b200)(e->adapter,e->tuning+0x1f8,(uintptr_t)e->lens)!=e->adapter||FN(f1,0x48b310)(e->adapter))return 1;
+  FN(f1,0x48c71c)(e->settings);
+@@ -44,7 +87,7 @@
+  p[0]>=0&&p[1]>=0&&p[2]>0&&p[3]>0&&p[0]+p[2]<=1.00001f&&p[1]+p[3]<=1.00001f;
+ }
+ static int process_af_inner(struct original_af_engine *e,struct original_histogram_engine *hist,const struct af_request *q,struct af_reply *r,
+- const struct af_rgb_payload *rgb,struct af_rgb_reply *full) {
++ const struct af_rgb_payload *rgb,struct af_rgb_reply *full,const struct af_pd_sample *phase) {
+  if(q->magic!=TALKMAN_AF_MAGIC||q->version!=(rgb?TALKMAN_AF_RGB_VERSION:TALKMAN_AF_VERSION)||q->command>2||q->mode>2||q->range>4||
+  q->flags&~127u||((q->flags&34u)==34u)||((q->flags&32u)&&q->command!=2)||q->controls&~7u||q->roi_type||q->physical<621||q->physical>1481||q->busy>1||
+  ((q->flags&64u)?((q->flags&36u)!=36u||!q->reserved[0]||q->reserved[0]>0x7fffffffu):q->reserved[0]!=0)||
+@@ -91,8 +134,34 @@
+   }
+  }
+  uint8_t *control=(uint8_t *)controls;for(unsigned i=0;i<3;++i)control[i]=!!(q->controls&(1u<<i));
++ unsigned pd_available=0;
++ *(uint8_t *)(s+0x31c)=0;
++ if(phase&&phase->motor&&q->command==2&&!q->busy&&e->pd_calibrated&&af_pd_motor_enabled()&&
++    af_pd_sample_valid(phase,q->frame,rgb?rgb->identity:0,af_pd_now())){
++  struct af_pd_grid grid;
++  struct af_pd_vectors vectors;
++  if(!af_pd_decode(&grid,phase->data,sizeof(phase->data))){
++   af_pd_windows_vectors(&vectors,&grid,e->pd_slopes);
++   unsigned usable=af_pd_limit_vectors(&vectors,&grid,q->physical);
++   if(usable){
++    uint32_t frame[0x11c/4]={0};
++    frame[0xf8/4]=AF_PD_COLUMNS;frame[0xfc/4]=AF_PD_ROWS;
++    frame[0x108/4]=(uintptr_t)vectors.defocus;
++    frame[0x110/4]=AF_PD_CELLS;frame[0x114/4]=(uintptr_t)vectors.confidence;
++    ((uint8_t *)frame)[0x118]=1;
++    uint8_t copied=0;
++    FN(f3,0x493188)(s,(uintptr_t)frame,(uintptr_t)&copied);
++    pd_available=copied!=0;
++    if(pd_available&&e->pd_report_count<32){
++     ++e->pd_report_count;
++     __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++        "PDAF_NIPS frame=%u physical=%u confidenceCells=%u",q->frame,q->physical,usable);
++    }
++   }
++  }
++ }
+  uintptr_t input=FN(f1,0x4943e8)(s),config=FN(f1,0x48d610)(e->settings);
+- FN(lsc_f8,0x48b500)(e->adapter,q->command==2,input,0,config,(uintptr_t)ae,(uintptr_t)controls,(uintptr_t)&analysis);
++ FN(lsc_f8,0x48b500)(e->adapter,q->command==2,input,pd_available,config,(uintptr_t)ae,(uintptr_t)controls,(uintptr_t)&analysis);
+  r->input_accepted=!!*(uint8_t *)(*(uintptr_t *)(e->adapter+8)+0x14);
+  FN(af_f2,0x48b9d8)(e->adapter,config);
+  memcpy(r->original_result,(const void *)(e->adapter+0x7c),32);
+@@ -105,14 +174,14 @@
+  return 0;
+ }
+ static int process_af(struct original_af_engine *e,struct original_histogram_engine *hist,const struct af_request *q,struct af_reply *r,
+- const struct af_rgb_payload *rgb,struct af_rgb_reply *full){
++ const struct af_rgb_payload *rgb,struct af_rgb_reply *full,const struct af_pd_sample *phase){
+  /* Never alter constructor geometry or reuse a measured scene as legacy
+   * unavailable input. Each input kind retains its original owned statistics.
+   * The AF adapter/lens state itself is shared and is not reconstructed. */
+  uintptr_t legacy=e->statistics;
+  if(rgb){if(!e->rgb_statistics)e->rgb_statistics=FN(f0,0x490ab4)();
+   if(!e->rgb_statistics)return 14;e->statistics=e->rgb_statistics;}
+- int status=process_af_inner(e,hist,q,r,rgb,full);e->statistics=legacy;return status;
++ int status=process_af_inner(e,hist,q,r,rgb,full,phase);e->statistics=legacy;return status;
+ }
+ int main(int argc,char **argv) {
+  if(argc!=2||strlen(argv[1])>=100||
+@@ -130,14 +199,27 @@
+   int client=accept4(server,NULL,NULL,SOCK_CLOEXEC);if(client<0){if(errno==EINTR)continue;return 70;}
+   struct ucred peer;socklen_t length=sizeof(peer);
+   if(getsockopt(client,SOL_SOCKET,SO_PEERCRED,&peer,&length)||(peer.uid!=0&&peer.uid!=1006)){close(client);continue;}
+-  struct af_rgb_request q;ssize_t n;
+-  while((n=recv(client,&q,sizeof(q),MSG_TRUNC))>0){
+-   if(n!=sizeof(q.base)&&n!=sizeof(q))break;
+-   int rgb=n==sizeof(q);
+-   struct af_rgb_reply r={.base={.magic=TALKMAN_AF_MAGIC,.sequence=q.base.sequence,.frame=q.base.frame}};
+-   r.base.status=(uint32_t)process_af(&e,&hist,&q.base,&r.base,rgb?&q.rgb:NULL,&r);
++  struct {struct af_rgb_request q;struct af_pd_sample extension;} packet;
++  struct af_rgb_request *q=&packet.q;
++  unsigned pd_reports=0;
++  ssize_t n;
++  while((n=recv(client,&packet,sizeof(packet),MSG_TRUNC))>0){
++   size_t bytes_received=(size_t)n;
++   size_t base_bytes=bytes_received;
++   struct af_pd_sample sample;
++   const struct af_pd_sample *phase=NULL;
++   if(base_bytes==sizeof(q->base)+sizeof(sample)||base_bytes==sizeof(*q)+sizeof(sample)){
++    base_bytes-=sizeof(sample);
++    memcpy(&sample,(const uint8_t *)&packet+base_bytes,sizeof(sample));
++    phase=&sample;
++   }
++   if(base_bytes!=sizeof(q->base)&&base_bytes!=sizeof(*q))break;
++   int rgb=base_bytes==sizeof(*q);
++   struct af_rgb_reply r={.base={.magic=TALKMAN_AF_MAGIC,.sequence=q->base.sequence,.frame=q->base.frame}};
++   r.base.status=(uint32_t)process_af(&e,&hist,&q->base,&r.base,rgb?&q->rgb:NULL,&r,phase);
++   if(!r.base.status)inspect_pdaf(&e,&q->base,rgb?&q->rgb:NULL,phase,&pd_reports);
+    size_t bytes=rgb?sizeof(r):sizeof(r.base);
+-   capture_af_rgb(&e,&q,(size_t)n,&r,bytes);
++   capture_af_rgb(&e,q,base_bytes,&r,bytes);
+    if(send(client,&r,bytes,MSG_NOSIGNAL)!=(ssize_t)bytes)break;
+   }
+   close(client);

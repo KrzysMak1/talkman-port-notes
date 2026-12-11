@@ -1,0 +1,67 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -216,9 +216,41 @@
+         && lib->group_off.regs[0].address == 0x0104 && lib->group_off.regs[0].value == 0;
+ }
+ 
+-/* Lab probe for Clark's existing 16:9, non-HDR mode descriptor.
+- * Keep the original register table and CSI decoder. The property is
+- * read once when the sensor library is first opened in the daemon. */
++/* Each mode has an explicit 0x3123 value in the experiment. This also
++ * clears the extra row when leaving mode 2 without a sensor power cycle. */
++static int enable_pdaf_bottom_line(struct ducati_sensor_lib *lib)
++{
++    enum { CLARK_MODES = 7, MAX_MODE_ENTRIES = 240 };
++    static struct ducati_reg lab_modes[CLARK_MODES][MAX_MODE_ENTRIES + 1];
++    if (lib->resolutions.count != CLARK_MODES)
++        return -EINVAL;
++    for (unsigned i = 0; i < CLARK_MODES; ++i) {
++        const struct ducati_setting *setting = &lib->resolutions.setting[i];
++        if (!setting->regs || !setting->size || setting->size > MAX_MODE_ENTRIES ||
++            setting->addr_type != 2 || setting->data_type != 1)
++            return -EINVAL;
++        int pd_grid = 0;
++        for (unsigned j = 0; j < setting->size; ++j) {
++            const struct ducati_reg *reg = &setting->regs[j];
++            if (reg->address == 0x3123 || (reg->address == 0x0100 && reg->value != 0))
++                return -EINVAL;
++            if (reg->address == 0x3121)
++                pd_grid = reg->value == 1;
++        }
++        if (i == 2 && !pd_grid)
++            return -EINVAL;
++        memcpy(lab_modes[i], setting->regs, setting->size * sizeof(lab_modes[i][0]));
++        lab_modes[i][setting->size] = (struct ducati_reg){0x3123, i == 2, 0};
++    }
++    for (unsigned i = 0; i < CLARK_MODES; ++i) {
++        lib->resolutions.setting[i].regs = lab_modes[i];
++        ++lib->resolutions.setting[i].size;
++    }
++    return 0;
++}
++
++/* Lab probe for Clark's 16:9 non-HDR mode. Read both properties once, when
++ * the sensor library is first opened in the daemon. */
+ static void enable_pdaf_probe(struct ducati_sensor_lib *lib)
+ {
+     if (!property_get_bool("persist.camera.talkman.pdafprobe", 0))
+@@ -231,10 +263,17 @@
+         __android_log_print(ANDROID_LOG_WARN, TAG, "PDAF_PROBE descriptor mismatch");
+         return;
+     }
++    int bottom_line = 0;
++    if (property_get_bool("persist.camera.talkman.pdafbottom", 0)) {
++        int result = enable_pdaf_bottom_line(lib);
++        bottom_line = result == 0;
++        __android_log_print(bottom_line ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG,
++                "PDAF_BOTTOM_LINE mode=2 reg=0x3123 value=1 table_result=%d", result);
++    }
+     mode->pdaf = 1;
+     __android_log_print(ANDROID_LOG_INFO, TAG,
+-            "PDAF_PROBE mode=2 size=%ux%u cid=1 dt=0x36 register_program=clark",
+-            mode->width, mode->height);
++            "PDAF_PROBE mode=2 size=%ux%u cid=1 dt=0x36 register_program=%s",
++            mode->width, mode->height, bottom_line ? "clark-3123" : "clark");
+ }
+ 
+ static void initialize(void)

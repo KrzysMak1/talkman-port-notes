@@ -1,0 +1,52 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -222,6 +222,33 @@
+ module_param_named(talkman_sensor_trace, talkman_sensor_trace, bool, 0644);
+ MODULE_PARM_DESC(talkman_sensor_trace, "Enable synchronous sensor stream diagnostics");
+ 
++static bool talkman_pdaf_trace;
++module_param_named(talkman_pdaf_trace, talkman_pdaf_trace, bool, 0644);
++MODULE_PARM_DESC(talkman_pdaf_trace, "Log IMX230 PDAF mode table writes");
++
++static void msm_sensor_log_pdaf_write(struct msm_sensor_ctrl_t *s_ctrl,
++	const struct msm_camera_i2c_reg_setting *setting, int rc)
++{
++	const struct msm_camera_i2c_reg_array *regs = setting->reg_setting;
++	int i, grid = -1, bottom = -1;
++
++	if (!talkman_pdaf_trace ||
++	    strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230") ||
++	    setting->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
++	    setting->data_type != MSM_CAMERA_I2C_BYTE_DATA)
++		return;
++
++	for (i = 0; i < setting->size; i++) {
++		if (regs[i].reg_addr == 0x3121)
++			grid = regs[i].reg_data;
++		if (regs[i].reg_addr == 0x3123)
++			bottom = regs[i].reg_data;
++	}
++	if (grid >= 0 || bottom >= 0)
++		pr_info("PDAF2_I2C entries=%u reg3121=%d reg3123=%d rc=%d\n",
++			setting->size, grid, bottom, rc);
++}
++
+ #ifdef CONFIG_COMPAT
+ static void msm_sensor_log_i2c_setting32(const char *tag, int state,
+ 	uint32_t setting, const uint32_t *raw,
+@@ -1065,6 +1092,7 @@
+ 		if (talkman_sensor_trace)
+ 			pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
+ 				__func__, conf_array.size, rc);
++		msm_sensor_log_pdaf_write(s_ctrl, &conf_array, rc);
+ 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+ 			conf_array.size, rc);
+ 		talkman_sensor_temp_after_write(s_ctrl, reg_setting,
+@@ -1445,6 +1473,7 @@
+ 		if (talkman_sensor_trace)
+ 			pr_info("%s: WRITE_I2C_ARRAY size=%u rc=%d\n",
+ 				__func__, conf_array.size, rc);
++		msm_sensor_log_pdaf_write(s_ctrl, &conf_array, rc);
+ 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+ 			conf_array.size, rc);
+ 		talkman_sensor_temp_after_write(s_ctrl, reg_setting,

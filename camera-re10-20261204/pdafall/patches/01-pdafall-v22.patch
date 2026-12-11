@@ -1,0 +1,104 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -247,7 +247,7 @@
+ 
+-/* Each mode has an explicit 0x3123 value in the experiment. This also
+- * clears the extra row when leaving mode 2 without a sensor power cycle. */
+-static int enable_pdaf_bottom_line(struct ducati_sensor_lib *lib)
++/* Program 0x3123 explicitly on each switch, including the modes without
++ * phase data. The HFR descriptor has no DT 0x36 or PDAF grid. */
++static int program_pdaf_bottom_lines(struct ducati_sensor_lib *lib, int all_routed_modes)
+ {
+-    enum { CLARK_MODES = 7, MAX_MODE_ENTRIES = 240 };
++    enum { CLARK_MODES = 7, CLARK_HFR_MODE = 4, MAX_MODE_ENTRIES = 240 };
+     static struct ducati_reg lab_modes[CLARK_MODES][MAX_MODE_ENTRIES + 1];
+@@ -255,3 +255,12 @@
+         return -EINVAL;
++    if (all_routed_modes) {
++        const struct ducati_stream *stream = &lib->streams.stream[0];
++        if (lib->csi.count != CLARK_MODES || lib->streams.count != 2 ||
++                stream->vc_count != 2 || stream->vc[1].cid != 1 ||
++                stream->vc[1].dt != 0x36 || stream->vc[1].decode != 2 ||
++                stream->format[1] != 2)
++            return -EINVAL;
++    }
+     for (unsigned i = 0; i < CLARK_MODES; ++i) {
++        const int phase = all_routed_modes ? i != CLARK_HFR_MODE : i == 2;
+         const struct ducati_setting *setting = &lib->resolutions.setting[i];
+@@ -268,6 +277,15 @@
+         }
+-        if (i == 2 && !pd_grid)
++        if (phase && !pd_grid)
+             return -EINVAL;
++        if (all_routed_modes) {
++            const struct ducati_csid_lut *lut = &lib->csi.mode[i].csid.lut;
++            if (lib->modes.mode[i].pdaf != 0 ||
++                    lut->count != (phase ? 3 : 2) ||
++                    lut->vc[1].cid != 1 ||
++                    lut->vc[1].dt != (phase ? 0x36 : 0x12) ||
++                    lut->vc[1].decode != (phase ? 2 : 1))
++                return -EINVAL;
++        }
+         memcpy(lab_modes[i], setting->regs, setting->size * sizeof(lab_modes[i][0]));
+-        lab_modes[i][setting->size] = (struct ducati_reg){0x3123, i == 2, 0};
++        lab_modes[i][setting->size] = (struct ducati_reg){0x3123, phase, 0};
+     }
+@@ -276,2 +294,4 @@
+         ++lib->resolutions.setting[i].size;
++        if (all_routed_modes)
++            lib->modes.mode[i].pdaf = i != CLARK_HFR_MODE;
+     }
+@@ -280,2 +300,7 @@
+ 
++static int enable_pdaf_bottom_line(struct ducati_sensor_lib *lib)
++{
++    return program_pdaf_bottom_lines(lib, 0);
++}
++
+ /* Lab probe for Clark's 16:9 non-HDR mode. Read both properties once, when
+@@ -288,2 +313,4 @@
+     const struct ducati_csid_lut *lut = &lib->csi.mode[2].csid.lut;
++    if (mode->pdaf == 1) /* Already configured by pdafall. */
++        return;
+     if (mode->width != 5344 || (mode->height != 3006 && mode->height != 3008) ||
+@@ -325,2 +352,17 @@
+     original_library = open_original();
++    Dl_info info;
++    memset(&info, 0, sizeof(info));
++    if (!dladdr((void *)open_original, &info)
++            || !expected_library(original_library, (uintptr_t)info.dli_fbase)) {
++        __android_log_print(ANDROID_LOG_ERROR, TAG, "ABI validation failed; original unchanged");
++        return;
++    }
++    char pdafall[PROPERTY_VALUE_MAX];
++    property_get("persist.camera.talkman.pdafall", pdafall, "0");
++    if (strcmp(pdafall, "1") == 0) {
++        int result = program_pdaf_bottom_lines(original_library, 1);
++        __android_log_print(result ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, TAG,
++                "PDAFALL_TABLE rc=%d phase_mask=0x%x hfr_mode=4",
++                result, result ? 0 : 0x6f);
++    }
+     char enabled[PROPERTY_VALUE_MAX];
+@@ -334,9 +376,2 @@
+         return;
+-    }
+-    Dl_info info;
+-    memset(&info, 0, sizeof(info));
+-    if (!dladdr((void *)open_original, &info)
+-            || !expected_library(original_library, (uintptr_t)info.dli_fbase)) {
+-        __android_log_print(ANDROID_LOG_ERROR, TAG, "ABI validation failed; original unchanged");
+-        return;
+     }
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
+@@ -31,7 +31,9 @@
+ 
+ static inline int af_pd_motor_enabled(void)
+ {
+-    return af_pd_enabled() && af_pd_property("persist.camera.talkman.pdafprobe") &&
++    /* The additional modes have no phone-validated phase geometry or packing. */
++    return !af_pd_property("persist.camera.talkman.pdafall") &&
++        af_pd_enabled() && af_pd_property("persist.camera.talkman.pdafprobe") &&
+         af_pd_property("persist.camera.talkman.pdafmotor") &&
+         af_pd_property("persist.camera.talkman.afframe");
+ }

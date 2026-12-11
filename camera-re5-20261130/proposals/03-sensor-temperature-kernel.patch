@@ -1,0 +1,192 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -95,6 +95,128 @@
+ 	return 0;
+ }
+ 
++/* R02 proposal. Register samples come from the powered rear sensor and are
++ * refreshed only on successful native camera writes. All transfers run
++ * under that sensor's msm_sensor_mutex. */
++static bool talkman_sensor_temp;
++module_param_named(talkman_sensor_temp, talkman_sensor_temp, bool, 0644);
++static int talkman_sensor_temperature = -128;
++static unsigned long talkman_sensor_temp_next;
++static bool talkman_sensor_temp_active;
++
++static int talkman_sensor_temp_get(char *buf, const struct kernel_param *kp)
++{
++	int value = -128;
++
++	if (READ_ONCE(talkman_sensor_temp) &&
++	    READ_ONCE(talkman_sensor_temp_active) &&
++	    time_before(jiffies, READ_ONCE(talkman_sensor_temp_next) + HZ))
++		value = READ_ONCE(talkman_sensor_temperature);
++	return scnprintf(buf, PAGE_SIZE, "%d", value);
++}
++
++static const struct kernel_param_ops talkman_sensor_temp_ops = {
++	.get = talkman_sensor_temp_get,
++};
++module_param_cb(talkman_sensor_temperature, &talkman_sensor_temp_ops, NULL,
++	0444);
++
++static bool talkman_sensor_temp_target(const struct msm_sensor_ctrl_t *s_ctrl)
++{
++	return s_ctrl->sensordata && s_ctrl->sensordata->sensor_name &&
++		s_ctrl->sensordata->slave_info &&
++		s_ctrl->sensordata->slave_info->sensor_id == 0x0230 &&
++		s_ctrl->sensordata->slave_info->sensor_slave_addr == 0x20 &&
++		!strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230");
++}
++
++static void talkman_sensor_temp_clear(void)
++{
++	WRITE_ONCE(talkman_sensor_temp_active, false);
++	WRITE_ONCE(talkman_sensor_temperature, -128);
++}
++
++static bool talkman_sensor_temp_observe(struct msm_sensor_ctrl_t *s_ctrl)
++{
++	return (READ_ONCE(talkman_sensor_temp) ||
++		READ_ONCE(talkman_sensor_temp_active)) &&
++		talkman_sensor_temp_target(s_ctrl);
++}
++
++static void talkman_sensor_temp_update(struct msm_sensor_ctrl_t *s_ctrl,
++	int stream, int rc)
++{
++	struct msm_camera_i2c_client *c = s_ctrl->sensor_i2c_client;
++	uint16_t raw = 0;
++
++	if (rc < 0 || !c || !c->i2c_func_tbl ||
++	    c->addr_type != MSM_CAMERA_I2C_WORD_ADDR ||
++	    s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
++		talkman_sensor_temp_clear();
++		return;
++	}
++	if (stream == 1 && READ_ONCE(talkman_sensor_temp)) {
++		talkman_sensor_temp_clear();
++		rc = c->i2c_func_tbl->i2c_write(c, 0x0138, 1,
++			MSM_CAMERA_I2C_BYTE_DATA);
++		if (!rc) {
++			WRITE_ONCE(talkman_sensor_temp_next, jiffies + HZ / 10);
++			WRITE_ONCE(talkman_sensor_temp_active, true);
++		}
++		pr_info("TALKMAN_SENSOR_TEMP stream=1 enable_rc=%d\n", rc);
++		return;
++	}
++	if (stream == 0 || !READ_ONCE(talkman_sensor_temp)) {
++		if (READ_ONCE(talkman_sensor_temp_active))
++			c->i2c_func_tbl->i2c_write(c, 0x0138, 0,
++				MSM_CAMERA_I2C_BYTE_DATA);
++		talkman_sensor_temp_clear();
++		return;
++	}
++	if (!READ_ONCE(talkman_sensor_temp_active) ||
++	    time_before(jiffies, READ_ONCE(talkman_sensor_temp_next)))
++		return;
++	rc = c->i2c_func_tbl->i2c_read(c, 0x013a, &raw,
++		MSM_CAMERA_I2C_BYTE_DATA);
++	WRITE_ONCE(talkman_sensor_temperature, rc < 0 ? -128 : (s8)raw);
++	WRITE_ONCE(talkman_sensor_temp_next, jiffies + HZ);
++	pr_info("TALKMAN_SENSOR_TEMP sample=%d read_rc=%d\n",
++		READ_ONCE(talkman_sensor_temperature), rc);
++}
++
++static void talkman_sensor_temp_after_write(struct msm_sensor_ctrl_t *s_ctrl,
++	const struct msm_camera_i2c_reg_array *regs, uint16_t count, int rc)
++{
++	int stream = -1;
++	unsigned int i;
++
++	if (!talkman_sensor_temp_observe(s_ctrl))
++		return;
++	for (i = 0; i < count; ++i)
++		if (regs[i].reg_addr == 0x0100)
++			stream = regs[i].reg_data & 1;
++	talkman_sensor_temp_update(s_ctrl, stream, rc);
++}
++
++static void talkman_sensor_temp_after_seq(struct msm_sensor_ctrl_t *s_ctrl,
++	const struct msm_camera_i2c_seq_reg_array *regs, uint16_t count, int rc)
++{
++	int stream = -1;
++	unsigned int i, offset;
++
++	if (!talkman_sensor_temp_observe(s_ctrl))
++		return;
++	for (i = 0; i < count; ++i) {
++		if (regs[i].reg_addr > 0x0100)
++			continue;
++		offset = 0x0100 - regs[i].reg_addr;
++		if (offset < sizeof(regs[i].reg_data) &&
++		    offset < regs[i].reg_data_size)
++			stream = regs[i].reg_data[offset] & 1;
++	}
++	talkman_sensor_temp_update(s_ctrl, stream, rc);
++}
++
+ /* Synchronous register/clock tracing is opt-in: it changes capture timing. */
+ static bool talkman_sensor_trace;
+ module_param_named(talkman_sensor_trace, talkman_sensor_trace, bool, 0644);
+@@ -731,6 +853,8 @@
+ 	int32_t rc = 0;
+ 
+ 	mutex_lock(s_ctrl->msm_sensor_mutex);
++	if (talkman_sensor_temp_target(s_ctrl))
++		talkman_sensor_temp_clear();
+ 	if (s_ctrl->sensor_state == MSM_SENSOR_POWER_UP) {
+ 		s_ctrl->sensor_i2c_client->i2c_func_tbl->i2c_write_table(
+ 			s_ctrl->sensor_i2c_client, &s_ctrl->stop_setting);
+@@ -943,6 +1067,8 @@
+ 				__func__, conf_array.size, rc);
+ 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+ 			conf_array.size, rc);
++		talkman_sensor_temp_after_write(s_ctrl, reg_setting,
++			conf_array.size, rc);
+ 		kfree(reg_setting);
+ 		break;
+ 	}
+@@ -1084,6 +1210,7 @@
+ 
+ 			msm_sensor_stream_on_probe(s_ctrl, &tmp, 1, rc);
+ 		}
++		talkman_sensor_temp_after_seq(s_ctrl, reg_setting, conf_array.size, rc);
+ 		kfree(reg_setting);
+ 		break;
+ 	}
+@@ -1120,6 +1247,8 @@
+ 		}
+ 		break;
+ 	case CFG_POWER_DOWN:
++		if (talkman_sensor_temp_target(s_ctrl))
++			talkman_sensor_temp_clear();
+ 		kfree(s_ctrl->stop_setting.reg_setting);
+ 		s_ctrl->stop_setting.reg_setting = NULL;
+ 		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
+@@ -1318,6 +1447,8 @@
+ 				__func__, conf_array.size, rc);
+ 		msm_sensor_stream_on_probe(s_ctrl, reg_setting,
+ 			conf_array.size, rc);
++		talkman_sensor_temp_after_write(s_ctrl, reg_setting,
++			conf_array.size, rc);
+ 		kfree(reg_setting);
+ 		break;
+ 	}
+@@ -1512,6 +1643,7 @@
+ 
+ 			msm_sensor_stream_on_probe(s_ctrl, &tmp, 1, rc);
+ 		}
++		talkman_sensor_temp_after_seq(s_ctrl, reg_setting, conf_array.size, rc);
+ 		kfree(reg_setting);
+ 		break;
+ 	}
+@@ -1549,6 +1681,8 @@
+ 		break;
+ 
+ 	case CFG_POWER_DOWN:
++		if (talkman_sensor_temp_target(s_ctrl))
++			talkman_sensor_temp_clear();
+ 		kfree(s_ctrl->stop_setting.reg_setting);
+ 		s_ctrl->stop_setting.reg_setting = NULL;
+ 		if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {

@@ -1,0 +1,5 @@
+Task: WINDOWS AEC INDEX FOR GAMMA AND LTM (replace the exp_idx proxy). Output directory: $WORK/camera-re8-20261203/toneidx/
+Allowed source areas: android-19/device/msft/talkman/camera/windows_gamma/ except contrast_ioctl_observer.h and isp_ioctl_observer.c (owned by another task). Read-only use of windows_aec/.
+Continues camera-re4-20261130/tone/ (wingammaauto and winltmalgo use Clark exp_idx and AG*DG as a proxy for the Windows index; README "INFERRED i ryzyko").
+1. Determine exactly how WinCore computes the exposure/lux index that drives the temporal gamma selection and the LTM strength/SC (inputs, units, table axes, hysteresis), with Unicorn replay of the original routines (qccamcore8992.sys, R01 offsets 0x52C308/0x52C4E0 gamma, 0x526014/0x5265C0/0x5267F0 LTM).
+2. The port already runs the original Windows AEC (windows_aec worker). Find whether that worker already produces the same index (or its inputs) and wire the real Windows index into wingammaauto/winltmalgo behind `persist.camera.talkman.wintoneidx=1` (default off), with byte/Unicorn comparison of selected tables for a set of synthetic AEC states, and a fallback to the current proxy.

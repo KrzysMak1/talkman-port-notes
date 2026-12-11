@@ -1,0 +1,187 @@
+--- a/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
++++ b/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
+@@ -19,6 +19,7 @@
+ #include "front_face.h"
+ #include "aec_live.h"
+ #include "physical_timing.h"
++#include "gain_stats.h"
+ #include "../sensors/imx230_long_exposure/clark_sensor_abi.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsAEC",__VA_ARGS__)
+ #define EXPORT __attribute__((visibility("default")))
+@@ -35,6 +36,8 @@
+  struct talkman_front_face face;
+  struct talkman_face_geometry face_geometry;
+  unsigned face_submitted,face_calculated;
++ struct talkman_gain_stats_history gain_stats;
++ uint32_t gain_stats_last_dg;
+ };
+ static struct ae_state state[2];static uint64_t next_epoch;
+ struct fps_input {void *owner;uint32_t min,max;};static struct fps_input fps_inputs[4];
+@@ -48,7 +51,7 @@
+  if(s->owner&&s->active&&!s->manual&&!s->ev&&s->start==start&&s->limits.version==1&&s->limits.profile==profile){*generation=s->generation;status=0;}
+  pthread_mutex_unlock(&guard);return status;
+ }
+-static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;}
++static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;}
+ static int front_face_enabled(void){
+  char value[PROP_VALUE_MAX]={0};
+  __system_property_get("persist.camera.talkman.winfrontface",value);
+@@ -110,6 +113,48 @@
+  if(s->start==start&&s->manual!=manual){s->face=(struct talkman_front_face){0};s->manual=manual;s->epoch=++next_epoch;invalidate(s);pthread_cond_signal(&ready);}
+  pthread_mutex_unlock(&guard);
+ }
++static int gain_stats_enabled(unsigned profile){
++ if(profile)return 0;
++ char value[PROP_VALUE_MAX]={0};
++ __system_property_get("persist.camera.talkman.wingainstats",value);
++ if(value[0]!='1'||value[1])return 0;
++ void *h=dlopen("/vendor/lib/libmmcamera_mot_imx230_longexp.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
++ if(!h)return 0;
++ int (*active)(void)=dlsym(h,"talkman_sensor_wingainsplit_active_v1");
++ const int enabled=active&&active();
++ dlclose(h);
++ return enabled;
++}
++static int gain_stats_observe(uint32_t session,uint64_t start,uint64_t now,
++ struct talkman_isp_program_snapshot *isp){
++ void *h=dlopen("/vendor/lib/libtalkman_windows_gamma.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
++ if(!h)return 1;
++ int (*latest)(unsigned,uint32_t,uint64_t,uint64_t,struct talkman_isp_program_snapshot *)=
++    dlsym(h,"talkman_isp_program_latest_v1");
++ const int missing=!latest||latest(0,session|0xfu,start,now,isp);
++ dlclose(h);
++ return missing;
++}
++static void gain_stats_trace(uint32_t session,uint32_t frame,uint64_t now,uint32_t exposure,
++ const struct talkman_gain_snapshot *gain,const void *bg,const void *hist){
++ const uint32_t cols=get32(bg,0),rows=get32(bg,4);
++ if(!cols||!rows||(uint64_t)cols*rows>TALKMAN_BG_REGIONS)return;
++ uint64_t sum=0,count=0;
++ // Sum and count for channel zero in the normal BG prefix.
++ for(uint32_t i=0;i<cols*rows;++i){
++  sum+=get32(bg,36+4*i);
++  count+=get32(bg,36+4*(4*TALKMAN_BG_REGIONS+i));
++ }
++ uint32_t peak=0,bin=0;
++ for(uint32_t i=0;i<256;++i){
++  uint32_t n=get32(hist,4*i);
++  if(n>peak){peak=n;bin=i;}
++ }
++ LOG("WIN_GAIN_STATS_SAMPLE session=%08x frame=%u observedUs=%llu sensorProgramUs=%llu programExposureUs=%u requestedQ8=%u analogQ8=%u sensorDgQ8=%u bgCols=%u bgRows=%u bgSum0=%llu bgCount0=%llu bhistPeakBin0=%u bhistPeakCount0=%u physical_frame_bound=false",
++     session,frame,(unsigned long long)now,(unsigned long long)gain->monotonic_us,exposure,
++     gain->requested_q8,gain->analog_q8,gain->digital_q8,cols,rows,
++     (unsigned long long)sum,(unsigned long long)count,bin,peak);
++}
+ EXPORT void talkman_windows_aec_submit_v1(unsigned profile,uint64_t start,uint32_t frame,int wb_mode,
+  const struct talkman_exposure_program *program,const void *bg,const void *hist){
+  if(profile>1||!program||!bg||!hist||!frame||!talkman_windows_aec_mode_v1())return;
+@@ -117,15 +162,41 @@
+  const int use_face=profile==1&&front_face_enabled();
+  uint64_t now=now_us();struct talkman_aec_timing clock={0};uint32_t exposure=0;
+  if(talkman_aec_mode_v1(profile,start,now,&clock)||talkman_register_program_exposure(&clock,profile,start,now,program,&exposure))return;
++ const int compensate=gain_stats_enabled(profile);
++ char diag[PROP_VALUE_MAX]={0};
++ if(!profile)__system_property_get("persist.camera.talkman.wingainstatsdiag",diag);
+  pthread_mutex_lock(&guard);struct ae_state *s=state+profile;
+  if(!s->active||s->manual||s->start!=start||!s->owner||!s->limits.version||
+     s->limits.line_length!=clock.line_length||s->limits.vt_clock!=clock.vt_clock||s->limits.nominal_fll!=clock.frame_length||
+     (s->last_frame&&(int32_t)(frame-s->last_frame)<=0)){pthread_mutex_unlock(&guard);return;}
++ uint32_t digital_q8=program->gain.digital_q8;
++ if(diag[0]=='1'&&!diag[1])gain_stats_trace(s->session,frame,now,exposure,&program->gain,bg,hist);
++ if(compensate){
++  struct talkman_isp_program_snapshot isp={0};
++  const int missing=gain_stats_observe(s->session,start,now,&isp);
++  digital_q8=talkman_gain_stats_update(&s->gain_stats,frame,&program->gain,missing?NULL:&isp);
++  if((diag[0]=='1'&&!diag[1])||digital_q8!=s->gain_stats_last_dg||frame%30==0)
++   LOG("WIN_GAIN_STATS session=%08x frame=%u requestedQ8=%u analogQ8=%u sensorDgQ8=%u ispBits=%08x ispGen=%u ispSeq=%u submitUs=%llu digitalQ8=%u status=%s physical_frame_bound=false",
++       s->session,frame,program->gain.requested_q8,program->gain.analog_q8,program->gain.digital_q8,
++       isp.effective_bits,isp.generation,isp.sequence,(unsigned long long)isp.last_submit_us,digital_q8,
++       digital_q8?"accepted":missing?"isp-unavailable":"unsettled");
++  s->gain_stats_last_dg=digital_q8;
++  if(!digital_q8){
++   /* Skip the mixed-domain frame. The existing result age limit
++    * and AE lock policy determine whether the last result is reusable. */
++   s->last_frame=frame;
++   pthread_mutex_unlock(&guard);
++   return;
++  }
++ }else if(s->gain_stats.frame){
++  s->gain_stats=(struct talkman_gain_stats_history){0};
++  s->gain_stats_last_dg=0;
++ }
+  struct talkman_aec_request *q=&s->queued;memset(q,0,sizeof(*q));
+  q->magic=TALKMAN_AEC_MAGIC;q->version=1;q->sequence=++s->sequence;q->profile=profile;q->session=s->session;q->generation=s->generation;
+  q->epoch=s->epoch;q->start_us=start;q->queued_us=now;q->limits=s->limits;q->ev_sixths=s->ev;q->locked=s->locked;q->program=*program;
+  q->statistics=(struct talkman_awb_request){.magic=TALKMAN_AWB_MAGIC,.version=2,.sequence=q->sequence,.frame=frame,
+-  .exposure_us=exposure,.analog_q8=program->gain.analog_q8,.digital_q8=program->gain.digital_q8,
++  .exposure_us=exposure,.analog_q8=program->gain.analog_q8,.digital_q8=digital_q8,
+   .preview_control=1,.gain_cap_q8=256,.windows_mode=wb_mode>=0?(uint32_t)wb_mode:0};
+  memcpy(&q->statistics.grid,bg,sizeof(q->statistics.grid));for(unsigned c=0;c<4;++c)memcpy(q->statistics.histogram[c],(const uint8_t *)hist+c*0x4000,1024);
+  uint16_t edges[4]={0};
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -76,6 +76,11 @@
+ {
+     return __atomic_load_n(&last_sensor_gain_q8,__ATOMIC_ACQUIRE);
+ }
++/* Select the live calculator, including the latched property value. */
++__attribute__((visibility("default"))) int talkman_sensor_wingainsplit_active_v1(void)
++{
++    return windows_gain_split;
++}
+ static int calculate_split_gain(float requested, uint32_t lines, struct ducati_exposure *out)
+ {
+     int result = original_calculate(requested, lines, out);
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_aec/gain_stats.h
+@@ -0,0 +1,50 @@
++#ifndef TALKMAN_GAIN_STATS_H
++#define TALKMAN_GAIN_STATS_H
++
++#include <stdint.h>
++#include <string.h>
++#include "../sensors/imx230_long_exposure/gain_snapshot.h"
++#include "../windows_gamma/isp_program_snapshot.h"
++
++struct talkman_gain_stats_history {
++    uint64_t submit_us;
++    uint32_t generation, frame, effective_bits, analog_q8;
++    unsigned consecutive;
++};
++
++/* WinCore 0x53906a/74 passes (sensor DG * pre-stats ISP DG) >> 8 to
++ * NIPS. Keep the submitted grid and histogram in their measured domain.
++ * The Clark observer is queue-only. Three consecutive statistics events
++ * with the same PROGRAM are a lab settling filter, not an applied-frame tag. */
++static inline uint32_t talkman_gain_stats_update(struct talkman_gain_stats_history *history,
++    uint32_t frame, const struct talkman_gain_snapshot *gain,
++    const struct talkman_isp_program_snapshot *isp)
++{
++    if (!isp || !isp->generation || !isp->last_submit_us || !frame ||
++        gain->version != 1 || gain->analog_q8 < 256 || gain->analog_q8 > 2048 ||
++        gain->digital_q8 != 256 || isp->residual_bits != 0x3f800000u ||
++        isp->requested_bits != isp->effective_bits) {
++        *history = (struct talkman_gain_stats_history){0};
++        return 0;
++    }
++    float isp_gain;
++    memcpy(&isp_gain, &isp->effective_bits, sizeof(isp_gain));
++    if (!(isp_gain >= 1.f && isp_gain <= 16.f) ||
++        (double)gain->analog_q8 * isp_gain < (double)gain->requested_q8 - 1.5 ||
++        (double)gain->analog_q8 * isp_gain > (double)gain->requested_q8 + 1.5) {
++        *history = (struct talkman_gain_stats_history){0};
++        return 0;
++    }
++    const int continuous = frame - history->frame == 1u &&
++        history->generation == isp->generation && history->submit_us == isp->last_submit_us &&
++        history->effective_bits == isp->effective_bits && history->analog_q8 == gain->analog_q8;
++    const unsigned consecutive = continuous ? history->consecutive : 0;
++    *history = (struct talkman_gain_stats_history){
++        .submit_us=isp->last_submit_us, .generation=isp->generation, .frame=frame,
++        .effective_bits=isp->effective_bits, .analog_q8=gain->analog_q8,
++        .consecutive=consecutive < 3 ? consecutive+1 : 3
++    };
++    return history->consecutive == 3 ? (uint32_t)(isp_gain * 256.f + .5f) : 0;
++}
++
++#endif

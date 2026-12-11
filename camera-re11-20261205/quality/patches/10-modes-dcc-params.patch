@@ -1,0 +1,47 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+@@ -1,3 +1,7 @@
++/* Clark picker adapter. The DCC candidate is a policy hint from re10.
++ * Log Clark timing from the selected descriptor. Windows FLL requires
++ * the matched module DCC and the sensor's read-back SMIA++ limits.
++ */
+ #include <android/log.h>
+ #include <cutils/properties.h>
+ #include <string.h>
+@@ -53,22 +57,6 @@
+             word(table, 0x0340) == mode->frame_length;
+ }
+ 
+-static unsigned model_fll(unsigned dcc, unsigned fps100)
+-{
+-    /* Local DCC window height after binning and VT PLL at four lanes.
+-     * Blank/min are lab assumptions in this shadow calculation. */
+-    unsigned active;
+-    unsigned vt;
+-    switch (dcc) {
+-    case 1: case 3: active = 3744; vt = 476160000; break;
+-    case 2: active = 3008; vt = 476160000; break;
+-    case 10: case 11: case 13: active = 1504; vt = 595200000; break;
+-    case 12: active = 1872; vt = 595200000; break;
+-    default: return 0;
+-    }
+-    return win_fll(vt, 6024, active, fps100, 86, 234);
+-}
+-
+ static int pick_with_windows_policy(void *context, unsigned *index)
+ {
+     const int rc = native_pick(context, index);
+@@ -106,11 +94,11 @@
+     __android_log_print(ANDROID_LOG_INFO, TAG,
+             "WINMODES_PICK req=%ux%u mask=0x%x hfr=%u fps100=%u role=%u"
+             " native=%u chosen=%u clark=%ux%u bin=%u ll=%u descriptor_fll=%u"
+-            " vt=%u op=%u dcc_model=%u fll_model=%u",
++            " vt=%u op=%u dcc_hint=%u",
+             width, height, mask, hfr, fps100, (unsigned)role, native, *index,
+             actual->width, actual->height, actual->binning, actual->line_length,
+             actual->frame_length, actual->vt_clock, actual->output_clock,
+-            dcc, model_fll(dcc, fps100));
++            dcc);
+     return rc;
+ }
+ 

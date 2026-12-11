@@ -1,0 +1,454 @@
+--- a/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
++++ b/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
+@@ -2,6 +2,7 @@
+  * writes remain with the existing sensor/ISP pipeline. No math wait on MCT. */
+ #define _GNU_SOURCE
+ #include <stdint.h>
++#include "tone_diag_gate.h"
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -273,6 +274,10 @@
+  if(locked&&s->applied)r=&s->held;
+  unsigned fallback=selected!=2?1:!s->active?2:s->manual?3:flash?4:!r?5:0;
+  if(fallback!=s->fallback){s->fallback=fallback;if(selected==2)LOG("ORIGINAL_AEC_ROUTE profile=%u route=%s reason=%u",profile,fallback?"native":"original",fallback);}
++ if(tone_diag_enabled())
++  LOG("WIN_TONE_SOF profile=%u session=%08x epoch=%llu generation=%u aecSof=%u statsFrame=%u statsUs=%llu sofObserveUs=%llu route=%u lock=%d",
++      profile,s->session,(unsigned long long)s->epoch,s->generation,get32(out,0x8c),r?r->frame:0,
++      (unsigned long long)(r==&s->result?s->received:0),(unsigned long long)now,fallback,locked);
+  if(fallback){pthread_mutex_unlock(&guard);return;}
+  uint16_t ag;memcpy(&ag,r->original_AE+0x12,2);uint32_t dg=get32(r->original_AE,0x1c),us=get32(r->original_AE,0);
+  uint32_t lines=((uint64_t)us*vt+(uint64_t)ll*500000u)/((uint64_t)ll*1000000u);
+--- a/android-19/device/msft/talkman/camera/windows_aec/original_aec_engine.h
++++ b/android-19/device/msft/talkman/camera/windows_aec/original_aec_engine.h
+@@ -5,6 +5,7 @@
+ #include <time.h>
+ #include <sys/system_properties.h>
+ #include "physical_timing.h"
++#include "original_tone_shadow.h"
+ /* Run the unchanged ordinary BG/BHIST Windows frame dispatcher. Each client
+  * owns its actual original objects; no camera/device entry point is called. */
+ struct original_aec_engine {
+@@ -13,6 +14,7 @@
+  struct talkman_aec_limits limits;
+  uint32_t factory_iso,configured;
+  unsigned face_active;
++ struct tone_shadow *tone_shadow;
+  /* Windows Nips3A bracketing (CNips3A::Run3A tail): frame info object, applied
+   * TMultiframeMode (1 = OFF as after the original constructor). */
+  uintptr_t frameinfo;uint32_t bracket_mode,bracket_frames;uint8_t *bracket_tuning;
+@@ -22,6 +24,7 @@
+ static uint16_t ae_u16(uintptr_t p,unsigned o){uint16_t v;memcpy(&v,(void *)(p+o),2);return v;}
+ static void ae_w8(uintptr_t p,unsigned o,uint8_t v){memcpy((void *)(p+o),&v,1);}
+ static void original_aec_release(struct original_aec_engine *e){
++ free(e->tone_shadow);e->tone_shadow=NULL;
+  /* Verified scalar deleting destructors, flags0: destroy inner allocations
+   * without freeing the outer pool object. Never infer a vtable ABI at runtime. */
+  if(e->aec){FN(f3,0x488778)(e->aec,0,0);pool_free((void *)e->aec);}
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_aec/original_tone_shadow.h
+@@ -0,0 +1,93 @@
++#ifndef TALKMAN_ORIGINAL_TONE_SHADOW_H
++#define TALKMAN_ORIGINAL_TONE_SHADOW_H
++
++#include <android/log.h>
++#include "tone_diag_gate.h"
++#include "tone_shadow.h"
++#include "tone_axis.h"
++
++#define TONE_LOG(...) __android_log_print(ANDROID_LOG_INFO, "TalkmanWinTone", __VA_ARGS__)
++
++struct tone_bg_channel {
++    const uint32_t *sum, *count;
++    uint32_t reserved[2];
++};
++struct tone_bg_descriptor {
++    uint32_t cols, rows, width, height;
++    uint32_t reserved[5];
++    struct tone_bg_channel channel[4];
++};
++_Static_assert(__builtin_offsetof(struct tone_bg_descriptor, channel[3].count) == 0x58,
++    "WinCore BG descriptor ARM32");
++
++typedef float (__attribute__((pcs("aapcs-vfp"))) *tone_lux_fn)(void *);
++typedef int (*tone_bg_fn)(uint32_t *, uint32_t *, const struct tone_bg_descriptor *, unsigned);
++
++static void original_tone_shadow_frame(struct tone_shadow **slot,
++    const struct talkman_aec_request *q, const struct talkman_aec_reply *reply)
++{
++    struct tone_shadow *s = *slot;
++    if (!tone_diag_enabled() || q->locked || q->ev_sixths || reply->status ||
++        q->version != TALKMAN_AEC_VERSION || !q->session ||
++        q->program.version != 2 || !q->program.coarse_lines || q->program.integration_shift ||
++        q->statistics.grid.h != 64 || q->statistics.grid.v != 48) {
++        if (s)
++            s->frame = 0;
++        return;
++    }
++    if (!s) {
++        s = calloc(1, sizeof(*s));
++        if (!s)
++            return;
++        *slot = s;
++    }
++
++    /* original_awb_statistics has already validated the channel arrays and
++     * dimensions. Clark stores R/B/Gr/Gb. Windows slots are R/Gr/B/Gb. */
++    const struct talkman_awb_grid *g = &q->statistics.grid;
++    const struct tone_bg_descriptor bg = {
++        .cols = g->h, .rows = g->v, .width = g->region_w, .height = g->region_h,
++        .channel = {{g->sum[0], g->count[0], {0}}, {g->sum[2], g->count[2], {0}},
++                    {g->sum[1], g->count[1], {0}}, {g->sum[3], g->count[3], {0}}},
++    };
++    if (!FN(tone_bg_fn, 0x63c9e8)(s->qc + TONE_LUMA / 4, s->qc + TONE_CLIPPED / 4, &bg, TONE_N)) {
++        s->frame = 0;
++        return;
++    }
++
++    const uint32_t frame = q->statistics.frame;
++    const uint32_t gain = tone_combined_gain(q->statistics.analog_q8, q->statistics.digital_q8);
++    const struct tone_row_match match = tone_match_row(tone_axis,
++        sizeof(tone_axis) / sizeof(tone_axis[0]), gain, q->program.coarse_lines);
++    tone_shadow_begin(s, q);
++    const uint32_t previous = tone_get(s, TONE_ROW);
++    ((uint8_t *)s->qc)[TONE_TARGET] = 50;
++    tone_put(s, TONE_FRAME, frame);
++    tone_put(s, TONE_REGIONS, TONE_N);
++    tone_put(s, TONE_ROW, match.index);
++    tone_put(s, TONE_PREVIOUS_ROW, previous);
++    const uint32_t history = tone_get(s, TONE_HISTORY_HEAD);
++    tone_put(s, TONE_HISTORY_HEAD, 0);
++    const float now = FN(tone_lux_fn, 0x64054c)(s->qc);
++    tone_put(s, TONE_HISTORY_HEAD, history);
++    /* Observed PROGRAMs are recorded against stats events for comparison.
++     * These timestamps are hypotheses about the WinCore writer domain. */
++    tone_put(s, TONE_HISTORY_DELAY, TONE_DELAY);
++    uint32_t base = match.index;
++    const uint32_t stamp = tone_shadow_lookup(s, frame, &base);
++    const float delayed = FN(tone_lux_fn, 0x64054c)(s->qc);
++    FN(f1, 0x6447f4)((uintptr_t)s->qc);
++    TONE_LOG("WIN_TONE_SHADOW profile=%u session=%08x epoch=%llu generation=%u statsFrame=%u statsUs=%llu"
++             " programUs=%llu clock=%u/%u/%u exposureUs=%u lines=%u FLL=%u gainQ8=%u AG=%u sensorDG=%u statsDG=%u"
++             " row=%u donorGain=%u donorLines=%u exactPairs=%u productTies=%u productError=%llu"
++             " delayFrame=%u delayRow=%u mean=%u yFNV=%08x indexNow=%d indexLag3=%d physical_frame_bound=false",
++        q->profile, q->session, (unsigned long long)q->epoch, q->generation, frame,
++        (unsigned long long)q->queued_us, (unsigned long long)q->program.gain.monotonic_us,
++        q->limits.line_length, q->limits.vt_clock, q->limits.nominal_fll,
++        q->statistics.exposure_us, q->program.coarse_lines, q->program.frame_length, gain,
++        q->statistics.analog_q8, q->program.gain.digital_q8, q->statistics.digital_q8,
++        match.index, tone_axis[match.index].gain_q8, tone_axis[match.index].lines,
++        match.exact_pairs, match.product_ties, (unsigned long long)match.error, stamp, base,
++        tone_get(s, 0x10), fnv(s->qc + TONE_LUMA / 4, TONE_N * 4), (int)now, (int)delayed);
++}
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_aec/tone_axis.h
+@@ -0,0 +1,105 @@
++/* Generated locally by toneidx2/tools/extract_axis.py. */
++#ifndef TALKMAN_WINDOWS_TONE_AXIS_H
++#define TALKMAN_WINDOWS_TONE_AXIS_H
++static const struct tone_row tone_axis[] = {
++    {256, 1}, {264, 1}, {272, 1}, {280, 1},
++    {288, 1}, {297, 1}, {306, 1}, {315, 1},
++    {324, 1}, {334, 1}, {344, 1}, {354, 1},
++    {365, 1}, {376, 1}, {387, 1}, {399, 1},
++    {411, 1}, {423, 1}, {436, 1}, {449, 1},
++    {462, 1}, {476, 1}, {490, 1}, {505, 1},
++    {260, 2}, {268, 2}, {276, 2}, {284, 2},
++    {293, 2}, {302, 2}, {311, 2}, {320, 2},
++    {330, 2}, {340, 2}, {350, 2}, {361, 2},
++    {372, 2}, {383, 2}, {263, 3}, {271, 3},
++    {279, 3}, {287, 3}, {296, 3}, {305, 3},
++    {314, 3}, {323, 3}, {333, 3}, {257, 4},
++    {265, 4}, {273, 4}, {281, 4}, {289, 4},
++    {298, 4}, {307, 4}, {316, 4}, {260, 5},
++    {268, 5}, {276, 5}, {284, 5}, {293, 5},
++    {302, 5}, {259, 6}, {267, 6}, {275, 6},
++    {283, 6}, {291, 6}, {257, 7}, {265, 7},
++    {273, 7}, {281, 7}, {289, 7}, {260, 8},
++    {268, 8}, {276, 8}, {284, 8}, {260, 9},
++    {268, 9}, {276, 9}, {284, 9}, {263, 10},
++    {271, 10}, {279, 10}, {261, 11}, {269, 11},
++    {277, 11}, {262, 12}, {270, 12}, {257, 13},
++    {265, 13}, {273, 13}, {261, 14}, {269, 14},
++    {259, 15}, {267, 15}, {258, 16}, {266, 16},
++    {258, 17}, {266, 17}, {259, 18}, {267, 18},
++    {261, 19}, {269, 19}, {263, 20}, {258, 21},
++    {266, 21}, {262, 22}, {258, 23}, {266, 23},
++    {263, 24}, {260, 25}, {258, 26}, {266, 26},
++    {264, 27}, {262, 28}, {261, 29}, {260, 30},
++    {259, 31}, {258, 32}, {258, 33}, {258, 34},
++    {258, 35}, {258, 36}, {259, 37}, {260, 38},
++    {261, 39}, {262, 40}, {257, 42}, {259, 43},
++    {261, 44}, {257, 46}, {259, 47}, {261, 48},
++    {258, 50}, {261, 51}, {259, 53}, {257, 55},
++    {260, 56}, {259, 58}, {258, 60}, {257, 62},
++    {256, 64}, {260, 65}, {260, 67}, {256, 70},
++    {256, 72}, {257, 74}, {258, 76}, {259, 78},
++    {257, 81}, {258, 83}, {256, 86}, {258, 88},
++    {257, 91}, {256, 94}, {258, 96}, {258, 99},
++    {258, 102}, {258, 105}, {258, 108}, {256, 112},
++    {257, 115}, {258, 118}, {257, 122}, {256, 126},
++    {258, 129}, {258, 133}, {256, 138}, {256, 142},
++    {256, 146}, {257, 150}, {256, 155}, {257, 159},
++    {257, 164}, {257, 169}, {257, 174}, {257, 179},
++    {256, 185}, {257, 190}, {257, 196}, {257, 202},
++    {257, 208}, {256, 215}, {257, 221}, {257, 228},
++    {257, 235}, {257, 242}, {256, 250}, {256, 257},
++    {257, 264}, {257, 272}, {256, 281}, {256, 289},
++    {257, 297}, {256, 307}, {256, 316}, {256, 325},
++    {257, 334}, {256, 345}, {256, 355}, {256, 365},
++    {257, 375}, {257, 387}, {256, 400}, {256, 412},
++    {256, 424}, {256, 436}, {256, 449}, {256, 462},
++    {256, 475}, {256, 489}, {256, 503}, {256, 518},
++    {256, 533}, {256, 548}, {256, 564}, {256, 580},
++    {256, 597}, {256, 614}, {256, 632}, {256, 650},
++    {256, 669}, {256, 689}, {256, 709}, {256, 730},
++    {256, 751}, {256, 773}, {256, 796}, {256, 819},
++    {256, 843}, {256, 868}, {256, 894}, {256, 920},
++    {256, 947}, {256, 975}, {256, 1004}, {256, 1034},
++    {256, 1065}, {256, 1096}, {256, 1128}, {256, 1161},
++    {256, 1195}, {256, 1230}, {256, 1266}, {256, 1303},
++    {256, 1342}, {256, 1382}, {256, 1423}, {256, 1465},
++    {256, 1508}, {256, 1553}, {256, 1599}, {256, 1646},
++    {256, 1695}, {256, 1745}, {256, 1797}, {256, 1850},
++    {256, 1905}, {256, 1962}, {256, 2020}, {256, 2080},
++    {259, 2116}, {267, 2116}, {275, 2116}, {283, 2116},
++    {291, 2116}, {300, 2116}, {309, 2116}, {318, 2116},
++    {328, 2116}, {338, 2116}, {348, 2116}, {358, 2116},
++    {369, 2116}, {380, 2116}, {391, 2116}, {403, 2116},
++    {415, 2116}, {427, 2116}, {440, 2116}, {453, 2116},
++    {467, 2116}, {481, 2116}, {495, 2116}, {510, 2116},
++    {525, 2116}, {541, 2116}, {557, 2116}, {574, 2116},
++    {591, 2116}, {609, 2116}, {627, 2116}, {646, 2116},
++    {665, 2116}, {685, 2116}, {706, 2116}, {727, 2116},
++    {749, 2116}, {771, 2116}, {794, 2116}, {818, 2116},
++    {843, 2116}, {868, 2116}, {894, 2116}, {921, 2116},
++    {949, 2116}, {977, 2116}, {1006, 2116}, {1024, 2116},
++    {1055, 2116}, {1087, 2116}, {1120, 2116}, {1154, 2116},
++    {1189, 2116}, {1225, 2116}, {1262, 2116}, {1300, 2116},
++    {1339, 2116}, {1379, 2116}, {1420, 2116}, {1463, 2116},
++    {1507, 2116}, {1552, 2116}, {1599, 2116}, {1647, 2116},
++    {1696, 2116}, {1747, 2116}, {1799, 2116}, {1853, 2116},
++    {1909, 2116}, {1966, 2116}, {2025, 2116}, {2086, 2116},
++    {2149, 2116}, {2213, 2116}, {2279, 2116}, {2347, 2116},
++    {2417, 2116}, {2490, 2116}, {2565, 2116}, {2642, 2116},
++    {2721, 2116}, {2803, 2116}, {2887, 2116}, {2974, 2116},
++    {3063, 2116}, {3155, 2116}, {3250, 2116}, {3348, 2116},
++    {3448, 2116}, {3551, 2116}, {3658, 2116}, {3768, 2116},
++    {3881, 2116}, {3997, 2116}, {4117, 2116}, {4241, 2116},
++    {4368, 2116}, {4499, 2116}, {4634, 2116}, {4773, 2116},
++    {4916, 2116}, {5063, 2116}, {5215, 2116}, {5371, 2116},
++    {5532, 2116}, {5698, 2116}, {5869, 2116}, {6045, 2116},
++    {6226, 2116}, {6413, 2116}, {6605, 2116}, {6803, 2116},
++    {7007, 2116}, {7217, 2116}, {7434, 2116}, {7657, 2116},
++    {7887, 2116}, {8124, 2116}, {8368, 2116}, {8619, 2116},
++    {8878, 2116}, {9144, 2116}, {9418, 2116}, {9701, 2116},
++    {9992, 2116}, {10292, 2116}, {10601, 2116}, {10919, 2116},
++    {11247, 2116}, {11584, 2116}, {11932, 2116}, {12290, 2116},
++    {12659, 2116}, {12800, 2116},
++};
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_aec/tone_diag_gate.h
+@@ -0,0 +1,14 @@
++#ifndef TALKMAN_TONE_DIAG_GATE_H
++#define TALKMAN_TONE_DIAG_GATE_H
++
++#include <sys/system_properties.h>
++
++static inline int tone_diag_enabled(void)
++{
++    char value[PROP_VALUE_MAX];
++    return __system_property_get("persist.camera.talkman.wintoneidx", value) == 1 &&
++        value[0] == '1' &&
++        __system_property_get("persist.camera.talkman.wintoneidxdiag", value) == 1 &&
++        value[0] == '1';
++}
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_aec/tone_shadow.h
+@@ -0,0 +1,106 @@
++#ifndef TALKMAN_TONE_SHADOW_H
++#define TALKMAN_TONE_SHADOW_H
++
++#include <string.h>
++#include "aec_protocol.h"
++
++enum {
++    TONE_HISTORY_START = 0x18,
++    TONE_HISTORY_HEAD = 0xb8,
++    TONE_HISTORY_DELAY = 0xbc,
++    TONE_ROW = 0x7a4,
++    TONE_PREVIOUS_ROW = 0x80bc,
++    TONE_LUMA = 0x8144,
++    TONE_CLIPPED = 0x8544,
++    TONE_FRAME = 0x8998,
++    TONE_REGIONS = 0x8e48,
++    TONE_TARGET = 0x745,
++    TONE_N = 256,
++    TONE_DELAY = 3,
++};
++
++struct tone_row {
++    uint32_t gain_q8, lines;
++};
++
++struct tone_row_match {
++    uint32_t index, exact_pairs, product_ties;
++    uint64_t error;
++};
++
++/* Diagnostic projection onto the donor table in line units. The live
++ * WinCore FPS policy and the stats-to-applied-program mapping are unknown. */
++static inline struct tone_row_match tone_match_row(const struct tone_row *rows,
++    uint32_t count, uint32_t gain, uint32_t lines)
++{
++    struct tone_row_match match = {.error = UINT64_MAX};
++    const uint64_t product = (uint64_t)gain * lines;
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint64_t candidate = (uint64_t)rows[i].gain_q8 * rows[i].lines;
++        const uint64_t error = candidate > product ? candidate - product : product - candidate;
++        const int exact = rows[i].gain_q8 == gain && rows[i].lines == lines;
++        if (error < match.error) {
++            match.error = error;
++            match.index = i;
++            match.product_ties = 0;
++        }
++        if (error == match.error)
++            ++match.product_ties;
++        if (exact && match.exact_pairs++ == 0)
++            match.index = i;
++    }
++    return match;
++}
++
++static inline uint32_t tone_combined_gain(uint32_t analog, uint32_t digital)
++{
++    return (uint32_t)((uint64_t)analog * digital >> 8);
++}
++
++struct tone_shadow {
++    _Alignas(8) uint32_t qc[0x9000 / 4];
++    uint64_t epoch;
++    uint32_t generation, session, frame;
++};
++
++static inline uint32_t tone_get(const struct tone_shadow *s, unsigned offset)
++{
++    return s->qc[offset / 4];
++}
++
++static inline void tone_put(struct tone_shadow *s, unsigned offset, uint32_t value)
++{
++    s->qc[offset / 4] = value;
++}
++
++static inline void tone_shadow_begin(struct tone_shadow *s, const struct talkman_aec_request *q)
++{
++    const uint32_t frame = q->statistics.frame;
++    if (s->epoch != q->epoch || s->generation != q->generation || s->session != q->session ||
++        !s->frame || frame <= s->frame || frame - s->frame != 1) {
++        tone_put(s, TONE_HISTORY_HEAD, 0);
++        tone_put(s, TONE_ROW, 0);
++    }
++    s->epoch = q->epoch;
++    s->generation = q->generation;
++    s->session = q->session;
++    s->frame = frame;
++}
++
++static inline uint32_t tone_shadow_lookup(const struct tone_shadow *s, uint32_t frame,
++    uint32_t *base)
++{
++    const uint32_t header = tone_get(s, TONE_HISTORY_HEAD);
++    unsigned slot = header & 0xffu;
++    for (unsigned i = 0; i < header >> 16; ++i) {
++        slot = (slot + 9) % 10;
++        const unsigned offset = TONE_HISTORY_START + 16 * slot;
++        const uint32_t stamp = tone_get(s, offset);
++        if (stamp <= frame - TONE_DELAY) {
++            *base = tone_get(s, offset + 4);
++            return stamp;
++        }
++    }
++    return 0;
++}
++#endif
+--- a/android-19/device/msft/talkman/camera/windows_awb/Android.mk
++++ b/android-19/device/msft/talkman/camera/windows_awb/Android.mk
+@@ -13,5 +13,6 @@
+ LOCAL_VENDOR_MODULE := true
+ LOCAL_MULTILIB := 32
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror
++LOCAL_SHARED_LIBRARIES := liblog
+ LOCAL_INIT_RC := talkman-stock-awb.rc
+ include $(BUILD_EXECUTABLE)
+--- a/android-19/device/msft/talkman/camera/windows_awb/original_awb_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_awb/original_awb_worker.c
+@@ -87,6 +87,7 @@
+     if(c->protocol&&c->protocol!=2){close_math_client(c);continue;}c->protocol=2;
+     struct talkman_aec_reply r={.magic=q->ae.magic,.sequence=q->ae.sequence,.frame=q->ae.statistics.frame,.profile=q->ae.profile,.generation=q->ae.generation,.epoch=q->ae.epoch};r.status=original_aec_frame(&c->ae,&q->ae,&r);
+     if(send(c->fd,&r,sizeof(r),MSG_NOSIGNAL)!=sizeof(r))close_math_client(c);
++    else original_tone_shadow_frame(&c->ae.tone_shadow,&q->ae,&r);
+    }else close_math_client(c);
+   }
+   if(pollers[0].revents&POLLIN){
+--- a/android-19/device/msft/talkman/camera/windows_awb/windows_awb_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_awb/windows_awb_bridge.c
+@@ -24,6 +24,7 @@
+ #include "../sensors/imx230_long_exposure/gain_snapshot.h"
+ #include "../sensor_ack/confirmed_program.h"
+ #include "../windows_aec/physical_timing.h"
++#include "../windows_aec/tone_diag_gate.h"
+ #ifndef TALKMAN_AWB_SOCKET_REAR
+ #define TALKMAN_AWB_SOCKET_REAR "/data/vendor/camera/windows-awb-rear.sock"
+ #endif
+@@ -175,7 +176,8 @@
+ /* Only a current-session, exact-byte completed write may supply original
+  * AE/WB inputs. The bounded producer history handles queued sensor updates.
+  * Missing binding retains the native pipeline; no fabricated ACK/frame tag. */
+-static int snapshot(int front,uint64_t start,uint64_t now,struct talkman_gain_snapshot *out,struct talkman_exposure_program *program){
++static int snapshot(int front,uint64_t start,uint64_t now,struct talkman_gain_snapshot *out,
++ struct talkman_exposure_program *program,uint32_t stats_frame,uint32_t session){
+  memset(out,0,sizeof(*out));memset(program,0,sizeof(*program));if(front<0||front>1||!start||now<start)return 1;
+  void *observer=dlopen("/vendor/lib/libtalkman_sensor_ack.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);if(!observer)return 1;
+  int(*get_ack)(unsigned,uint64_t,uint64_t,struct talkman_sensor_ack_registers *)=dlsym(observer,"talkman_sensor_ack_registers_v2");
+@@ -188,6 +190,10 @@
+   if(!talkman_program_confirmed(front,start,now,&candidate,&ack)){*program=candidate.program;*out=program->gain;status=0;break;}
+  }
+  dlclose(h);
++ if(!status&&stats_frame&&tone_diag_enabled())
++  LOG("WIN_TONE_STATS_JOIN profile=%d session=%08x statsFrame=%u observedUs=%llu programUs=%llu ackGen=%u ackSeq=%u ackUs=%llu regsFNV=%08x physical_frame_bound=false",
++      front,session,stats_frame,(unsigned long long)now,(unsigned long long)out->monotonic_us,
++      ack.ack.generation,ack.ack.sequence,(unsigned long long)ack.ack.monotonic_us,ack.ack.register_fnv);
+  if(!status){
+   static unsigned reports[2];static uint32_t generations[2];if(generations[front]!=ack.ack.generation){generations[front]=ack.ack.generation;reports[front]=0;}char value[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.ackdiag",value);
+   if(!strcmp(value,"1")&&reports[front]++<24)LOG("EXACT_SENSOR_PROGRAM profile=%d generation=%u sequence=%u regs=%u history=%u programUs=%llu kernelWriteUs=%llu source=full-register-byte-match applied_frame=false",front,ack.ack.generation,ack.ack.sequence,ack.ack.register_count,index,(unsigned long long)out->monotonic_us,(unsigned long long)ack.ack.monotonic_us);
+@@ -209,7 +215,7 @@
+  uint32_t gamma_generation=0;int want_gamma=gamma_enabled()&&ae_gamma&&s->profile>=0&&!ae_gamma(s->profile,s->start,&gamma_generation);
+  if(s->profile<0||!s->active||s->flash||((wb<0||s->locked)&&!want_gamma))return 1;
+  struct talkman_gain_snapshot gain;struct talkman_exposure_program program;
+- if(snapshot(s->profile,s->start,now,&gain,&program)||gain.version!=1||gain.reserved||!gain.lines||gain.monotonic_us<s->start||gain.monotonic_us>now)return 2;
++ if(snapshot(s->profile,s->start,now,&gain,&program,0,0)||gain.version!=1||gain.reserved||!gain.lines||gain.monotonic_us<s->start||gain.monotonic_us>now)return 2;
+  uint32_t exposure_us=0;
+  if(!s->ae_manual){
+   if(!s->aec_time||now<s->aec_time||now-s->aec_time>250000u)return 1;
+@@ -501,7 +507,7 @@
+      if(ae_selected&&ae_submit&&s->active&&s->profile>=0&&!s->ae_manual&&!s->flash){
+       const void *bg=(const void *)(uintptr_t)word(header,0xa0),*hist=(const void *)(uintptr_t)word(header,0xdc);
+       struct talkman_gain_snapshot gain;struct talkman_exposure_program program;
+-      if(bg&&hist&&!word(bg,0x3cc24)&&!snapshot(s->profile,s->start,now_us(),&gain,&program)&&program.version==2)
++      if(bg&&hist&&!word(bg,0x3cc24)&&!snapshot(s->profile,s->start,now_us(),&gain,&program,word(header,8),s->session)&&program.version==2)
+        ae_submit(s->profile,s->start,word(header,8),selected_windows_mode(s),&program,bg,hist);
+      }
+      int status=selected?enqueue(s,header,now_us()):0;if(status&&s->unavailable++<3)LOG("ORIGINAL_AWB_INPUT_UNAVAILABLE profile=%d reason=%d",s->profile,status);
+@@ -514,7 +520,7 @@
+     else if(s->result_time&&now>=s->result_time&&now-s->result_time<=(s->result_valid_us?s->result_valid_us:250000u)){
+      int compatible=1;
+      if(s->ae_manual&&s->result_program.version==2){struct talkman_gain_snapshot gain;struct talkman_exposure_program p;
+-      compatible=!snapshot(s->profile,s->start,now,&gain,&p)&&talkman_register_program_matches(&s->result_program,&p,s->start,now);
++      compatible=!snapshot(s->profile,s->start,now,&gain,&p,0,0)&&talkman_register_program_matches(&s->result_program,&p,s->start,now);
+      }
+      if(compatible)r=&s->result;
+     }

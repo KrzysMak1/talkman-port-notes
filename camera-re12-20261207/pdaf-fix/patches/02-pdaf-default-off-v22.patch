@@ -1,0 +1,77 @@
+--- a/android-19/device/msft/talkman/system.prop
++++ b/android-19/device/msft/talkman/system.prop
+@@ -237,14 +237,16 @@
+ persist.camera.talkman.winois=1
+ persist.camera.talkman.ois=1
+ persist.camera.talkman.winflash=1
+-persist.camera.talkman.pdaf=1
+-persist.camera.talkman.pdafprobe=1
+-persist.camera.talkman.pdafbottom=1
+-persist.camera.talkman.pdafmotor=1
++# PDAF stays off until the RDI motor A/B is confirmed on the phone.
++persist.camera.talkman.pdaf=0
++persist.camera.talkman.pdafrdi=0
++persist.camera.talkman.pdafprobe=0
++persist.camera.talkman.pdafbottom=0
++persist.camera.talkman.pdafmotor=0
+ persist.camera.talkman.sensortemp=1
+ persist.camera.talkman.wineis=1
+ persist.camera.talkman.winfrontface=1
+-persist.camera.pdaf.enable=1
++persist.camera.pdaf.enable=0
+ persist.debug.lumia.af_wait=1
+ persist.debug.lumia.flash_guard=1
+ persist.debug.lumia.arc_window=1
+@@ -259,15 +261,15 @@
+ persist.debug.lumia.arc_awbmode=1
+ persist.debug.lumia.arc_dng=1
+ debug.stagefright.talkmanavc=1
+-# ROM v22 (6.12.2026, owner decision): test release, every camera option ON (re8–re11).
++# ROM v22 (6.12.2026, owner decision): camera options (re8–re11), PDAF opt-in.
+ # Not here: Hill flash (separate boot image), kernel temperature sampler (off), cppreproc (0).
+ persist.camera.talkman.wineiswarp=1
+ persist.camera.talkman.wineisclark=1
+ persist.camera.talkman.wincolourdiag=1
+ persist.camera.talkman.wingainstats=1
+ persist.camera.talkman.ispgaincap=1
+-persist.camera.talkman.pdafdiag=1
+-persist.camera.talkman.pdafall=1
++persist.camera.talkman.pdafdiag=0
++persist.camera.talkman.pdafall=0
+ persist.camera.talkman.flashnative=1
+ persist.camera.talkman.flashtrace=1
+ persist.camera.talkman.wintoneidx=1
+--- a/rom-current-20261124/ROM-12L-v22/after-flash-props.sh
++++ b/rom-current-20261124/ROM-12L-v22/after-flash-props.sh
+@@ -22,14 +22,15 @@
+ setprop persist.camera.talkman.winois 1
+ setprop persist.camera.talkman.ois 1
+ setprop persist.camera.talkman.winflash 1
+-setprop persist.camera.talkman.pdaf 1
+-setprop persist.camera.talkman.pdafprobe 1
+-setprop persist.camera.talkman.pdafbottom 1
+-setprop persist.camera.talkman.pdafmotor 1
++setprop persist.camera.talkman.pdaf 0
++setprop persist.camera.talkman.pdafrdi 0
++setprop persist.camera.talkman.pdafprobe 0
++setprop persist.camera.talkman.pdafbottom 0
++setprop persist.camera.talkman.pdafmotor 0
+ setprop persist.camera.talkman.sensortemp 1
+ setprop persist.camera.talkman.wineis 1
+ setprop persist.camera.talkman.winfrontface 1
+-setprop persist.camera.pdaf.enable 1
++setprop persist.camera.pdaf.enable 0
+ setprop persist.debug.lumia.af_wait 1
+ setprop persist.debug.lumia.flash_guard 1
+ setprop persist.debug.lumia.arc_window 1
+@@ -48,8 +49,8 @@
+ setprop persist.camera.talkman.wincolourdiag 1
+ setprop persist.camera.talkman.wingainstats 1
+ setprop persist.camera.talkman.ispgaincap 1
+-setprop persist.camera.talkman.pdafdiag 1
+-setprop persist.camera.talkman.pdafall 1
++setprop persist.camera.talkman.pdafdiag 0
++setprop persist.camera.talkman.pdafall 0
+ setprop persist.camera.talkman.flashnative 1
+ setprop persist.camera.talkman.flashtrace 1
+ setprop persist.camera.talkman.wintoneidx 1

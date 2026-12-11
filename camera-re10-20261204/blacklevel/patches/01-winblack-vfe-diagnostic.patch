@@ -1,0 +1,118 @@
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_gamma/blacklevel_ioctl_observer.h
+@@ -0,0 +1,68 @@
++#ifndef TALKMAN_BLACKLEVEL_IOCTL_OBSERVER_H
++#define TALKMAN_BLACKLEVEL_IOCTL_OBSERVER_H
++
++#include "isp_ioctl_capture.h"
++
++enum blacklevel_block {
++    BLACKLEVEL_BPC,
++    BLACKLEVEL_LINEAR,
++    BLACKLEVEL_BLOCK_COUNT,
++};
++
++struct blacklevel_write {
++    unsigned node;
++    enum blacklevel_block block;
++    uint32_t words[4];
++    uint32_t lut_hash;
++};
++
++static void blacklevel_extract_writes(const void *head,
++        int (*copy)(void *, const void *, size_t),
++        void (*emit)(const struct blacklevel_write *, void *), void *context)
++{
++    /* Clark bpc44 trigger descriptor at ELF +0x1f10 and linearization40
++     * trigger descriptor array at ELF +0x1cc0 (unmodified library). */
++    static const struct vfe_reg32 bpc = {0x444, 0, 0x10, 0};
++    static const struct vfe_reg32 linear[] = {
++        {0x910, 0, 4, 1}, {0x914, 4, 4, 1}, {12, 8, 0x90, 5},
++        {0x910, 0x98, 4, 1}, {0x914, 0x9c, 4, 1}, {0x37c, 0xa0, 0x44, 0},
++    };
++    uintptr_t current = (uintptr_t)head;
++    for (unsigned index = 0; index < 100 && current; ++index) {
++        struct vfe_list32 node;
++        if (copy(&node, (const void *)current, sizeof(node)))
++            return;
++
++        struct blacklevel_write write = {.node = index};
++        struct vfe_reg32 commands[sizeof(linear) / sizeof(*linear)];
++        const void *desc = (const void *)(uintptr_t)node.cfg.commands;
++        const void *data = (const void *)(uintptr_t)node.cfg.data;
++        if (node.cfg.num_cfg == 1 && node.cfg.cmd_len == sizeof(write.words) &&
++            !copy(commands, desc, sizeof(bpc)) && !memcmp(commands, &bpc, sizeof(bpc)) &&
++            !copy(write.words, data, sizeof(write.words))) {
++            write.block = BLACKLEVEL_BPC;
++            emit(&write, context);
++        } else if (node.cfg.num_cfg == sizeof(linear) / sizeof(*linear) &&
++                   node.cfg.cmd_len == 0xe4 &&
++                   !copy(commands, desc, sizeof(linear)) &&
++                   !memcmp(commands, linear, sizeof(linear))) {
++            uint32_t payload[0xe4 / sizeof(uint32_t)];
++            if (!copy(payload, data, sizeof(payload))) {
++                write.block = BLACKLEVEL_LINEAR;
++                write.lut_hash = 2166136261u;
++                const uint8_t *lut = (const uint8_t *)(payload + 2);
++                for (unsigned i = 0; i < 0x90; ++i)
++                    write.lut_hash = (write.lut_hash ^ lut[i]) * 16777619u;
++                for (unsigned i = 0; i < 4; ++i)
++                    write.words[i] = payload[0xa4 / 4 + 4 * i];
++                emit(&write, context);
++            }
++        }
++
++        if (node.next_size != sizeof(node) || node.next == current)
++            return;
++        current = node.next;
++    }
++}
++
++#endif
+--- a/android-19/device/msft/talkman/camera/windows_gamma/isp_ioctl_observer.c
++++ b/android-19/device/msft/talkman/camera/windows_gamma/isp_ioctl_observer.c
+@@ -11,13 +11,43 @@
+ #include <android/log.h>
+ #include "vfe_frame_event_core.h"
+ #include "contrast_ioctl_observer.h"
++#include "blacklevel_ioctl_observer.h"
+ static unsigned read_budget,log_budget,frame_log_budget;
+ static int bounded_ticket(unsigned *budget,unsigned limit){
+  unsigned value=__atomic_load_n(budget,__ATOMIC_RELAXED);
+  while(value<limit){if(__atomic_compare_exchange_n(budget,&value,value+1,0,__ATOMIC_RELAXED,__ATOMIC_RELAXED))return 1;}
+  return 0;
+ }
+-static int native_call(int fd,unsigned long request,void *argument){return ioctl(fd,(int)request,argument);}
++static void native_blacklevel_emit(const struct blacklevel_write *write, void *context)
++{
++    static unsigned reports[BLACKLEVEL_BLOCK_COUNT];
++    if (!bounded_ticket(reports + write->block, 256))
++        return;
++
++    int fd = *(const int *)context;
++    __android_log_print(4, "TalkmanISPBlack",
++        "ISP_BLACK_WRITE block=%s fd=%d observedUs=%llu node=%u "
++        "words=%08x/%08x/%08x/%08x lutFnv=%08x aggregate_return_only=true",
++        write->block == BLACKLEVEL_BPC ? "BPC44" : "LINEAR40", fd,
++        (unsigned long long)vfe_observe_now(), write->node,
++        write->words[0], write->words[1], write->words[2], write->words[3],
++        write->lut_hash);
++}
++
++static int native_call(int fd, unsigned long request, void *argument)
++{
++    int result = ioctl(fd, (int)request, argument);
++    int saved = errno;
++    if (request == VFE_NATIVE_LIST_REQUEST && result >= 0) {
++        char value[PROP_VALUE_MAX] = {0};
++        if (__system_property_get("persist.camera.talkman.winblack", value) == 1 &&
++            value[0] == '1')
++            blacklevel_extract_writes(argument, vfe_copy_memory,
++                                      native_blacklevel_emit, &fd);
++    }
++    errno = saved;
++    return result;
++}
+ static int native_identity(int fd,struct vfe_fd_identity *out){
+  struct stat st;if(fstat(fd,&st)||!S_ISCHR(st.st_mode))return 1;
+  *out=(struct vfe_fd_identity){st.st_rdev,st.st_ino};return 0;

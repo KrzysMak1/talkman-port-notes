@@ -1,0 +1,293 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -3541,6 +3541,18 @@
+                 (size_t) (2 * gCamCapability[mCameraId]->num_color_channels));
+     }
+ 
++    IF_META_AVAILABLE(uint32_t, cppFrame, CAM_INTF_META_FRAME_NUMBER, metadata) {
++        if (gCamCapability[mCameraId]->position == CAM_POSITION_BACK &&
++            ((*cppFrame % 30u) == 0 || capture_intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE) &&
++            (property_get_int32("persist.camera.talkman.winasf", 0) == 1 ||
++             property_get_int32("persist.camera.talkman.winwnr", 0) == 1)) {
++            IF_META_AVAILABLE(int32_t, cppIso, CAM_INTF_META_SENSOR_SENSITIVITY, metadata) {
++                ALOGI("TALKMAN_CPP_RESULT frame=%u intent=%u iso=%d sensor_ns=%" PRId64,
++                      *cppFrame, capture_intent, *cppIso, static_cast<int64_t>(timestamp));
++            }
++        }
++    }
++
+     IF_META_AVAILABLE(uint32_t, shadingMode, CAM_INTF_META_SHADING_MODE, metadata) {
+         uint8_t fwk_shadingMode = (uint8_t) *shadingMode;
+         camMetadata.update(ANDROID_SHADING_MODE, &fwk_shadingMode, 1);
+@@ -6949,6 +6961,7 @@
+             frame_settings.exists(ANDROID_CONTROL_AE_MODE) &&
+             frame_settings.find(ANDROID_CONTROL_AE_MODE).data.u8[0] == ANDROID_CONTROL_AE_MODE_OFF &&
+             frame_settings.exists(ANDROID_SENSOR_SENSITIVITY) &&
++            property_get_int32("persist.camera.talkman.winasf", 0) != 1 &&
+             property_get_bool("persist.camera.talkman.sharpeniso", false)) {
+             int iso = frame_settings.find(ANDROID_SENSOR_SENSITIVITY).data.i32[0];
+             const auto &range = gCamCapability[mCameraId]->sharpness_ctrl;
+--- a/android-19/vendor/msft/talkman/Android.mk
++++ b/android-19/vendor/msft/talkman/Android.mk
+@@ -132,6 +132,29 @@
+ LOCAL_ADDITIONAL_DEPENDENCIES := $(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_default_video.so
+ include $(BUILD_SHARED_LIBRARY)
+ 
++# Reuse each donor block and let CPP interpolate from its native AEC event.
++# Args: module suffix, donor suffix, Video/VF tuning (0 or 1).
++define talkman-cpp-provider
++include $$(CLEAR_VARS)
++LOCAL_PATH := $$(TALKMAN_VENDOR_PATH)
++LOCAL_MODULE := libchromatix_mot_imx230_cpp_$(1)
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_SRC_FILES := talkman_cpp_chromatix.c talkman_cpp_chromatix_data.S
++LOCAL_CFLAGS := -fvisibility=hidden -DTALKMAN_CPP_VIDEO=$(3) -DTALKMAN_CPP_NAME=\"$(1)\"
++LOCAL_ASFLAGS := -DTALKMAN_CPP_FILE=\"$$(abspath $$(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_$(2).so)\"
++LOCAL_ADDITIONAL_DEPENDENCIES := $$(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_$(2).so
++LOCAL_SHARED_LIBRARIES := liblog
++include $$(BUILD_SHARED_LIBRARY)
++endef
++
++TALKMAN_CPP_VIDEO_PROFILES := video video_4k video_ihdr video_ihdr_4k hfr_120
++TALKMAN_CPP_STILL_PROFILES := snapshot snapshot_night liveshot liveshot_video_4k \
++    liveshot_video_ihdr liveshot_video_ihdr_4k
++$(foreach profile,$(TALKMAN_CPP_VIDEO_PROFILES),$(eval $(call talkman-cpp-provider,$(profile),$(profile),1)))
++$(foreach profile,$(TALKMAN_CPP_STILL_PROFILES),$(eval $(call talkman-cpp-provider,$(profile),$(profile),0)))
++$(eval $(call talkman-cpp-provider,fullres_vf,snapshot,1))
++
+ # Payload storage is system; the kernel keeps the same vendor firmware names.
+ # Keep the path saved above: BUILD_PREBUILT includes may change LOCAL_PATH.
+ TALKMAN_MODEM_FIRMWARE_FILES := $(strip $(shell cat $(TALKMAN_VENDOR_PATH)/modem-firmware-files.txt))
+--- a/android-19/vendor/msft/talkman/proprietary/etc/camera/mot_imx230_chromatix.xml
++++ b/android-19/vendor/msft/talkman/proprietary/etc/camera/mot_imx230_chromatix.xml
+@@ -26,9 +26,9 @@
+       <ISPPreview>mot_imx230_snapshot</ISPPreview>
+       <ISPSnapshot>mot_imx230_snapshot</ISPSnapshot>
+       <ISPVideo>mot_imx230_snapshot</ISPVideo>
+-      <CPPPreview>mot_imx230_cpp_snapshot</CPPPreview>
++      <CPPPreview>mot_imx230_cpp_fullres_vf</CPPPreview>
+       <CPPSnapshot>mot_imx230_cpp_snapshot</CPPSnapshot>
+-      <CPPVideo>mot_imx230_cpp_snapshot</CPPVideo>
++      <CPPVideo>mot_imx230_cpp_fullres_vf</CPPVideo>
+       <CPPLiveshot>mot_imx230_cpp_liveshot</CPPLiveshot>
+       <A3Preview>mot_imx230_snapshot</A3Preview>
+       <A3Video>mot_imx230_snapshot</A3Video>
+@@ -37,9 +37,9 @@
+       <ISPPreview>mot_imx230_snapshot</ISPPreview>
+       <ISPSnapshot>mot_imx230_snapshot</ISPSnapshot>
+       <ISPVideo>mot_imx230_snapshot</ISPVideo>
+-      <CPPPreview>mot_imx230_cpp_snapshot</CPPPreview>
++      <CPPPreview>mot_imx230_cpp_fullres_vf</CPPPreview>
+       <CPPSnapshot>mot_imx230_cpp_snapshot</CPPSnapshot>
+-      <CPPVideo>mot_imx230_cpp_snapshot</CPPVideo>
++      <CPPVideo>mot_imx230_cpp_fullres_vf</CPPVideo>
+       <CPPLiveshot>mot_imx230_cpp_liveshot</CPPLiveshot>
+       <A3Preview>mot_imx230_snapshot</A3Preview>
+       <A3Video>mot_imx230_snapshot</A3Video>
+--- a/android-19/vendor/msft/talkman/talkman-camera-xml.mk
++++ b/android-19/vendor/msft/talkman/talkman-camera-xml.mk
+@@ -19,17 +19,6 @@
+     vendor/msft/talkman/proprietary/vendor/lib/libadsprpc.so:$(TARGET_COPY_OUT_VENDOR)/lib/libadsprpc.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_common.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_common.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_common_ihdr.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_common_ihdr.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_hfr_120.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_hfr_120.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_liveshot.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_liveshot.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_liveshot_video_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_liveshot_video_4k.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_liveshot_video_ihdr.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_liveshot_video_ihdr.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_liveshot_video_ihdr_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_liveshot_video_ihdr_4k.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_snapshot.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_snapshot.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_snapshot_night.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_snapshot_night.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video_4k.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video_ihdr.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video_ihdr.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video_ihdr_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video_ihdr_4k.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_hfr_120.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_hfr_120.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_postproc.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_postproc.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_snapshot_night.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_snapshot_night.so \
+@@ -175,3 +164,18 @@
+     vendor/msft/talkman/proprietary/etc/camera/windows-factory-rear.bin:$(TARGET_COPY_OUT_VENDOR)/etc/camera/windows-factory-rear.bin
+ 
+ PRODUCT_PACKAGES += libchromatix_mot_imx230_snapshot libchromatix_mot_imx230_default_video
++
++# CPP provider modules use the original vendor payload when both properties are off.
++PRODUCT_PACKAGES += \
++    libchromatix_mot_imx230_cpp_fullres_vf \
++    libchromatix_mot_imx230_cpp_hfr_120 \
++    libchromatix_mot_imx230_cpp_liveshot \
++    libchromatix_mot_imx230_cpp_liveshot_video_4k \
++    libchromatix_mot_imx230_cpp_liveshot_video_ihdr \
++    libchromatix_mot_imx230_cpp_liveshot_video_ihdr_4k \
++    libchromatix_mot_imx230_cpp_snapshot \
++    libchromatix_mot_imx230_cpp_snapshot_night \
++    libchromatix_mot_imx230_cpp_video \
++    libchromatix_mot_imx230_cpp_video_4k \
++    libchromatix_mot_imx230_cpp_video_ihdr \
++    libchromatix_mot_imx230_cpp_video_ihdr_4k
+--- /dev/null
++++ b/android-19/vendor/msft/talkman/talkman_cpp_chromatix.c
+@@ -0,0 +1,152 @@
++#include <android/log.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/system_properties.h>
++
++extern unsigned char talkman_cpp_chromatix_data[0x884c];
++static pthread_once_t init = PTHREAD_ONCE_INIT;
++
++/* Offsets are relative to load_chromatix(), or to the start of a row. */
++enum {
++    ASF_CONTROL = 0x13f0,
++    ASF_ROWS = 0x13f4,
++    ASF_STRIDE = 0x9b0,
++    ASF_KERNEL = 0x54,
++    ASF_KERNEL_TAPS = 100,  /* Four packed groups of 25 signed coefficients. */
++    ASF_GAIN_LUT = 0x470,
++    ASF_SOFT_LUT = 0x570,
++    ASF_LIMIT_POSITIVE = 0x98c,
++    ASF_LIMIT_NEGATIVE = 0x990,
++    WNR_CONTROL = 0x6fbc,
++    WNR_ROWS = 0x6fc0,
++    WNR_STRIDE = 0xe0,
++    WNR_Y_PROFILE = 0x20,
++    WNR_CB_PROFILE = 0x40,
++    WNR_CR_PROFILE = 0x60,
++    CURVE_ROWS = 6,
++    LUT_SIZE = 64,
++};
++
++static const float gains[CURVE_ROWS] = {1, 2, 4, 8, 32, 64};
++static const unsigned still_power[CURVE_ROWS] = {90, 80, 70, 70, 60, 50};
++static const unsigned video_power[CURVE_ROWS] = {80, 70, 60, 30, 20, 20};
++static const unsigned radius[CURVE_ROWS] = {120, 120, 128, 140, 170, 190};
++static const unsigned threshold[CURVE_ROWS] = {24, 32, 40, 44, 56, 64};
++static const int32_t limit[CURVE_ROWS] = {52, 48, 44, 44, 38, 32};
++static const unsigned bm3d[CURVE_ROWS][3] = {
++    {36, 29, 29}, {53, 42, 42}, {68, 58, 60}, {87, 77, 82}, {93, 83, 93}, {101, 90, 105},
++};
++static const unsigned chroma[CURVE_ROWS] = {30, 40, 50, 55, 65, 70};
++static const unsigned bayer_blur[CURVE_ROWS] = {0, 0, 16, 30, 44, 54};
++
++static bool enabled(const char *property)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    return __system_property_get(property, value) == 1 && value[0] == '1';
++}
++
++static void set_trigger(unsigned char *row, size_t index)
++{
++    /* CPP interpolates current to next row within [start,end). */
++    const float pair[] = {gains[index], gains[index < CURVE_ROWS - 1 ? index + 1 : index]};
++    memcpy(row, pair, sizeof(pair));
++}
++
++static void configure_asf(unsigned char *rows, bool video)
++{
++    float gain_lut[LUT_SIZE], soft_lut[LUT_SIZE];
++    int16_t fine[ASF_KERNEL_TAPS], coarse[ASF_KERNEL_TAPS];
++    memcpy(gain_lut, rows + ASF_GAIN_LUT, sizeof(gain_lut));
++    memcpy(soft_lut, rows + ASF_SOFT_LUT, sizeof(soft_lut));
++    memcpy(fine, rows + ASF_KERNEL, sizeof(fine));
++    memcpy(coarse, rows + (CURVE_ROWS - 1) * ASF_STRIDE + ASF_KERNEL, sizeof(coarse));
++
++    for (size_t i = 0; i < CURVE_ROWS; i++) {
++        unsigned char *row = rows + i * ASF_STRIDE;
++        float gain_scale = (video ? video_power[i] : still_power[i]) / 90.f;
++        /* Approximate radius with two stock donor shapes. Video/VF DCC
++         * calls for a constant radius, so keep the low-gain directional taps. */
++        int16_t kernel[ASF_KERNEL_TAPS];
++        int mix = video ? 0 : radius[i] - radius[0];
++        int span = radius[CURVE_ROWS - 1] - radius[0];
++        for (size_t k = 0; k < ASF_KERNEL_TAPS; k++) {
++            int tap = (span - mix) * fine[k] + mix * coarse[k];
++            kernel[k] = (tap + (tap < 0 ? -span / 2 : span / 2)) / span;
++        }
++        memcpy(row + ASF_KERNEL, kernel, sizeof(kernel));
++
++        float strength[LUT_SIZE], soft[LUT_SIZE];
++        for (size_t k = 0; k < LUT_SIZE; k++) {
++            strength[k] = gain_lut[k] * gain_scale;
++            /* Stretch the donor transition along its input axis. */
++            unsigned n = k * threshold[0];
++            size_t lo = n / threshold[i];
++            float fraction = (n % threshold[i]) / (float)threshold[i];
++            soft[k] = lo < LUT_SIZE - 1
++                    ? soft_lut[lo] + fraction * (soft_lut[lo + 1] - soft_lut[lo])
++                    : soft_lut[lo];
++        }
++        memcpy(row + ASF_GAIN_LUT, strength, sizeof(strength));
++        memcpy(row + ASF_SOFT_LUT, soft, sizeof(soft));
++        if (!video) {
++            int32_t negative_limit = -limit[i];
++            memcpy(row + ASF_LIMIT_POSITIVE, &limit[i], sizeof(limit[i]));
++            memcpy(row + ASF_LIMIT_NEGATIVE, &negative_limit, sizeof(negative_limit));
++        }
++        set_trigger(row, i);
++    }
++}
++
++static unsigned luma_target(size_t i)
++{
++    return 299 * bm3d[i][0] + 587 * bm3d[i][1] + 114 * bm3d[i][2];
++}
++
++static void configure_wnr(unsigned char *rows)
++{
++    const size_t profile_offsets[] = {WNR_Y_PROFILE, WNR_CB_PROFILE, WNR_CR_PROFILE};
++    float reference[3][4];
++    for (size_t channel = 0; channel < 3; channel++)
++        memcpy(reference[channel], rows + profile_offsets[channel], sizeof(reference[channel]));
++
++    for (size_t i = 0; i < CURVE_ROWS; i++) {
++        unsigned char *row = rows + i * WNR_STRIDE;
++        float luma = luma_target(i) / (float)luma_target(0);
++        float uv = chroma[i] / (float)chroma[0];
++        for (size_t channel = 0; channel < 3; channel++) {
++            float noise[4];
++            for (size_t band = 0; band < 4; band++) {
++                float factor = channel == 0 ? luma : uv;
++                if (channel == 0 && band == 3)
++                    factor *= 1.f + bayer_blur[i] / 256.f;
++                noise[band] = reference[channel][band] * factor;
++            }
++            memcpy(row + profile_offsets[channel], noise, sizeof(noise));
++        }
++        set_trigger(row, i);
++    }
++}
++
++static void configure_cpp(void)
++{
++    unsigned char *data = talkman_cpp_chromatix_data;
++    bool asf = enabled("persist.camera.talkman.winasf") && data[ASF_CONTROL] == 1;
++    bool wnr = enabled("persist.camera.talkman.winwnr") && data[WNR_CONTROL] == 1;
++    if (asf)
++        configure_asf(data + ASF_ROWS, TALKMAN_CPP_VIDEO);
++    if (wnr)
++        configure_wnr(data + WNR_ROWS);
++    if (asf || wnr)
++        __android_log_print(ANDROID_LOG_INFO, "TalkmanCPP",
++            "TALKMAN_CPP_PROFILE %s role=%s asf=%d wnr=%d trigger=aec_gain knots=1,2,4,8,32,64",
++            TALKMAN_CPP_NAME, TALKMAN_CPP_VIDEO ? "vf-video" : "still", asf, wnr);
++}
++
++__attribute__((visibility("default")))
++void *load_chromatix(void)
++{
++    pthread_once(&init, configure_cpp);
++    return talkman_cpp_chromatix_data;
++}
+--- /dev/null
++++ b/android-19/vendor/msft/talkman/talkman_cpp_chromatix_data.S
+@@ -0,0 +1,9 @@
++/* The Clark ARM32 CPP providers return .data+4 from load_chromatix. */
++    .data
++    .balign 4
++    .global talkman_cpp_chromatix_data
++    .hidden talkman_cpp_chromatix_data
++talkman_cpp_chromatix_data:
++    .incbin TALKMAN_CPP_FILE, 0x3004, 0x884c
++    .size talkman_cpp_chromatix_data, .-talkman_cpp_chromatix_data
++    .section .note.GNU-stack,"",%progbits

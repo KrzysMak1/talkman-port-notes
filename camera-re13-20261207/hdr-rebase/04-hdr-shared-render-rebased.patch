@@ -1,0 +1,155 @@
+diff --git a/android-19/device/msft/talkman/camera/windows_arc/Android.mk b/android-19/device/msft/talkman/camera/windows_arc/Android.mk
+index 9ae07c9..88da7c4 100644
+--- a/android-19/device/msft/talkman/camera/windows_arc/Android.mk
++++ b/android-19/device/msft/talkman/camera/windows_arc/Android.mk
+@@ -18,6 +18,7 @@ LOCAL_REQUIRED_MODULES := talkman-icaros-stock
+ ifneq ($(wildcard $(LOCAL_PATH)/rom/talkman-icaros-temp-gpu),)
+ LOCAL_REQUIRED_MODULES += talkman-icaros-temp-gpu
+ endif
++LOCAL_REQUIRED_MODULES += talkman-icaros-hdr-pair
+ include $(BUILD_EXECUTABLE)
+ 
+ # Keep the deployed v19 service executable on the property-off path.
+@@ -74,3 +75,14 @@ LOCAL_MULTILIB := 32
+ LOCAL_STRIP_MODULE := false
+ LOCAL_CHECK_ELF_FILES := false
+ include $(BUILD_PREBUILT)
++
++# Produced by known-fixes/tests/build-hdr-worker.sh from the pinned temp2 harness.
++include $(CLEAR_VARS)
++LOCAL_MODULE := talkman-icaros-hdr-pair
++LOCAL_MODULE_CLASS := EXECUTABLES
++LOCAL_SRC_FILES := rom/talkman-icaros-hdr-pair
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_STRIP_MODULE := false
++LOCAL_CHECK_ELF_FILES := false
++include $(BUILD_PREBUILT)
+diff --git a/android-19/device/msft/talkman/camera/windows_arc/talkman_hdr_pair_worker.inc b/android-19/device/msft/talkman/camera/windows_arc/talkman_hdr_pair_worker.inc
+new file mode 100644
+index 0000000..c2879f3
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_hdr_pair_worker.inc
+@@ -0,0 +1,49 @@
++/* Included by the pinned temp2 ARC harness after its function typedefs. */
++static int shared_hdr_request(uintptr_t pool, uintptr_t request)
++{
++    if (FN(f3, 0x100bfe80)(request, (uintptr_t)"FrameCount", 2) ||
++        FN(f3, 0x100c034c)(request, (uintptr_t)"Frame[0].Name", (uintptr_t)"HDR.Natural") ||
++        FN(f3, 0x100c034c)(request, (uintptr_t)"Frame[0].Config", (uintptr_t)"Natural") ||
++        FN(f3, 0x100c034c)(request, (uintptr_t)"Frame[1].Name", (uintptr_t)"HDR.Artistic") ||
++        FN(f3, 0x100c034c)(request, (uintptr_t)"Frame[1].Config", (uintptr_t)"Artistic"))
++        return -1;
++
++    const char *output_paths[] = {"Arc.Outputs[HDR.Natural]", "Arc.Outputs[HDR.Artistic]"};
++    for (unsigned i = 0; i < 2; ++i) {
++        uintptr_t output = 0;
++        if (FN(f3, 0x100bba90)(pool, (uintptr_t)output_paths[i], (uintptr_t)&output) ||
++            !output || FN(f3, 0x100bfdb8)(output, (uintptr_t)"SaveOutput", 1))
++            return -1;
++    }
++    return 0;
++}
++
++static int shared_hdr_output(const char *dir, unsigned frame, unsigned index,
++                             unsigned already_written, const uint32_t *descriptor,
++                             unsigned width, unsigned height, const void *data, size_t bytes)
++{
++    /* Accept the two descriptors in the requested order. Reject a layout
++     * other than both final outputs with identical dimensions and NV12 size. */
++    if (frame != 2 || index >= 2 || index != already_written ||
++        descriptor[1] != 23 || descriptor[3] != width || descriptor[4] != height ||
++        bytes != (size_t)width * height * 3 / 2)
++        return -1;
++
++    const char *render = index ? "artistic" : "natural";
++    char path[220];
++    int length = snprintf(path, sizeof(path), "%s/hdr-%s.nv12", dir, render);
++    if (length < 0 || (size_t)length >= sizeof(path))
++        return -1;
++    FILE *out = fopen(path, "wbx");
++    if (!out)
++        return -1;
++    int ok = fwrite(data, bytes, 1, out) == 1;
++    if (fclose(out) || !ok) {
++        unlink(path);
++        return -1;
++    }
++    __android_log_print(ANDROID_LOG_INFO, "TalkmanHdrPair",
++                        "HDR_PAIR_OUTPUT index=%u render=%s fmt=%u bytes=%zu",
++                        index, render, descriptor[1], bytes);
++    return 0;
++}
+diff --git a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+index cb8d964..aebf3f0 100644
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -272,7 +272,8 @@ static int run_pipe(const char *exe,uint32_t camera,const int *packets,unsigned
+  return run_pipe_z(exe,camera,packets,count,output,w,h,elapsed,hdr_config,out_offset,NULL);
+ }
+ static int run_pipe_z(const char *exe,uint32_t camera,const int *packets,unsigned count,int output,uint32_t w,uint32_t h,uint32_t *elapsed,const char *hdr_config,size_t out_offset,const char *zoom){
+- char in[3][40];
++ const int hdr_pair=hdr_config&&!strcmp(hdr_config,"Both");
++ char in[3][40]={{0}};
+  for(unsigned i=0;i<count;i++)snprintf(in[i],sizeof(in[i]),"/proc/self/fd/%d",packets[i]);
+  const char *dcc=camera?"/vendor/etc/camera/windows-front.dcc":"/vendor/etc/camera/windows-rear.dcc";
+  const char *nvm=camera?"/data/vendor/camera/windows-owner-front-parsed-nvm.bin":"/data/vendor/camera/windows-owner-parsed-nvm.bin";
+@@ -333,7 +334,10 @@ static int run_pipe_z(const char *exe,uint32_t camera,const int *packets,unsigne
+   }
+   if(count==1)execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],(char *)NULL);
+   else if(count==2)execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],(char *)NULL);
+-  else execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],in[2],(char *)NULL);
++  else {
++   const char *selected=hdr_pair?"/vendor/bin/talkman-icaros-hdr-pair":exe;
++   execl(selected,selected,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],in[2],(char *)NULL);
++  }
+   _exit(127);
+  }
+  int status=0;
+@@ -342,7 +346,17 @@ static int run_pipe_z(const char *exe,uint32_t camera,const int *packets,unsigne
+  *elapsed=(uint32_t)(now_ms()-start);
+  if(!rc)rc=!WIFEXITED(status)?23:(WEXITSTATUS(status)?100+WEXITSTATUS(status):0);
+  uint64_t copy_start=fast!=ARCFAST_OFF?now_us():0;
+- if(!rc)rc=copy_out(outfile,output,(size_t)w*h*3/2,out_offset)?25:0;
++ if(hdr_pair){
++  size_t one=(size_t)w*h*3/2;
++  for(unsigned i=0;i<2;i++){
++   snprintf(outfile,sizeof(outfile),"%s/hdr-%s.nv12",dir,i?"artistic":"natural");
++   if(!rc&&copy_out(outfile,output,one,i*one))rc=25;
++   unlink(outfile);
++  }
++  LOG("ARC_HDR_PAIR_WORKER pid=%ld status=%d elapsed_ms=%u",(long)pid,rc,*elapsed);
++ }else if(!rc&&copy_out(outfile,output,(size_t)w*h*3/2,out_offset)){
++  rc=25;
++ }
+  log_worker(exe,hdr_config?hdr_config:"default",pid,fast,&stats,*elapsed,
+             copy_start?now_us()-copy_start:0,rc);
+  unlink(outfile);unlink(meta);
+@@ -510,9 +524,24 @@ int main(void){
+        if(shared!=MAP_FAILED)hdr_temperature=shared;
+        else LOG("ARC_HDR_TEMP_FALLBACK seq=%u errno=%d",q.sequence,errno);
+       }
+-      if(ftruncate(output,(off_t)w*h*3/2))r.status=19;
+-      else r.status=run_pipe(mode==3?HDR_EXE:llf?LLF_EXE:FNF_EXE,camera,fds,count,output,w,h,&r.elapsed_ms,NULL,0);
+-      if(!r.status&&artistic){
++      int paired=0;
++      if(artistic&&prop_on("persist.camera.talkman.hdr_pair")){
++       size_t one=(size_t)w*h*3/2;
++       int pair_status=ftruncate(output,(off_t)(2*one))?19:
++          run_pipe(HDR_EXE,camera,fds,count,output,w,h,&r.elapsed_ms,"Both",0);
++       paired=pair_status==0;
++       LOG("ARC_HDR_PAIR seq=%u status=%d elapsed_ms=%u fallback=%d",
++           q.sequence,pair_status,r.elapsed_ms,!paired);
++       if(paired)LOG("ARC_ARTISTIC seq=%u camera=%u status=0 elapsed_ms=%u shared=1",
++                     q.sequence,camera,r.elapsed_ms);
++      }
++      if(!paired){
++       uint32_t first_ms=0;
++       if(ftruncate(output,(off_t)w*h*3/2))r.status=19;
++       else r.status=run_pipe(mode==3?HDR_EXE:llf?LLF_EXE:FNF_EXE,camera,fds,count,output,w,h,&first_ms,NULL,0);
++       r.elapsed_ms+=first_ms;
++      }
++      if(!paired&&!r.status&&artistic){
+        /* Second original run on the same bracket with Config[Artistic]; any failure keeps Natural only. */
+        uint32_t e2=0;size_t one=(size_t)w*h*3/2;int a=ftruncate(output,(off_t)(2*one))?19:run_pipe(HDR_EXE,camera,fds,count,output,w,h,&e2,"Artistic",one);
+        r.elapsed_ms+=e2;

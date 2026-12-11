@@ -1,0 +1,59 @@
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/preview/Preview.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/preview/Preview.java
+@@ -4,6 +4,7 @@
+ import net.sourceforge.opencamera.JavaImageFunctionsPreview;
+ import net.sourceforge.opencamera.JavaImageProcessing;
+ import net.sourceforge.opencamera.cameracontroller.RawImage;
++import net.sourceforge.opencamera.LumiaWindowsArc;
+ import net.sourceforge.opencamera.MainActivity;
+ import net.sourceforge.opencamera.MyDebug;
+ import net.sourceforge.opencamera.R;
+@@ -3895,9 +3896,48 @@
+                 break;
+         }
+ 
++        if( "talkman".equals(Build.DEVICE)
++                && video_profile.fileFormat == MediaRecorder.OutputFormat.MPEG_4
++                && video_profile.videoCodec == MediaRecorder.VideoEncoder.H264
++                && LumiaWindowsArc.flag("debug.stagefright.talkmanavc") ) {
++            applyTalkmanVideoDefaults(video_profile, bitrate_value.equals("default"),
++                    channels_value.equals("audio_default"));
++        }
++
+         if( MyDebug.LOG )
+             Log.d(TAG, "returning video_profile: " + video_profile);
+         return video_profile;
++    }
++
++    private static void applyTalkmanVideoDefaults(VideoProfile profile, boolean defaultBitrate,
++                                                  boolean defaultAudioChannels) {
++        final boolean hd = profile.videoFrameWidth == 1280 && profile.videoFrameHeight == 720;
++        final boolean fullHd = profile.videoFrameWidth == 1920 && profile.videoFrameHeight == 1080;
++        final boolean uhd = profile.videoFrameWidth == 3840 && profile.videoFrameHeight == 2160;
++        final int fps = profile.videoFrameRate;
++        if( hd && fps == 30 && profile.videoCaptureRate == 120.0 && !profile.record_audio ) {
++            // The profile is already scaled to playback speed at this point.
++            if( defaultBitrate )
++                profile.videoBitRate = 9_000_000;
++            return;
++        }
++
++        if( !(hd || fullHd || uhd) || profile.videoCaptureRate != fps
++                || (fps != 24 && fps != 25 && fps != 30 && (fps != 60 || uhd)) )
++            return;
++        if( defaultBitrate && uhd ) {
++            // Windows Camera's UHD overrides for 24, 25 and 30 fps.
++            profile.videoBitRate = fps == 24 ? 0x2600000 : fps == 25 ? 0x2900000 : 0x3200000;
++        }
++        else if( defaultBitrate && hd && fps == 30 ) {
++            profile.videoBitRate = 9_000_000;
++        }
++        if( fps != 60 && profile.record_audio && profile.audioCodec == MediaRecorder.AudioEncoder.AAC
++                && (defaultAudioChannels || profile.audioChannels == 2) ) {
++            profile.audioChannels = 2;
++            profile.audioBitRate = 192_000;
++            profile.audioSampleRate = 48_000;
++        }
+     }
+ 
+     private static String formatFloatToString(final float f) {

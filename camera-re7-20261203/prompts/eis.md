@@ -1,0 +1,5 @@
+Task: WINDOWS EIS ALGORITHM AND ANDROID EXPERIMENT. Output directory: $WORK/camera-re7-20261203/eis/
+Allowed source areas: android-19/device/msft/talkman/camera/QCamera2/HAL3/ (EIS only), new files under camera/eis/ if needed. Do NOT touch others.
+Read first: camera-re6-20261203/gain-eis/README.md (EIS PROVEN: AVStream table 1408x792→1280x720, 2112x1188→1920x1080, no 4K; WinCore margin 0x5574B8; RS and 3DR gyro windows; Clark eis2 path; experiment design) and camera-re5-20261130/sections/stabilizacja.md.
+1. Reverse the Windows EIS core math in qccamcore8992.sys: how gyro samples in the RS/3DR windows become the per-frame transform (integration, filtering/smoothing, horizon/rolling-shutter model, crop window), reproduce it in C with Unicorn comparisons.
+2. Implement the observation part of the experiment in HAL3 behind `persist.camera.talkman.wineis=1` (log the negotiated overscan stream size, EIS matrices per frame ID, gyro timestamps vs SOF), default off, and a C library of the Windows transform ready to be wired into a warp stage; state exactly what remains to wire it (which buffer, where).

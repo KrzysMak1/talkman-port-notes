@@ -1,0 +1,262 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/util/QCameraTorch.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/util/QCameraTorch.cpp
+@@ -32,6 +32,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <utils/Log.h>
++#include <cutils/properties.h>
+ 
+ #include "QCameraTorch.h"
+ 
+@@ -42,6 +43,15 @@
+ static const char TORCH_MAX_BRIGHTNESS[] =
+         "/sys/class/leds/led:flash_torch/max_brightness";
+ 
++static const char HILL_TORCH[] = "/sys/devices/virtual/talkman_hill/flash0/hill_torch";
++
++static bool useHillTorch()
++{
++    char enabled[PROPERTY_VALUE_MAX];
++    property_get("persist.camera.talkman.hillflash", enabled, "0");
++    return strcmp(enabled, "1") == 0 && access(HILL_TORCH, F_OK) == 0;
++}
++
+ static int readInt(const char *path, int def)
+ {
+     char buf[16] = {0};
+@@ -59,6 +69,8 @@
+ 
+ bool QCameraTorch::hasTorch()
+ {
++    if (useHillTorch())
++        return access(HILL_TORCH, W_OK) == 0;
+     if (access(TORCH_BRIGHTNESS, W_OK) != 0) {
+         ALOGV("%s: %s not writable: %s", __func__, TORCH_BRIGHTNESS,
+                 strerror(errno));
+@@ -70,11 +82,13 @@
+ int32_t QCameraTorch::setTorch(bool on)
+ {
+     char buf[16];
+-    int level = on ? readInt(TORCH_MAX_BRIGHTNESS, 255) : 0;
+-    int fd = open(TORCH_BRIGHTNESS, O_WRONLY | O_CLOEXEC);
++    bool hill = useHillTorch();
++    const char *path = hill ? HILL_TORCH : TORCH_BRIGHTNESS;
++    int level = on ? (hill ? 1 : readInt(TORCH_MAX_BRIGHTNESS, 255)) : 0;
++    int fd = open(path, O_WRONLY | O_CLOEXEC);
+     if (fd < 0) {
+         int err = errno;
+-        ALOGE("%s: open %s failed: %s", __func__, TORCH_BRIGHTNESS,
++        ALOGE("%s: open %s failed: %s", __func__, path,
+                 strerror(err));
+         return -err;
+     }
+@@ -83,17 +97,17 @@
+     int err = (n < 0) ? errno : 0;
+     close(fd);
+     if (n < 0) {
+-        ALOGE("%s: write %s failed: %s", __func__, TORCH_BRIGHTNESS,
++        ALOGE("%s: write %s failed: %s", __func__, path,
+                 strerror(err));
+         return -err;
+     }
+-    ALOGI("%s: led:flash_torch brightness=%d", __func__, level);
++    ALOGI("%s: %s brightness=%d", __func__, path, level);
+     return 0;
+ }
+ 
+ bool QCameraTorch::isTorchOn()
+ {
+-    return readInt(TORCH_BRIGHTNESS, 0) > 0;
++    return readInt(useHillTorch() ? HILL_TORCH : TORCH_BRIGHTNESS, 0) > 0;
+ }
+ 
+ }; // namespace qcamera
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/hill_flash/Android.mk
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: Apache-2.0
++LOCAL_PATH := $(call my-dir)
++
++include $(CLEAR_VARS)
++LOCAL_MODULE := libflash_hill
++LOCAL_SRC_FILES := hill_flash.c
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_CFLAGS := -Wall -Wextra -Werror -fvisibility=hidden
++include $(BUILD_SHARED_LIBRARY)
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/hill_flash/hill_flash.c
+@@ -0,0 +1,86 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/* ARM32 flash library ABI measured in this ROM's Clark sensor_modules ELF.
++ * Torch encoding and levels from Himanshu Raj (hraj9258),
++ * android_device_msft_talkman.
++ */
++#include <stddef.h>
++#include <stdint.h>
++
++enum { HILL_I2C = 1, BYTE_ADDRESS = 1, BYTE_DATA = 1 };
++enum { SETTINGS_CAPACITY = 12, SOURCE_COUNT = 3 };
++
++struct flash_register {
++    uint16_t address, value;
++    uint32_t delay;
++};
++
++struct flash_setting {
++    struct flash_register regs[SETTINGS_CAPACITY];
++    uint16_t count, reserved;
++    uint32_t address_type, data_type;
++    uint16_t delay, tail;
++};
++
++struct flash_library {
++    /* The kernel owns GPIO and CCI power. Empty power arrays are intentional. */
++    uint8_t reserved[0x24];
++    uint32_t driver_type;
++    uint32_t power[0x550 / sizeof(uint32_t)];
++    uint32_t slave_address;
++    uint32_t reserved_after_address[2];
++    struct flash_setting init, off, low, high;
++    uint32_t reserved_after_tables;
++    int32_t current[SOURCE_COUNT], reserved_current[SOURCE_COUNT];
++    uint32_t duration[SOURCE_COUNT];
++};
++
++#define AT(type, field, offset) _Static_assert(offsetof(struct type, field) == (offset), #field)
++AT(flash_library, driver_type, 0x24);
++AT(flash_library, power, 0x28);
++AT(flash_library, slave_address, 0x578);
++AT(flash_library, init, 0x584);
++AT(flash_library, off, 0x5f4);
++AT(flash_library, low, 0x664);
++AT(flash_library, high, 0x6d4);
++AT(flash_library, current, 0x748);
++AT(flash_library, duration, 0x760);
++AT(flash_setting, count, 0x60);
++AT(flash_setting, address_type, 0x64);
++AT(flash_setting, data_type, 0x68);
++AT(flash_setting, delay, 0x6c);
++AT(flash_register, address, 0);
++AT(flash_register, value, 2);
++AT(flash_register, delay, 4);
++_Static_assert(sizeof(struct flash_register) == 8, "entry size");
++_Static_assert(sizeof(struct flash_setting) == 0x70, "table size");
++_Static_assert(sizeof(struct flash_library) == 0x76c, "library size");
++
++/* Windows initialization bytes, with trial operating points for talkman.
++ * Clark may mutate LOW and HIGH via its DT_NEEDED Sky preparation routines.
++ * msm_flash uses kernel-owned tables and ignores all userspace writes.
++ */
++#define REG(a, v) { .address = a, .value = v }
++#define SETTING(n, ...) { .regs = { __VA_ARGS__ }, .count = n, \
++                         .address_type = BYTE_ADDRESS, .data_type = BYTE_DATA }
++#define LEVEL(n) SETTING(7, REG(2, (n) << 5), REG(3, (n) << 5), REG(4, (n) << 5), \
++                         REG(5, 0x19), REG(6, 0), REG(7, 0), REG(8, 6))
++
++static struct flash_library hill = {
++    .driver_type = HILL_I2C,
++    .slave_address = 0x60,
++    .init = SETTING(7, REG(2, 0xc0), REG(3, 0xc0), REG(4, 0xc0), REG(5, 0x19),
++                    REG(6, 0), REG(7, 0), REG(8, 6)),
++    .off = SETTING(1, REG(8, 3)),
++    .low = LEVEL(2),
++    .high = LEVEL(7),
++    /* Preserve Clark's single-source ioctl metadata from the Sky library.
++     * The kernel does not use this value to select a Hill current.
++     */
++    .current = {1500, 0, 0},
++    .duration = {40, 0, 0},
++};
++
++__attribute__((visibility("default"))) void *flash_driver_open_lib(void)
++{
++    return &hill;
++}
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
+@@ -1,7 +1,7 @@
+ LOCAL_PATH := $(call my-dir)
+ # ROM 24.11.2026: pinned to the bytes on the phone (17f2da8e, full-plan/rear-video-iommu-20261118/
+ # geometry/candidate, built from imx230_longexp_wrapper.c + windows_geometry.c in this directory).
+-ifneq ($(filter true,$(TALKMAN_PDAF_SENSOR_LAB) $(TALKMAN_WINGAINSPLIT_LAB)),)
++ifneq ($(filter true,$(TALKMAN_PDAF_SENSOR_LAB) $(TALKMAN_WINGAINSPLIT_LAB) $(TALKMAN_HILL_FLASH)),)
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := libmmcamera_mot_imx230_longexp
+ LOCAL_SRC_FILES := imx230_longexp_wrapper.c windows_geometry.c
+@@ -10,6 +10,9 @@
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror -fvisibility=hidden
+ LOCAL_SHARED_LIBRARIES := liblog libcutils libdl
+ LOCAL_MODULE_SYMLINKS := libmmcamera_mot_imx230.so
++ifeq ($(TALKMAN_HILL_FLASH),true)
++LOCAL_REQUIRED_MODULES := libflash_hill
++endif
+ include $(BUILD_SHARED_LIBRARY)
+ else
+ include $(CLEAR_VARS)
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -4,6 +4,7 @@
+  */
+ #define _GNU_SOURCE
+ #include <dlfcn.h>
++#include <unistd.h>
+ #include <errno.h>
+ #include <pthread.h>
+ #include <stdint.h>
+@@ -245,6 +246,27 @@
+         && lib->group_off.regs[0].address == 0x0104 && lib->group_off.regs[0].value == 0;
+ }
+ 
++static void select_hill_flash(void *open_original)
++{
++    char enabled[PROPERTY_VALUE_MAX];
++    Dl_info info;
++
++    property_get("persist.camera.talkman.hillflash", enabled, "0");
++    if (strcmp(enabled, "1") != 0)
++        return;
++    if (access("/sys/devices/virtual/talkman_hill/flash0/hill_torch", R_OK) != 0
++            || !dladdr(open_original, &info)
++            || !expected_library(original_library, (uintptr_t)info.dli_fbase)
++            || memcmp(original_library->slave.flash, "sky81296", sizeof("sky81296")) != 0) {
++        __android_log_print(ANDROID_LOG_ERROR, TAG,
++                "TALKMAN_HILL_VENDOR backend or Clark ABI unavailable");
++        return;
++    }
++    memset(original_library->slave.flash, 0, sizeof(original_library->slave.flash));
++    memcpy(original_library->slave.flash, "hill", sizeof("hill"));
++    __android_log_print(ANDROID_LOG_INFO, TAG, "TALKMAN_HILL_VENDOR flash_name=hill");
++}
++
+ /* Each mode has an explicit 0x3123 value in the experiment. This also
+  * clears the extra row when leaving mode 2 without a sensor power cycle. */
+ static int enable_pdaf_bottom_line(struct ducati_sensor_lib *lib)
+@@ -323,6 +345,7 @@
+         return;
+     }
+     original_library = open_original();
++    select_hill_flash((void *)open_original);
+     char enabled[PROPERTY_VALUE_MAX];
+     property_get(ENABLE_PROPERTY, enabled, "1");
+     int longexp = strcmp(enabled, "1") == 0;
+--- a/android-19/device/msft/talkman/rootdir/etc/init.talkman.rc
++++ b/android-19/device/msft/talkman/rootdir/etc/init.talkman.rc
+@@ -760,3 +760,7 @@
+ # (hwservicemanager can start it again on the next request).
+ on property:init.svc.vendor.drm-clearkey-hal-1-4=restarting
+     stop vendor.drm-clearkey-hal-1-4
++
++on property:persist.camera.talkman.hillflash=1
++    chown system camera /sys/devices/virtual/talkman_hill/flash0/hill_torch
++    chmod 0664 /sys/devices/virtual/talkman_hill/flash0/hill_torch
+--- a/android-19/device/msft/talkman/sepolicy/genfs_contexts
++++ b/android-19/device/msft/talkman/sepolicy/genfs_contexts
+@@ -102,6 +102,7 @@
+ # are the symlink targets. No leftover led::flash_torch. init.te unchanged.
+ genfscon sysfs /devices/soc.0/leds                                       u:object_r:sysfs_leds:s0
+ genfscon sysfs /devices/platform/leds                                    u:object_r:sysfs_leds:s0
++genfscon sysfs /devices/virtual/talkman_hill                              u:object_r:sysfs_leds:s0
+ genfscon sysfs /devices/leds                                             u:object_r:sysfs_leds:s0
+ genfscon sysfs /devices/soc.0/qpnp-flash-led                             u:object_r:sysfs_leds:s0
+ genfscon sysfs /devices/soc.0/qcom,camera-flash                          u:object_r:sysfs_leds:s0

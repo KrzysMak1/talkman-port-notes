@@ -1,0 +1,43 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
+@@ -52,6 +52,24 @@
+  if(!sample||request->command!=2||!af_pd_enabled()||
+     !af_pd_sample_valid(sample,request->frame,rgb?rgb->identity:0,af_pd_now()))return;
+  const unsigned report=++*reports;
++ /* RE15 diagnostic: persist.camera.talkman.pdafgrid=1 logs the complete
++  * compact grid (header + 192 cells, 772 B) with the lens DAC of this
++  * request, every frame, for offline phase/DAC slope fitting. */
++ if(af_pd_property("persist.camera.talkman.pdafgrid")){
++  /* __android_log_print formats into 1024 bytes: two parts of 386 B. */
++  static const char digits[]="0123456789abcdef";
++  enum{PART=sizeof(sample->data)/2};
++  _Static_assert(sizeof(sample->data)%2==0,"grid halves");
++  char hex[2*PART+1];
++  for(unsigned part=0;part<2;++part){
++   const uint8_t *data=sample->data+part*PART;
++   for(unsigned i=0;i<PART;++i){hex[2*i]=digits[data[i]>>4];hex[2*i+1]=digits[data[i]&15];}
++   hex[2*PART]='\0';
++   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++     "PDAF_GRID frame=%u dac=%u busy=%u layout=%u part=%u hex=%s",
++     request->frame,request->physical,request->busy,sample->layout,part,hex);
++  }
++ }
+  if(report>16&&(sample->layout==AF_PD_LAYOUT_LEGACY||report%30))return;
+  struct af_pd_grid grid;
+  if(af_pd_decode(&grid,sample->data,sizeof(sample->data)))return;
+@@ -236,6 +254,15 @@
+  r->input_accepted=!!*(uint8_t *)(*(uintptr_t *)(e->adapter+8)+0x14);
+  FN(af_f2,0x48b9d8)(e->adapter,config);
+  memcpy(r->original_result,(const void *)(e->adapter+0x7c),32);
++ /* RE15 diagnostic: persist.camera.talkman.pdafsweep=1 replaces the lens
++  * command with a triangle 650..1400..650 DAC, 25 DAC per 3 frames
++  * (~6 s per direction at 30 fps), for phase/DAC fitting with PDAF_GRID.
++  * The AF engine keeps running; only its move command is overridden. */
++ if(af_pd_property("persist.camera.talkman.pdafsweep")){
++  const unsigned steps=(1400-650)/25,phase=(q->frame/3)%(2*steps);
++  const unsigned k=phase<steps?phase:2*steps-phase;
++  r->original_result[1]=2;r->original_result[2]=650+25*k;r->original_result[3]=0;
++ }
+  if(pd_available&&(e->pd_report_count++<32||e->pd_report_count%120==0||
+                    r->original_result[1]==2))
+   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",

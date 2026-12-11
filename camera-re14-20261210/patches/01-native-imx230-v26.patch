@@ -1,0 +1,968 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3CropRegionMapper.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3CropRegionMapper.cpp
+@@ -52,7 +52,8 @@
+           mSensorH(0),
+           mActiveArrayW(0),
+           mActiveArrayH(0),
+-          mCenteredUnbinnedCrop(false)
++          mCenteredCrop(false),
++          mBinning(1)
+ {
+ }
+ 
+@@ -85,7 +86,7 @@
+  *==========================================================================*/
+ void QCamera3CropRegionMapper::update(uint32_t active_array_w,
+         uint32_t active_array_h, uint32_t sensor_w,
+-        uint32_t sensor_h, bool centeredUnbinnedCrop)
++        uint32_t sensor_h, bool centeredCrop, unsigned binning)
+ {
+     // Sanity check
+     if (active_array_w == 0 || active_array_h == 0 ||
+@@ -94,7 +95,8 @@
+                 __func__);
+         return;
+     }
+-    if (active_array_w < sensor_w || active_array_h < sensor_h) {
++    if (!binning || active_array_w / binning < sensor_w ||
++            active_array_h / binning < sensor_h) {
+         ALOGE("%s: invalid input: active_array [%d, %d], sensor size [%d, %d]",
+                 __func__, active_array_w, active_array_h, sensor_w, sensor_h);
+         return;
+@@ -103,7 +105,8 @@
+     mSensorH = sensor_h;
+     mActiveArrayW = active_array_w;
+     mActiveArrayH = active_array_h;
+-    mCenteredUnbinnedCrop = centeredUnbinnedCrop;
++    mCenteredCrop = centeredCrop;
++    mBinning = binning;
+ 
+     ALOGI("%s: active_array: %d x %d, sensor size %d x %d", __func__,
+             mActiveArrayW, mActiveArrayH, mSensorW, mSensorH);
+@@ -131,7 +134,15 @@
+         return;
+     }
+ 
+-    if (mCenteredUnbinnedCrop) {
++    if (mCenteredCrop && mBinning > 1) {
++        boundToSize(crop_left, crop_top, crop_width, crop_height, mSensorW, mSensorH);
++        crop_left = crop_left * mBinning + (mActiveArrayW - mSensorW * mBinning) / 2;
++        crop_top = crop_top * mBinning + (mActiveArrayH - mSensorH * mBinning) / 2;
++        crop_width *= mBinning;
++        crop_height *= mBinning;
++        return;
++    }
++    if (mCenteredCrop) {
+         crop_left += (mActiveArrayW - mSensorW) / 2;
+         crop_top += (mActiveArrayH - mSensorH) / 2;
+         boundToSize(crop_left, crop_top, crop_width, crop_height,
+@@ -170,7 +181,21 @@
+         return;
+     }
+ 
+-    if (mCenteredUnbinnedCrop) {
++    if (mCenteredCrop && mBinning > 1) {
++        boundToSize(crop_left, crop_top, crop_width, crop_height, mActiveArrayW, mActiveArrayH);
++        crop_left -= (mActiveArrayW - mSensorW * mBinning) / 2;
++        crop_top -= (mActiveArrayH - mSensorH * mBinning) / 2;
++        boundToSize(crop_left, crop_top, crop_width, crop_height,
++                mSensorW * mBinning, mSensorH * mBinning);
++        if (crop_width)
++            crop_width = (crop_left % mBinning + crop_width + mBinning - 1) / mBinning;
++        if (crop_height)
++            crop_height = (crop_top % mBinning + crop_height + mBinning - 1) / mBinning;
++        crop_left /= mBinning;
++        crop_top /= mBinning;
++        return;
++    }
++    if (mCenteredCrop) {
+         crop_left -= (mActiveArrayW - mSensorW) / 2;
+         crop_top -= (mActiveArrayH - mSensorH) / 2;
+         boundToSize(crop_left, crop_top, crop_width, crop_height,
+@@ -245,9 +270,9 @@
+                 __func__, x, y, mSensorW, mSensorH);
+         return;
+     }
+-    if (mCenteredUnbinnedCrop) {
+-        x += (mActiveArrayW - mSensorW) / 2;
+-        y += (mActiveArrayH - mSensorH) / 2;
++    if (mCenteredCrop) {
++        x = x * mBinning + (mActiveArrayW - mSensorW * mBinning) / 2;
++        y = y * mBinning + (mActiveArrayH - mSensorH * mBinning) / 2;
+         return;
+     }
+     x = x * mActiveArrayW / mSensorW;
+@@ -280,9 +305,9 @@
+                 __func__, x, y, mSensorW, mSensorH);
+         return;
+     }
+-    if (mCenteredUnbinnedCrop) {
+-        int64_t sx = (int64_t)x - (mActiveArrayW - mSensorW) / 2;
+-        int64_t sy = (int64_t)y - (mActiveArrayH - mSensorH) / 2;
++    if (mCenteredCrop) {
++        int64_t sx = ((int64_t)x - (mActiveArrayW - mSensorW * mBinning) / 2) / mBinning;
++        int64_t sy = ((int64_t)y - (mActiveArrayH - mSensorH * mBinning) / 2) / mBinning;
+         x = sx < 0 ? 0 : (sx > mSensorW ? mSensorW : sx);
+         y = sy < 0 ? 0 : (sy > mSensorH ? mSensorH : sy);
+         return;
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3CropRegionMapper.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3CropRegionMapper.h
+@@ -44,7 +44,8 @@
+     virtual ~QCamera3CropRegionMapper();
+ 
+     void update(uint32_t active_array_w, uint32_t active_array_h,
+-            uint32_t sensor_w, uint32_t sensor_h, bool centeredUnbinnedCrop = false);
++            uint32_t sensor_w, uint32_t sensor_h, bool centeredCrop = false,
++            unsigned binning = 1);
+     void toActiveArray(int32_t& crop_left, int32_t& crop_top,
+             int32_t& crop_width, int32_t& crop_height);
+     void toSensor(int32_t& crop_left, int32_t& crop_top,
+@@ -56,7 +57,8 @@
+     /* sensor output size */
+     int32_t mSensorW, mSensorH;
+     int32_t mActiveArrayW, mActiveArrayH;
+-    bool mCenteredUnbinnedCrop;
++    bool mCenteredCrop;
++    int32_t mBinning;
+ 
+     void boundToSize(int32_t& left, int32_t& top, int32_t& width,
+             int32_t& height, int32_t bound_w, int32_t bound_h);
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -1512,10 +1512,21 @@
+     //RAW DUMP channel
+     /* Original Windows ARC (R02): the same-frame RAW of each still comes from
+      * the internal RAW channel (no file dump unless persist.camera.raw.dump). */
+-    const bool talkmanArc = talkmanArcEnabled() && jpegStream != NULL && !m_bIsVideo;
+-    if (talkmanArc) talkmanArcDropAll();
+-    const bool splitStreams = mCameraId == 0 &&
+-            property_get_bool("persist.camera.talkman.winmodes_stream", false);
++    const bool nativeModes = talkmanNativeModes(mCameraId);
++    const bool nativeStill = nativeModes && jpegStream && !m_bIsVideo &&
++            streamList->operation_mode == CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE &&
++            !isRawStreamRequested && !mEnableRawDump &&
++            talkmanNativeStillSize(jpegStream->width, jpegStream->height);
++    const bool talkmanArc = talkmanArcEnabled() && jpegStream != NULL &&
++            !m_bIsVideo && !nativeStill;
++    if (talkmanArc || nativeStill) talkmanArcDropAll();
++    const bool splitStreams = mCameraId == 0 && (nativeModes ||
++            property_get_bool("persist.camera.talkman.winmodes_stream", false));
++    if (nativeModes) {
++        ALOGI("NATIVEMODES_HAL jpeg=%ux%u video=%d raw_explicit=%d raw_dump=%d native_jpeg=%d",
++                jpegStream ? jpegStream->width : 0, jpegStream ? jpegStream->height : 0,
++                m_bIsVideo, isRawStreamRequested, mEnableRawDump, nativeStill);
++    }
+     // Keep diagnostic RAW out of viewfinder-only and video sessions. An
+     // explicit Camera2 RAW stream and the ARC still channel remain available.
+     const bool dumpRaw = mEnableRawDump && (!splitStreams || (jpegStream && !m_bIsVideo));
+@@ -2564,9 +2575,11 @@
+                 active.width == 5344 && active.height == 3744 &&
+                 ((sensor_dim.width == 4992 && sensor_dim.height == 3744) ||
+                  (sensor_dim.width == 5344 && sensor_dim.height == 3008));
+-        mCropRegionMapper.update(gCamCapability[mCameraId]->active_array_size.width,
+-                gCamCapability[mCameraId]->active_array_size.height,
+-                sensor_dim.width, sensor_dim.height, windowsCrop);
++        const struct talkman_native_mode *nativeReadout = talkmanNativeModes(mCameraId) &&
++                active.width == 5344 && active.height == 3744
++                ? talkman_native_readout(sensor_dim.width, sensor_dim.height) : nullptr;
++        mCropRegionMapper.update(active.width, active.height, sensor_dim.width, sensor_dim.height,
++                windowsCrop || nativeReadout, nativeReadout ? nativeReadout->binning : 1);
+ 
+         for (size_t i = 0; i < request->num_output_buffers; i++) {
+             const camera3_stream_buffer_t& output = request->output_buffers[i];
+--- a/android-19/device/msft/talkman/camera/QCamera2/TalkmanWindowsSizes.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/TalkmanWindowsSizes.h
+@@ -6,6 +6,18 @@
+ #define TALKMAN_WINDOWS_SIZES_H
+ #include <cutils/properties.h>
+ #include "cam_intf.h"
++#include "../sensors/imx230_long_exposure/native_modes.h"
++
++static inline bool talkmanNativeModes(unsigned cameraId)
++{
++ return cameraId == 0 && property_get_bool(TALKMAN_NATIVE_MODES_PROP, false);
++}
++
++static inline bool talkmanNativeStillSize(unsigned width, unsigned height)
++{
++ const struct talkman_native_mode *mode = talkman_native_readout(width, height);
++ return mode && mode->binning == 1;
++}
+ /* Windows CPropertiesEA ctor 42e596..42e5a6: exposure compensation range
+  * -18/6..+18/6 (+-3 EV) in 1/6 steps (GetExposureCompensationRange, vtable
+  * slot18). The donor advertised +-2 EV. Both sensors; step unchanged. */
+@@ -20,8 +32,10 @@
+ static inline void talkmanWindowsPictureSizes(unsigned cameraId,cam_capability_t *cap)
+ {
+  talkmanWindowsEvRange(cap);
+- if(cameraId||!cap||!property_get_bool("persist.camera.talkman.windowsgeometry",0)||
+-    !property_get_bool("persist.camera.talkman.fullraw",0)||
++ if(cameraId||!cap||
++    (!talkmanNativeModes(cameraId)&&
++     (!property_get_bool("persist.camera.talkman.windowsgeometry",0)||
++      !property_get_bool("persist.camera.talkman.fullraw",0)))||
+     cap->pixel_array_size.width!=5344||cap->pixel_array_size.height!=3744||
+     cap->picture_sizes_tbl_cnt>MAX_SIZES_CNT-2||!cap->picture_sizes_tbl_cnt||
+     cap->supported_raw_dim_cnt>MAX_SIZES_CNT)return;
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -12,6 +12,7 @@
+ #include <android/log.h>
+ #include <cutils/properties.h>
+ #include "clark_sensor_abi.h"
++#include "native_modes.h"
+ #include "gain_snapshot.h"
+ 
+ #define TAG "TalkmanLongExp"
+@@ -416,7 +417,8 @@
+                 "PDAF2_INIT probe=%d bottom=%d observe=%d native=%d",
+                 probe, bottom, property_get_bool("persist.camera.talkman.pdaf", 0),
+                 property_get_bool("persist.camera.pdaf.enable", 0));
+-    if (!longexp && !enable_split && !probe && !diag) {
++    const int native = property_get_bool(TALKMAN_NATIVE_MODES_PROP, 0);
++    if (!longexp && !enable_split && !probe && !diag && !native) {
+         __android_log_print(ANDROID_LOG_INFO, TAG, "Disabled; return original unchanged");
+         return;
+     }
+@@ -428,13 +430,17 @@
+         enable_pdaf_probe(original_library, probe, bottom);
+         if (diag)
+             report_pdaf_modes(original_library);
++        if (native) {
++            talkman_apply_windows_geometry(original_library);
++            talkman_winmodes_install(original_library, (uintptr_t)info.dli_fbase);
++        }
+         return;
+     }
+     original_fill = original_library->exposure.fill;
+     original_library->exposure.calculate = calculate_actual_gain;
+     char geometry[PROPERTY_VALUE_MAX];
+     property_get("persist.camera.talkman.windowsgeometry", geometry, "0");
+-    if (strcmp(geometry, "1") == 0) {
++    if (native || strcmp(geometry, "1") == 0) {
+         int result = talkman_apply_windows_geometry(original_library);
+         __android_log_print(result ? ANDROID_LOG_ERROR : ANDROID_LOG_INFO, TAG,
+                 "Windows sensor geometry result=%d max=%ux%u physicalOriginY=136",
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_modes.h
+@@ -0,0 +1,41 @@
++#ifndef TALKMAN_NATIVE_MODES_H
++#define TALKMAN_NATIVE_MODES_H
++
++#define TALKMAN_NATIVE_MODES_PROP "persist.camera.talkman.nativemodes"
++#define TALKMAN_NATIVE_PDAF_PROP "persist.camera.talkman.nativepdaf"
++
++enum { TALKMAN_NATIVE_LL = 6024 };
++
++struct talkman_native_mode {
++    unsigned dcc, slot, offset, hash, width, height, x, y, binning, windows_vt, windows_op;
++};
++
++/* The hashes pin the local 0AEACA05.dcc revision. The clock columns
++ * describe the Windows 9.6 MHz profile. Android uses the Clark 24 MHz PLL
++ * program and matching timing descriptor. FLL is absent from the DCC. */
++static const struct talkman_native_mode talkman_native_modes[] = {
++    { 2, 2, 0x0ab1, 0x0394964f, 5344, 3008,   0, 504, 1, 476160000, 476160000},
++    { 3, 9, 0x0b8f, 0xb27e732f, 4992, 3744, 176, 136, 1, 476160000, 476160000},
++    {11, 7, 0x127f, 0xb70d7251, 2672, 1504,   0, 504, 2, 595200000, 379200000},
++    {12, 8, 0x135d, 0xc52ab928, 2496, 1872, 176, 136, 2, 595200000, 379200000},
++};
++enum { TALKMAN_NATIVE_MODE_COUNT = sizeof(talkman_native_modes) / sizeof(talkman_native_modes[0]) };
++
++static inline const struct talkman_native_mode *talkman_native_mode(unsigned dcc)
++{
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i)
++        if (talkman_native_modes[i].dcc == dcc)
++            return &talkman_native_modes[i];
++    return 0;
++}
++
++static inline const struct talkman_native_mode *talkman_native_readout(unsigned width,
++                                                                       unsigned height)
++{
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i)
++        if (talkman_native_modes[i].width == width && talkman_native_modes[i].height == height)
++            return &talkman_native_modes[i];
++    return 0;
++}
++
++#endif
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+@@ -60,6 +60,7 @@
+ }
+ 
+ #include "winmodes_dpcm.inc"
++#include "winmodes_native.inc"
+ 
+ static int pick_with_windows_policy(void *context, unsigned *index)
+ {
+@@ -90,17 +91,28 @@
+         role = WIN_STILL;
+     unsigned dcc = win_candidate(role, width, height, fps100);
+     unsigned native = *index;
+-    int still = win_exact_still(mask, width, height, dcc, hfr, fps100);
+-    if (still >= 0 && (native == 0 || native == 2) &&
+-            usable_still((unsigned)still, width, height))
+-        *index = (unsigned)still;
+-    const int dpcm = win_dpcm_slot(mask, width, height, dcc, fps100, hfr, dpcm_video_mode);
+-    if (dpcm_video_mode && dpcm >= 0)
+-        *index = (unsigned)dpcm;
+-    else if (*index >= 7)
+-        *index = 0; /* Full-size native fallback; never hand DPCM to a RAW stream. */
++    if (native_modes_installed) {
++        /* Preserve the original HFR and HDR decisions (Clark slots 4–6). */
++        unsigned chosen = native < 4 ? win_native_dcc(mask, width, height, fps100, hfr) : 0;
++        const struct talkman_native_mode *mode = talkman_native_mode(chosen);
++        *index = mode ? mode->slot : native >= 7 ? 0 : native;
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++            "NATIVEMODES_PICK req=%ux%u mask=0x%x fps100=%u hfr=%u native=%u slot=%u dcc=%u",
++            width, height, mask, fps100, hfr, native, *index,
++            mode ? mode->dcc : *index == 2 ? 2 : 0);
++    } else {
++        int still = win_exact_still(mask, width, height, dcc, hfr, fps100);
++        if (still >= 0 && (native == 0 || native == 2) &&
++                usable_still((unsigned)still, width, height))
++            *index = (unsigned)still;
++        const int dpcm = win_dpcm_slot(mask, width, height, dcc, fps100, hfr, dpcm_video_mode);
++        if (dpcm_video_mode && dpcm >= 0)
++            *index = (unsigned)dpcm;
++        else if (*index >= 7)
++            *index = 0; /* Full-size native fallback; never hand DPCM to a RAW stream. */
++    }
+     const struct ducati_mode_info *actual = &sensor->modes.mode[*index];
+-    if (*index >= 7)
++    if (!native_modes_installed && *index >= 7)
+         __android_log_print(ANDROID_LOG_INFO, TAG,
+                 "WINMODES_DPCM_PICK dcc=%u slot=%u dt=0x30 decode=5", dcc, *index);
+     __android_log_print(ANDROID_LOG_INFO, TAG,
+@@ -116,7 +128,8 @@
+ 
+ void talkman_winmodes_install(struct ducati_sensor_lib *lib, uintptr_t base)
+ {
+-    if (!property_get_bool("persist.camera.talkman.winmodes", 0))
++    const int native = property_get_bool(TALKMAN_NATIVE_MODES_PROP, 0);
++    if (!native && !property_get_bool("persist.camera.talkman.winmodes", 0))
+         return;
+ 
+     struct clark_ops *ops;
+@@ -138,12 +151,17 @@
+             return;
+         }
+     }
+-    /* Leave the native table and its mutable byte at +0xc in place. The
+-     * only write is the checked callback slot, before publication by open. */
++    /* Publish the optional mode table and checked callback before open returns. */
+     sensor = lib;
+     char binned[PROPERTY_VALUE_MAX];
+     property_get("persist.camera.talkman.winmodes_binned", binned, "0");
+-    if ((!strcmp(binned, "1") || !strcmp(binned, "2")) &&
++    if (native) {
++        native_modes_installed = !install_native_modes(lib);
++        __android_log_print(native_modes_installed ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
++            TAG, "NATIVEMODES_INIT installed=%d inck=24000000", native_modes_installed);
++        if (!native_modes_installed && !property_get_bool("persist.camera.talkman.winmodes", 0))
++            return;
++    } else if ((!strcmp(binned, "1") || !strcmp(binned, "2")) &&
+         property_get_bool("persist.camera.talkman.winmodes_stream", 0)) {
+         const unsigned video = binned[0] == '1' ? 13 : 10;
+         if (install_dpcm_modes(lib, video))
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc
+@@ -0,0 +1,168 @@
++/* Native geometry, using the validated Clark 24 MHz input clock program.
++ * Keep the complete Clark CSI LUT, including the separate DT 0x36 path.
++ * Only the image datatype/decode changes for DCC 11 and 12. */
++#include "../../windows_af/af_pdaf.h"
++
++static struct ducati_reg native_regs[TALKMAN_NATIVE_MODE_COUNT][256];
++static int native_modes_installed;
++static int native_pdaf_installed;
++
++__attribute__((visibility("default")))
++int talkman_sensor_native_pdaf_v1(void)
++{
++    return __atomic_load_n(&native_pdaf_installed, __ATOMIC_ACQUIRE);
++}
++
++static int native_byte(struct ducati_setting *table, unsigned address, unsigned value)
++{
++    for (unsigned i = 0; i < table->size; ++i) {
++        if (table->regs[i].address == address) {
++            table->regs[i].value = value;
++            return 0;
++        }
++    }
++    if (table->size == 256)
++        return -1;
++    table->regs[table->size++] = (struct ducati_reg){address, value, 0};
++    return 0;
++}
++
++static int native_word(struct ducati_setting *table, unsigned address, unsigned value)
++{
++    return native_byte(table, address, value >> 8) ||
++           native_byte(table, address + 1, value & 255);
++}
++
++/* Safe subset of the DCC mode program. The DCC PLL and MIPI rate use a
++ * different INCK from the voted clock in the Talkman device tree. */
++static int native_dcc_register(unsigned address)
++{
++    return (address >= 0x0111 && address <= 0x0113) ||
++           (address >= 0x0344 && address <= 0x034f) ||
++           (address >= 0x0381 && address <= 0x0387) ||
++           (address >= 0x0400 && address <= 0x040f) ||
++           (address >= 0x0900 && address <= 0x0902) ||
++           (address >= 0x3a21 && address <= 0x3a39) ||
++           address == 0x3013;
++}
++
++static int merge_native_mode(int fd, const struct talkman_native_mode *mode,
++                             struct ducati_setting *table, int phase)
++{
++    uint8_t bytes[222];
++    if (pread(fd, bytes, sizeof(bytes), mode->offset) != (ssize_t)sizeof(bytes))
++        return -1;
++    uint32_t hash = 2166136261u;
++    for (unsigned i = 0; i < sizeof(bytes); ++i)
++        hash = (hash ^ bytes[i]) * 16777619u;
++    if (hash != mode->hash)
++        return -1;
++
++    for (unsigned i = 0; i < sizeof(bytes) - 3; i += 3) {
++        unsigned address = bytes[i] * 256u + bytes[i + 1];
++        if (native_dcc_register(address) && native_byte(table, address, bytes[i + 2]))
++            return -1;
++    }
++    if (word(table, 0x0112) != (mode->binning == 2 ? 0x0a08 : 0x0a0a) ||
++        word(table, 0x0342) != TALKMAN_NATIVE_LL ||
++        word(table, 0x0344) != (int)mode->x || word(table, 0x0346) != (int)mode->y ||
++        word(table, 0x0348) != (int)(mode->x + mode->width * mode->binning - 1) ||
++        word(table, 0x034a) != (int)(mode->y + mode->height * mode->binning - 1) ||
++        word(table, 0x034c) != (int)mode->width || word(table, 0x034e) != (int)mode->height ||
++        word(table, 0x040c) != (int)mode->width || word(table, 0x040e) != (int)mode->height ||
++        word(table, 0x0408) != 0 || word(table, 0x040a) != 0 ||
++        native_byte(table, 0x3121, 1) || native_byte(table, 0x3123, phase))
++        return -1;
++
++    if (phase) {
++        const struct af_pd_geometry g = af_pd_native_geometry(mode);
++        /* 31B0=0 and the word addresses come from Windows 0x417064.
++         * The grid extent follows the output geometry of this mode. */
++        if (native_byte(table, 0x31b0, 0) || native_word(table, 0x3150, g.x0) ||
++            native_word(table, 0x3152, g.y0) || native_word(table, 0x3154, g.dx) ||
++            native_word(table, 0x3156, g.dy))
++            return -1;
++    }
++    return 0;
++}
++
++static int install_native_modes(struct ducati_sensor_lib *lib)
++{
++    const struct ducati_stream *stream = &lib->streams.stream[0];
++    const struct ducati_csid_lut *lut = &lib->csi.mode[2].csid.lut;
++    if (lib->pixel_array.width != 5344 || lib->pixel_array.height != 3744 ||
++        lib->chromatix.count != 7 || lib->modes.mode[2].vt_clock != 600000000 ||
++        lut->count != 3 || lut->vc[0].cid != 0 || lut->vc[0].dt != 0x2b ||
++        lut->vc[0].decode != 2 || lut->vc[1].cid != 1 || lut->vc[1].dt != 0x36 ||
++        lut->vc[1].decode != 2 || stream->vc_count != 2 ||
++        stream->vc[1].cid != 1 || stream->vc[1].dt != 0x36 || stream->vc[1].decode != 2 || stream->format[1] != 2)
++        return -1;
++
++    const int request_phase = property_get_bool(TALKMAN_NATIVE_PDAF_PROP, 0);
++    /* Legacy modes can report the same CAMIF dimensions as native modes.
++     * Keep only the native slots as RDI producers when testing their grid. */
++    const int legacy_phase = property_get_bool("persist.camera.talkman.pdafall", 0) ||
++        property_get_bool("persist.camera.talkman.pdafbottom", 0);
++    const int phase = request_phase && !legacy_phase &&
++        property_get_bool("persist.camera.talkman.pdaf", 0) &&
++        property_get_bool("persist.camera.talkman.pdafrdi", 0);
++    if (request_phase && !phase)
++        __android_log_print(ANDROID_LOG_WARN, TAG,
++            "NATIVEMODES_PDAF_DISABLED legacy_bottom=%d; requires pdaf=1 pdafrdi=1",
++            legacy_phase);
++    int fd = open("/vendor/etc/camera/windows-rear.dcc", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return -1;
++    struct ducati_setting tables[TALKMAN_NATIVE_MODE_COUNT];
++    const struct ducati_mode_info still43 = lib->modes.mode[0], wide = lib->modes.mode[2];
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i) {
++        const struct talkman_native_mode *mode = &talkman_native_modes[i];
++        unsigned donor = mode->dcc == 3 ? 0 : 2;
++        tables[i] = lib->resolutions.setting[donor];
++        memcpy(native_regs[i], tables[i].regs, tables[i].size * sizeof(native_regs[i][0]));
++        tables[i].regs = native_regs[i];
++        if (merge_native_mode(fd, mode, &tables[i], phase) ||
++            word(&tables[i], 0x0340) != lib->modes.mode[donor].frame_length) {
++            __android_log_print(ANDROID_LOG_WARN, TAG, "NATIVEMODES_REJECT dcc=%u table", mode->dcc);
++            close(fd);
++            return -1;
++        }
++    }
++    close(fd);
++
++    const struct ducati_csi wide_csi = lib->csi.mode[2];
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i) {
++        const struct talkman_native_mode *spec = &talkman_native_modes[i];
++        unsigned slot = spec->slot;
++        const int dpcm = spec->binning == 2;
++        lib->resolutions.setting[slot] = tables[i];
++        lib->modes.mode[slot] = spec->dcc == 3 ? still43 : wide;
++        struct ducati_mode_info *mode = &lib->modes.mode[slot];
++        mode->width = spec->width;
++        mode->height = spec->height;
++        mode->x_offset = spec->x;
++        mode->y_offset = spec->y - 136;
++        mode->binning = spec->binning;
++        mode->pdaf = phase;
++        /* Additional slots are selected by our callback, never by Clark. */
++        if (slot >= 7)
++            mode->mode = 0;
++        lib->csi.mode[slot] = wide_csi;
++        if (dpcm)
++            lib->csi.mode[slot].csid.lut.vc[0] = (struct ducati_vc){0, 0x30, 5};
++        lib->crops.mode[slot] = (struct ducati_crop){0};
++        lib->chromatix.mode[slot] = lib->chromatix.mode[spec->dcc == 3 ? 0 : 2];
++        const struct af_pd_geometry g = af_pd_native_geometry(spec);
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++            "NATIVEMODES_TABLE dcc=%u slot=%u output=%ux%u bin=%u vt=%u op=%u ll=%u fll=%u "
++            "pix_dt=0x%x phase=%d phase_dt=0x36 active_last_line=%u pd_roi=%u/%u/%u/%u",
++            spec->dcc, slot, mode->width, mode->height, mode->binning, mode->vt_clock,
++            mode->output_clock, mode->line_length, mode->frame_length,
++            lib->csi.mode[slot].csid.lut.vc[0].dt, phase, mode->height - 1,
++            g.x0, g.y0, g.dx, g.dy);
++    }
++    lib->resolutions.count = lib->modes.count = lib->csi.count =
++        lib->crops.count = lib->chromatix.count = 10;
++    __atomic_store_n(&native_pdaf_installed, phase, __ATOMIC_RELEASE);
++    return 0;
++}
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_policy.h
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_policy.h
+@@ -2,6 +2,7 @@
+ #define TALKMAN_WINMODES_POLICY_H
+ 
+ #include <stdint.h>
++#include "native_modes.h"
+ 
+ enum win_role { WIN_PREVIEW, WIN_STILL, WIN_VIDEO, WIN_RAW_BUNDLE };
+ 
+@@ -60,6 +61,32 @@
+     WIN_STREAM_RAW = 1u << 8,
+ };
+ 
++/* Port the relevant Windows constraints: aspect difference <=7 on the
++ * integer x100 ratios, operation role, dimensions and frame interval.
++ * A snapshot still ignores interval. Video/HFR have their own policy. */
++static inline unsigned win_native_dcc(unsigned mask, unsigned width, unsigned height,
++                                      unsigned fps100, unsigned hfr)
++{
++    if (!width || !height || width > 5344 || height > 3744 ||
++        hfr || (mask & (WIN_STREAM_RAW | WIN_STREAM_VIDEO)))
++        return 0;
++    const int still = (mask & WIN_STREAM_SNAPSHOT) != 0;
++    if (!still && (!(mask & ((1u << 1) | (1u << 5) | (1u << 6))) ||
++                   !fps100 || fps100 > 3000))
++        return 0;
++
++    const int aspect = (int)(width * 100 / height);
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i) {
++        const struct talkman_native_mode *mode = &talkman_native_modes[i];
++        if ((mode->binning == 1) != still || width > mode->width || height > mode->height)
++            continue;
++        const int difference = aspect - (int)(mode->width * 100 / mode->height);
++        if (difference >= -7 && difference <= 7)
++            return mode->dcc;
++    }
++    return 0;
++}
++
+ /* Slot 9 is selectable at sensor load time. Clark exposes ten slots total. */
+ static inline int win_dpcm_slot(unsigned mask, unsigned width, unsigned height,
+                                 unsigned dcc, unsigned fps100, unsigned hfr,
+--- a/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
++++ b/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
+@@ -21,6 +21,7 @@
+ #include "aec_live.h"
+ #include "physical_timing.h"
+ #include "gain_stats.h"
++#include "../sensors/imx230_long_exposure/native_modes.h"
+ #include "../sensors/imx230_long_exposure/clark_sensor_abi.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsAEC",__VA_ARGS__)
+ #define EXPORT __attribute__((visibility("default")))
+@@ -155,6 +156,21 @@
+      session,frame,(unsigned long long)now,(unsigned long long)gain->monotonic_us,exposure,
+      gain->requested_q8,gain->analog_q8,gain->digital_q8,cols,rows,
+      (unsigned long long)sum,(unsigned long long)count,bin,peak);
++ char native[PROP_VALUE_MAX]={0};
++ __system_property_get(TALKMAN_NATIVE_MODES_PROP,native);
++ if(native[0]=='1'&&!native[1]){
++  const uint32_t last=(rows-1)*cols;
++  uint64_t first_sum=0,last_sum=0,first_count=0,last_count=0;
++  for(uint32_t i=0;i<cols;++i){
++   first_sum+=get32(bg,36+4*i);
++   last_sum+=get32(bg,36+4*(last+i));
++   first_count+=get32(bg,36+4*(4*TALKMAN_BG_REGIONS+i));
++   last_count+=get32(bg,36+4*(4*TALKMAN_BG_REGIONS+last+i));
++  }
++  LOG("NATIVE_AE_BG frame=%u grid=%ux%u firstSum=%llu firstCount=%llu lastSum=%llu lastCount=%llu",
++      frame,cols,rows,(unsigned long long)first_sum,(unsigned long long)first_count,
++      (unsigned long long)last_sum,(unsigned long long)last_count);
++ }
+ }
+ EXPORT void talkman_windows_aec_submit_v1(unsigned profile,uint64_t start,uint32_t frame,int wb_mode,
+  const struct talkman_exposure_program *program,const void *bg,const void *hist){
+--- a/android-19/device/msft/talkman/camera/windows_af/af_geometry.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_geometry.h
+@@ -27,7 +27,7 @@
+ }
+ static inline int af_geometry_accept(const struct af_geometry *g,const struct talkman_bf_frame *b){
+  if(!g||!b||g->generation!=b->config_id||g->h!=b->h||g->v!=b->v)return 0;
+- /* For the supported unbinned ISP44 layout each plane covers one Bayer
++ /* For the supported ISP44 layout each plane covers one Bayer
+   * quarter. Original538f58 uses full region_width*region_height for NIPS.
+   * Reject unsupported count layouts instead of inventing pixels_per_region.
+   */
+--- a/android-19/device/msft/talkman/camera/windows_af/af_lens_command.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_lens_command.h
+@@ -2,6 +2,12 @@
+ #define TALKMAN_AF_LENS_COMMAND_H
+ #include "native_af_abi.h"
+ typedef int (*talkman_native_move_cb)(void *,int32_t);
++/* The normalized Clark index increases toward infinity. */
++static inline uint32_t talkman_af_dac_from_index(uint32_t index)
++{
++ return 621 + 860 * (999 - index) / 999;
++}
++
+ /* Deliver a physical owner-calibrated DAC through the original MCT callback.
+  * Failure is returned to the controller; never invent completed lens feedback.
+  * Native af_util_move_lens_done's DAC branch ignores callback failure, so it
+--- a/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -45,7 +45,7 @@
+   * video run mode (native type22 value2). caf_terminal is the last original
+   * terminal state (4 focused /5 failed) for monitor state6 and locks. */
+  struct af_lens_frame lens_frame;
+- int frame_gate,windows_hpf,pd_motor,physical_ack;uint32_t pending_terminal;
++ int frame_gate,windows_hpf,pd_motor,physical_ack,native_pdaf;uint32_t pending_terminal;
+  struct af_region viewport;int cropped,roi_extended;
+  int caf,caf_locked;uint32_t runmode,caf_terminal;uint64_t caf_hold;
+ };
+@@ -111,6 +111,15 @@
+  int (*get)(struct talkman_gain_snapshot *)=dlsym(h,"talkman_sensor_gain_snapshot_v1");
+  if(get&&get(snapshot))memset(snapshot,0,sizeof(*snapshot));dlclose(h);
+ }
++static int native_pdaf_installed(void)
++{
++ void *h=dlopen("/vendor/lib/libmmcamera_mot_imx230_longexp.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
++ if(!h)return 0;
++ int (*enabled)(void)=dlsym(h,"talkman_sensor_native_pdaf_v1");
++ const int installed=enabled&&enabled();
++ dlclose(h);
++ return installed;
++}
+ static int exchange(struct af_live *s,struct af_request *q,struct af_reply *r){
+  if(s->fd<0){
+   int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);if(fd<0)return -1;
+@@ -161,9 +170,15 @@
+  struct af_pd_sample phase;
+  ssize_t sent;
+  const int rdi=q->command==2&&af_pd_rdi_enabled();
+- const enum af_pd_layout layout=af_pd_rdi_layout(get32(s->object,0x3b64),
+-                                                 get32(s->object,0x3b60));
+- if(q->command==2&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout==AF_PD_LAYOUT_FULL))&&
++ const unsigned width=get32(s->object,0x3b64),height=get32(s->object,0x3b60);
++ enum af_pd_layout layout=af_pd_rdi_layout(width,height);
++ if(rdi&&af_pd_property(TALKMAN_NATIVE_PDAF_PROP)){
++  if(s->native_pdaf)
++   layout=af_pd_native_rdi_layout(width,height);
++  else if(!af_pd_property(TALKMAN_NATIVE_MODES_PROP)&&width==4992&&height==3744)
++   layout=AF_PD_LAYOUT_FULL; /* v25 mode 0, AF sees the cropped CAMIF view. */
++ }
++ if(q->command==2&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout!=AF_PD_LAYOUT_LEGACY))&&
+     af_pd_enabled()&&af_measure_attach_pd(s,q->frame,rdi?layout:AF_PD_LAYOUT_LEGACY,&phase)){
+   /* The normalized Clark position is only a contrast AF seed. An
+    * acknowledged DAC plus the existing frame gate is required for phase. */
+@@ -211,7 +226,9 @@
+ }
+ static int move(struct af_live *s,const struct af_reply *r,uint32_t frame){
+  uint32_t action=r->original_result[1],target=r->original_result[2],delay=r->original_result[3];
+- if(!action||target==0xffffffffu||target==s->physical)return 0;
++ if(!action||target==0xffffffffu||
++    (target==s->physical&&(!s->pd_motor||s->physical_ack||
++      !af_pd_property(TALKMAN_NATIVE_PDAF_PROP))))return 0;
+  if(action!=2||target<621||target>1481||delay>50)return -1;
+  talkman_native_move_cb cb=(talkman_native_move_cb)(uintptr_t)get32(s->object,0x596c);
+  uint32_t index=get32(s->object,0x10d4);if(index>999)return -2;
+@@ -229,6 +246,8 @@
+  int status=state==4?1:(state==5?2:3);
+  if(s->caf){
+   if(state==4||state==5)s->caf_terminal=state;
++  if(s->last_status==6&&(state==1||state==2)&&af_pd_property(TALKMAN_NATIVE_MODES_PROP))
++   LOG("NATIVE_CAF_RETRIGGER frame=%u state=%u physical=%u source=NIPS",frame,state,s->physical);
+   if(state==6)status=s->caf_terminal==4?1:(s->caf_terminal==5?2:3);
+   if(s->caf_locked&&(state==4||state==5||(state==6&&s->caf_terminal))){s->phase=3;s->last_status=s->caf_terminal;}
+  }else if(state==4||state==5){s->deadline=0;s->phase=3;}
+@@ -238,7 +257,9 @@
+ static int begin(struct af_live *s,void *out,int caf){
+  if(!utilities()||!s->owned||!af_view_supported(s)||!af_roi_supported(s)||get32(s->object,0x3d5c)!=(caf?3u:2u))return 0;
+  uint32_t index=get32(s->object,0x10d4);if(index>999)return 0;
+- if(!s->physical)s->physical=621+860*(999-index)/1000u;
++ if(!s->physical||(af_pd_property(TALKMAN_NATIVE_MODES_PROP)&&!s->physical_ack))
++  s->physical=af_pd_property(TALKMAN_NATIVE_MODES_PROP)?
++      talkman_af_dac_from_index(index):621+860*(999-index)/1000u;
+  struct af_request q={.command=1,.mode=caf?1u:0u,
+   .controls=caf&&s->runmode==2&&af_video_enabled()?4u:0u};struct af_reply r={0};q.frame=get32(s->object,0x5984);
+  if(exchange(s,&q,&r))return 0;
+@@ -254,6 +275,8 @@
+  char frame_gate[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.afframe",frame_gate);
+  s->frame_gate=!strcmp(frame_gate,"1");s->pending_terminal=0;
+  s->pd_motor=s->frame_gate&&af_pd_motor_enabled();
++ s->native_pdaf=af_pd_property(TALKMAN_NATIVE_MODES_PROP)&&
++     af_pd_property(TALKMAN_NATIVE_PDAF_PROP)&&native_pdaf_installed();
+  s->lens_frame=(struct af_lens_frame){0};
+  char hpf[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.afhpf",hpf);
+  s->windows_hpf=!strcmp(hpf,"1");
+@@ -378,8 +401,24 @@
+  }
+  if(s&&type==6&&!s->caf&&enabled()&&begin(s,out,0)){pthread_mutex_unlock(&guard);return 1;}
+  if(s&&type==6&&enabled())LOG("NATIVE_AF_REQUEST mode=%u owner=%d fullViewport=%d sensor=%ux%u crop=%u/%u/%u/%u pp=%u/%u/%u/%u out=%u/%u",get32(obj,0x3d5c),s->owned,s->full,get32(obj,0x3b64),get32(obj,0x3b60),get32(obj,0x5940),get32(obj,0x5944),get32(obj,0x5948),get32(obj,0x594c),get32(obj,0x5950),get32(obj,0x5954),get32(obj,0x5958),get32(obj,0x595c),get32(obj,0x5960),get32(obj,0x5964));
++ unsigned old_width=type==3?get32(obj,0x3b64):0,old_height=type==3?get32(obj,0x3b60):0;
+  int result=original(parameter,out,obj);
+- if(s&&type==3){s->physical_ack=0;memset(&s->aec,0,sizeof(s->aec));s->sensor_start=now_us();}
++ if(s&&type==3){
++  s->physical_ack=0;memset(&s->aec,0,sizeof(s->aec));s->sensor_start=now_us();
++  if(s->owned&&af_pd_property(TALKMAN_NATIVE_MODES_PROP)){
++   unsigned width=get32(obj,0x3b64),height=get32(obj,0x3b60);
++   if(width!=old_width||height!=old_height){
++    LOG("NATIVE_AF_READOUT from=%ux%u to=%ux%u mode=%u",
++        old_width,old_height,width,height,get32(obj,0x3d5c));
++    if(s->phase==1||s->phase==3){
++     /* The saved BF ROI belongs to the old CAMIF. Publish the new
++      * donor configuration before requesting another Windows grid. */
++     memcpy(s->backup,s->object+0x3c18,sizeof(s->backup));
++     restore(s,out,"sensor-readout-change",get32(obj,0x5984));
++    }
++   }
++  }
++ }
+  if(s&&s->owned&&type==17&&result){
+   float seconds,gain;memcpy(&seconds,(const uint8_t *)parameter+36,4);memcpy(&gain,(const uint8_t *)parameter+28,4);
+   af_native_aec_update(&s->aec,get32(parameter,8),seconds,gain,now_us());
+@@ -419,14 +458,29 @@
+   pthread_mutex_unlock(&guard);return;
+  }
+  clear_output(s,out,frame);++s->frames;
+- if(!(get32(stats,0)&4)||!bf||!af_geometry_accept(&s->geometry,bf)||now_us()<s->settling||
+-  (s->frame_gate&&!af_lens_frame_accept(&s->lens_frame,frame))||
+-  (s->last_frame&&(int32_t)(frame-s->last_frame)<=0)){
++ const int have_bf=(get32(stats,0)&4)&&bf;
++ const int window_ready=have_bf&&af_geometry_accept(&s->geometry,bf);
++ const int motor_ready=now_us()>=s->settling&&
++     (!s->frame_gate||af_lens_frame_accept(&s->lens_frame,frame));
++ const int new_frame=!s->last_frame||(int32_t)(frame-s->last_frame)>0;
++ if(!window_ready||!motor_ready||!new_frame){
+   if(++s->invalid_frames>90)restore(s,out,"configuration-or-statistics-timeout",frame);
+   else{
+-   if((s->frames<=3||s->frames%30==0)&&(get32(stats,0)&4)&&bf)
+-    LOG("WAIT_ORIGINAL_WINDOW frame=%u generation=%u expected=%u grid=%ux%u expectedGrid=%ux%u count=%u expectedCount=%u",frame,bf->config_id,s->geometry.generation,bf->h,bf->v,s->geometry.h,s->geometry.v,bf->count[0][0],s->geometry.pixels/4);
+-   if(s->frames<=3)config_output(s);publish(s,out,3);
++   if((s->frames<=3||s->frames%30==0)&&have_bf){
++    const int native=af_pd_property(TALKMAN_NATIVE_MODES_PROP);
++    if(!native||!window_ready)
++     LOG("WAIT_ORIGINAL_WINDOW frame=%u generation=%u expected=%u grid=%ux%u expectedGrid=%ux%u count=%u expectedCount=%u",frame,bf->config_id,s->geometry.generation,bf->h,bf->v,s->geometry.h,s->geometry.v,bf->count[0][0],s->geometry.pixels/4);
++    else
++     LOG("NATIVE_AF_WAIT_FRAME frame=%u generation=%u motor_ready=%d new_frame=%d",
++         frame,bf->config_id,motor_ready,new_frame);
++   }
++   if(s->frames<=3)config_output(s);
++   else if(!window_ready&&s->frames%15==0&&af_pd_property(TALKMAN_NATIVE_MODES_PROP)){
++    LOG("NATIVE_AF_BF_RETRY frame=%u generation=%u expected=%ux%u",
++        frame,s->geometry.generation,s->geometry.h,s->geometry.v);
++    config_output(s);
++   }
++   publish(s,out,3);
+   }
+   pthread_mutex_unlock(&guard);return;
+  }
+@@ -483,7 +537,8 @@
+   if(success){
+    uint32_t index=get32(obj,0x10d4);
+    if(s->physical_ack)s->physical=physical;
+-   else if(index<=999)s->physical=621+860*(999-index)/1000u;
++   else if(index<=999)s->physical=af_pd_property(TALKMAN_NATIVE_MODES_PROP)?
++       talkman_af_dac_from_index(index):621+860*(999-index)/1000u;
+   }
+  }
+  pthread_mutex_unlock(&guard);
+--- a/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
+@@ -78,10 +78,16 @@
+  }
+  /* On Clark +4 may also be the inline plane array. USERPTR is the
+   * shared fd for this queue. Check the completed, CPU-readable branch. */
++ const int native_rdi=af_pd_property(TALKMAN_NATIVE_MODES_PROP)&&
++     af_pd_property(TALKMAN_NATIVE_PDAF_PROP);
++ int native_capacity=0;
++ if(native_rdi)
++  for(unsigned i=0;i<TALKMAN_NATIVE_MODE_COUNT;++i)
++   native_capacity|=capacity==4*talkman_native_modes[i].width;
+  int mapped=frame&&raw&&(uintptr_t)raw%4096==0&&
+      buffer.type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE&&
+      buffer.memory==V4L2_MEMORY_USERPTR&&buffer.length==1&&buffer.m.planes&&
+-     !buffer.m.planes[0].data_offset&&capacity==AF_PD_CLARK_RDI_CAPACITY&&used<=capacity&&
++     !buffer.m.planes[0].data_offset&&(capacity==AF_PD_CLARK_RDI_CAPACITY||native_capacity)&&used<=capacity&&
+      !(buffer.flags&V4L2_BUF_FLAG_ERROR)&&
+      buffer.m.planes[0].m.userptr==get32(divert,8)&&
+      (uintptr_t)raw!=(uintptr_t)buffer.m.planes+480;
+@@ -101,7 +107,7 @@
+       " flags=0x%x used=%u capacity=%u mapped=%d",
+       identity,frame,buffer.index,buffer.memory,buffer.length,buffer.flags,
+       used,capacity,mapped);
+-  if(mapped&&report<2)
++  if(mapped&&capacity==AF_PD_CLARK_RDI_CAPACITY&&report<2)
+    af_measure_pd_diagnostic(raw,identity,frame,buffer.index,used);
+  }
+  if(!usable)return;
+@@ -230,6 +236,18 @@
+   }while((!f&&m->measured.wb_received)||(!rgb&&s->rgb_wire));
+  }
+  if(f){q->flags|=32u;memcpy(&q->histogram,&f->histogram,sizeof(q->histogram));attached=1;}
+- if(rgb&&s->rgb_wire)memcpy(&s->rgb_wire->rgb,rgb,sizeof(*rgb));
++ if(rgb&&s->rgb_wire){
++  if(s->rgb_reports<8&&af_pd_property(TALKMAN_NATIVE_MODES_PROP)){
++   uint64_t count=0,sum=0;
++   for(unsigned i=0;i<rgb->grid.h*rgb->grid.v;++i){
++    count+=rgb->grid.count[0][i];
++    sum+=rgb->grid.sum[0][i];
++   }
++   LOG("NATIVE_AF_BG frame=%u grid=%ux%u region=%ux%u sum0=%llu count0=%llu",
++       q->frame,rgb->grid.h,rgb->grid.v,rgb->grid.region_w,rgb->grid.region_h,
++       (unsigned long long)sum,(unsigned long long)count);
++  }
++  memcpy(&s->rgb_wire->rgb,rgb,sizeof(*rgb));
++ }
+  pthread_mutex_unlock(&measure_guard);return attached;
+ }
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
+@@ -3,6 +3,7 @@
+ 
+ #include <stddef.h>
+ #include <stdint.h>
++#include "../sensors/imx230_long_exposure/native_modes.h"
+ 
+ enum {
+     AF_PD_COLUMNS = 16,
+@@ -25,6 +26,10 @@
+     AF_PD_LAYOUT_LEGACY = 0,
+     AF_PD_LAYOUT_FULL,
+     AF_PD_LAYOUT_WIDE,
++    AF_PD_LAYOUT_DCC2,
++    AF_PD_LAYOUT_DCC3,
++    AF_PD_LAYOUT_DCC11,
++    AF_PD_LAYOUT_DCC12,
+ };
+ 
+ static inline enum af_pd_layout af_pd_rdi_layout(unsigned width, unsigned height)
+@@ -38,6 +43,46 @@
+     return AF_PD_LAYOUT_LEGACY;
+ }
+ 
++static inline enum af_pd_layout af_pd_native_rdi_layout(unsigned width, unsigned height)
++{
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i)
++        if (talkman_native_modes[i].width == width && talkman_native_modes[i].height == height)
++            return (enum af_pd_layout)(AF_PD_LAYOUT_DCC2 + i);
++    return af_pd_rdi_layout(width, height);
++}
++
++struct af_pd_geometry {
++    unsigned x0, y0, dx, dy;
++};
++
++static inline unsigned af_pd_native_pitch(unsigned extent, unsigned cells, unsigned binning)
++{
++    const unsigned clark = AF_PD_CLARK_PITCH / binning;
++    const unsigned fits = extent / cells;
++    return (fits < clark ? fits : clark) & ~1u;
++}
++
++/* Model a centered regular Clark grid in the DCC output coordinates.
++ * Limit the physical pitch to the donor grid and fit all 16x12 cells.
++ * The Windows callback supplies these four words separately from DCC. */
++static inline struct af_pd_geometry af_pd_native_geometry(const struct talkman_native_mode *mode)
++{
++    unsigned dx = af_pd_native_pitch(mode->width, AF_PD_COLUMNS, mode->binning);
++    unsigned dy = af_pd_native_pitch(mode->height, AF_PD_ROWS, mode->binning);
++    return (struct af_pd_geometry){
++        ((mode->width - AF_PD_COLUMNS * dx) / 2) & ~1u,
++        ((mode->height - AF_PD_ROWS * dy) / 2) & ~1u,
++        dx, dy
++    };
++}
++
++static inline const struct talkman_native_mode *af_pd_layout_mode(enum af_pd_layout layout)
++{
++    if (layout < AF_PD_LAYOUT_DCC2 || layout > AF_PD_LAYOUT_DCC12)
++        return NULL;
++    return &talkman_native_modes[layout - AF_PD_LAYOUT_DCC2];
++}
++
+ struct af_pd_cell {
+     int16_t phase;
+     uint8_t confidence;
+@@ -217,9 +262,22 @@
+     return layout == AF_PD_LAYOUT_FULL ? 88 : AF_PD_CLARK_Y0;
+ }
+ 
++static inline int af_pd_window_valid(int row, enum af_pd_layout layout)
++{
++    return af_pd_layout_mode(layout) ||
++        af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT;
++}
++
+ static inline int32_t af_pd_window_defocus(const uint16_t *slopes, int phase,
+     int col, int row, enum af_pd_layout layout)
+ {
++    const struct talkman_native_mode *mode = af_pd_layout_mode(layout);
++    if (mode) {
++        const struct af_pd_geometry g = af_pd_native_geometry(mode);
++        const int x = mode->x + (g.x0 + col * g.dx + g.dx / 2) * mode->binning;
++        const int y = mode->y + (g.y0 + row * g.dy + g.dy / 2) * mode->binning;
++        return af_pd_mft_defocus(af_pd_clark_defocus(slopes, phase, x, y));
++    }
+     const int x = AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
+     const int y = af_pd_window_y0(layout) + row * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
+     return af_pd_mft_defocus(af_pd_clark_defocus(slopes, phase, x, y));
+@@ -242,7 +300,7 @@
+             unsigned i = col * AF_PD_ROWS + row;
+             out->confidence[i] = cell->confidence;
+             out->defocus[i] = 0;
+-            if (af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT &&
++            if (af_pd_window_valid(row, layout) &&
+                 cell->phase != -512)
+                 out->defocus[i] = af_pd_window_defocus(slopes, cell->phase, col, row, layout);
+         }
+@@ -265,7 +323,7 @@
+             unsigned i = col * AF_PD_ROWS + row;
+             int target = (int)physical - vectors->defocus[i];
+             if (grid->cells[row * AF_PD_COLUMNS + col].phase == -512 ||
+-                af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH > AF_PD_SENSOR_HEIGHT ||
++                !af_pd_window_valid(row, layout) ||
+                 target < 621 || target > 1481)
+                 vectors->confidence[i] = 0;
+             usable += vectors->confidence[i] >= AF_PD_NIPS_MIN_CONFIDENCE;
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
+@@ -58,7 +58,7 @@
+     return sample->magic == AF_PD_WIRE_MAGIC && frame && frame == sample->frame &&
+         (sample->identity & 0xffff0000u) &&
+         (!identity || (sample->identity >> 16) == (identity >> 16)) &&
+-        sample->motor <= 1 && sample->layout <= AF_PD_LAYOUT_WIDE && sample->received_us &&
++        sample->motor <= 1 && sample->layout <= AF_PD_LAYOUT_DCC12 && sample->received_us &&
+         now >= sample->received_us && now - sample->received_us <= AF_PD_MAX_AGE_US;
+ }
+ 

@@ -1,0 +1,9 @@
+Task: SENSOR TEMPERATURE SAMPLES MISSING ON v21. Output directory: <out>.
+Allowed source areas: the sensor temperature producer from camera-re7-20261203/temp (find its sources in the tree: the tlit0/tlcl0 shim, the patched Clark sensor module overlay, camera/windows_arc temperature consumer), kernel msm_sensor.c talkman_sensor_temp code (separate kernel patch), init rc only as separate patch.
+Facts on v21 (sensortemp=1, kernel param talkman_sensor_temp=Y):
+- logcat: `TalkmanSensorTemp: SENSOR_TEMP_ENABLE fd=25 rc=0` 5x, but only ONE ARC request got a sample: `ARC_SENSOR_TEMP source=imx230 c=41` (08:12:52, flash_off shot); the others: `ARC_SENSOR_TEMP source=T20 reason=no-eligible-sample first_us=.. last_us=..` (5x). No per-sample producer lines visible.
+- kernel: /sys/module/msm_sensor/parameters/talkman_sensor_temperature = -128 after the series (kernel path produced nothing or expired).
+1. Find why samples are rare/absent (sampling only after completed native write tables with >=1 s spacing, group hold, AE static -> no writes, sample age 2 s vs ARC timing, ZSL/RAW timing, record file /data/vendor/camera/imx230-temperature, kernel path conditions) using the code and the log timestamps.
+2. Fix so every rear still/HDR/FnF gets a fresh valid sample like Windows (Windows reads 0x013A per frame from embedded line; consider a periodic low-rate read while streaming), keep the 1 Hz I2C budget and safety, and make the kernel path and userspace path not fight (choose one as primary; explain).
+3. Add the logging needed to prove it on the phone and the exact test plan.
+- External lead: Windows camera temperature goes through icaros_cam_esp_thermal.sys (IOCTL_THERMAL_READ_TEMPERATURE, IOCTL_CAM_ESP_TZ_SET_TEMPERATURE, ACPI TZ70/MSHW1011); see section 2.6 of ZRODLA-ZEWNETRZNE-APARAT-20261204.md.

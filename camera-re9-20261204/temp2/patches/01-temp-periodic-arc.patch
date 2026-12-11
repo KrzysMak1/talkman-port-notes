@@ -1,0 +1,618 @@
+--- a/android-19/device/msft/talkman/camera/sensor_ack/Android.mk
++++ b/android-19/device/msft/talkman/camera/sensor_ack/Android.mk
+@@ -5,5 +5,7 @@
+ LOCAL_VENDOR_MODULE := true
+ LOCAL_MULTILIB := 32
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror -fvisibility=hidden
++# The optional stream worker has process lifetime.
++LOCAL_LDFLAGS := -Wl,-z,nodelete
+ LOCAL_SHARED_LIBRARIES := liblog
+ include $(BUILD_SHARED_LIBRARY)
+--- a/android-19/device/msft/talkman/camera/sensor_ack/sensor_ack.c
++++ b/android-19/device/msft/talkman/camera/sensor_ack/sensor_ack.c
+@@ -237,7 +237,7 @@
+     pthread_mutex_lock(&temp_guard);
+     int result;
+     if (!temp_enabled()) {
+-        temp_stop("property-off");
++        temp_disable();
+         errno = saved;
+         result = tlio0(fd, request, argument);
+         saved = errno;
+--- a/android-19/device/msft/talkman/camera/sensor_ack/sensor_temperature.h
++++ b/android-19/device/msft/talkman/camera/sensor_ack/sensor_temperature.h
+@@ -12,53 +12,87 @@
+ #ifndef TALKMAN_TEMP_PATH
+ #define TALKMAN_TEMP_PATH "/data/vendor/camera/imx230-temperature"
+ #endif
+-#define TALKMAN_TEMP_MAGIC 0x31504d54u
++#define TALKMAN_TEMP_MAGIC 0x32504d54u
++#define TALKMAN_TEMP_READ_INTERVAL_US 1000000u
+ #define TALKMAN_TEMP_MAX_AGE_US 2000000u
++#define TALKMAN_TEMP_MAX_AFTER_US 1500000u
++#define TALKMAN_TEMP_HISTORY_US 300000000u
++#define TALKMAN_TEMP_HISTORY_SIZE 300
++#define TALKMAN_TEMP_MAX_FRAMES 3
+ 
+ struct talkman_temp_sample {
+-    uint64_t time_us;
++    uint64_t time_us, start_us, stop_us;
+     int32_t celsius;
+-    uint32_t reserved;
++    uint32_t generation;
+ };
+-
+ struct talkman_temp_record {
+-    uint32_t magic;
+-    uint32_t generation;
+-    uint64_t start_us;
+-    struct talkman_temp_sample samples[3]; /* Newest first, one stream only. */
++    uint32_t magic, count, next, reserved;
++    struct talkman_temp_sample samples[TALKMAN_TEMP_HISTORY_SIZE];
++};
++_Static_assert(sizeof(struct talkman_temp_record) == 9616, "temperature IPC ABI");
++
++enum talkman_temp_status {
++    TEMP_OK, TEMP_RAW_CLOCK, TEMP_RAW_TOO_OLD, TEMP_OPEN, TEMP_RECORD, TEMP_UNLOCKED,
++    TEMP_NO_STREAM, TEMP_NO_NEAR_SAMPLE,
+ };
+-_Static_assert(sizeof(struct talkman_temp_record) == 64, "temperature IPC ABI");
+ 
+-/* The writer holds an exclusive lock on the current immutable inode. A
+- * released lock identifies a stopped or dead writer, even across a reboot. */
+-static inline int talkman_temp_read(uint64_t now, uint64_t first, uint64_t last,
+-                                   struct talkman_temp_sample *sample)
++static inline enum talkman_temp_status talkman_temp_snapshot(struct talkman_temp_record *record)
+ {
+-    if (!first || last < first || now < last)
+-        return 0;
+-    int fd = open(TALKMAN_TEMP_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+-    if (fd < 0)
+-        return 0;
+-    struct talkman_temp_record record;
+-    struct stat st;
+-    int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+-                st.st_size == sizeof(record) &&
+-                pread(fd, &record, sizeof(record), 0) == sizeof(record) &&
+-                flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+-    close(fd);
+-    if (!valid || record.magic != TALKMAN_TEMP_MAGIC || !record.generation ||
+-        !record.start_us || record.start_us > first)
+-        return 0;
+-    for (unsigned i = 0; i < sizeof(record.samples) / sizeof(record.samples[0]); ++i) {
+-        struct talkman_temp_sample s = record.samples[i];
+-        if (s.time_us >= record.start_us && s.time_us <= first &&
+-            now - s.time_us <= TALKMAN_TEMP_MAX_AGE_US &&
+-            s.celsius > -128 && s.celsius <= 127) {
+-            *sample = s;
+-            return 1;
++    /* A reader can race rename and open the inode whose lock just expired. */
++    for (unsigned attempt = 0; attempt < 3; ++attempt) {
++        int fd = open(TALKMAN_TEMP_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++        if (fd < 0)
++            return TEMP_OPEN;
++        struct stat st;
++        int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) &&
++                    st.st_size == sizeof(*record) &&
++                    pread(fd, record, sizeof(*record), 0) == sizeof(*record);
++        int live = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
++        close(fd);
++        if (!valid || record->magic != TALKMAN_TEMP_MAGIC ||
++            record->count > TALKMAN_TEMP_HISTORY_SIZE ||
++            record->next >= TALKMAN_TEMP_HISTORY_SIZE)
++            return TEMP_RECORD;
++        if (live)
++            return TEMP_OK;
++    }
++    return TEMP_UNLOCKED;
++}
++
++static inline enum talkman_temp_status talkman_temp_select(
++    const struct talkman_temp_record *record, uint64_t now, uint64_t raw,
++    struct talkman_temp_sample *sample)
++{
++    if (!raw || now < raw)
++        return TEMP_RAW_CLOCK;
++    if (now - raw >= TALKMAN_TEMP_HISTORY_US)
++        return TEMP_RAW_TOO_OLD;
++    int stream = 0;
++    struct talkman_temp_sample after = {0};
++    for (unsigned i = 0; i < record->count; ++i) {
++        unsigned index = (record->next + TALKMAN_TEMP_HISTORY_SIZE - 1 - i) %
++                         TALKMAN_TEMP_HISTORY_SIZE;
++        struct talkman_temp_sample s = record->samples[index];
++        if (!s.generation || !s.start_us || raw < s.start_us ||
++            (s.stop_us && raw >= s.stop_us) || s.time_us < s.start_us ||
++            (s.stop_us && s.time_us >= s.stop_us) || s.time_us > now ||
++            s.celsius <= -128 || s.celsius > 127)
++            continue;
++        stream = 1;
++        if (s.time_us <= raw) {
++            if (raw - s.time_us <= TALKMAN_TEMP_MAX_AGE_US) {
++                *sample = s;
++                return TEMP_OK;
++            }
++        } else if (s.time_us - raw <= TALKMAN_TEMP_MAX_AFTER_US) {
++            after = s;
+         }
+     }
+-    return 0;
++    if (after.time_us) {
++        *sample = after;
++        return TEMP_OK;
++    }
++    return stream ? TEMP_NO_NEAR_SAMPLE : TEMP_NO_STREAM;
+ }
+ 
+ #endif
+--- a/android-19/device/msft/talkman/camera/sensor_ack/sensor_temperature.inc
++++ b/android-19/device/msft/talkman/camera/sensor_ack/sensor_temperature.inc
+@@ -28,11 +28,14 @@
+ _Static_assert(sizeof(struct temp_i2c_read) == 12 &&
+                __builtin_offsetof(struct temp_i2c_read, data) == 8, "compat sensor read");
+ 
++#define TEMP_WARMUP_US 120000u
++
+ static pthread_mutex_t temp_guard = PTHREAD_MUTEX_INITIALIZER;
+-static int temp_fd = -1, temp_record_fd = -1, temp_hold;
++static pthread_cond_t temp_changed = PTHREAD_COND_INITIALIZER;
++static int temp_fd = -1, temp_record_fd = -1, temp_hold, temp_hold_reported;
+ static uint32_t temp_generation;
+-static uint64_t temp_last_read;
+-static struct talkman_temp_record temp_record;
++static uint64_t temp_last_read, temp_start_us, temp_ready_us;
++static struct talkman_temp_record temp_record = {.magic = TALKMAN_TEMP_MAGIC};
+ 
+ #ifdef TALKMAN_TEMP_TEST
+ #define TEMP_LOG(...) ((void)0)
+@@ -49,25 +52,57 @@
+     return !strcmp(value, "1");
+ }
+ 
+-static void temp_clear_samples(void)
++static void temp_unpublish(void)
+ {
+     if (temp_record_fd >= 0) {
++        unlink(TALKMAN_TEMP_PATH);
+         close(temp_record_fd);
+         temp_record_fd = -1;
+-        unlink(TALKMAN_TEMP_PATH);
+     }
+-    memset(temp_record.samples, 0, sizeof(temp_record.samples));
++}
++
++static int temp_publish(void);
++
++static void temp_update_record(void)
++{
++    if (temp_publish() == 0)
++        return;
++    TEMP_LOG("SENSOR_TEMP_IPC_ERROR generation=%u errno=%d", temp_generation, errno);
++    temp_unpublish();
+ }
+ 
+ static void temp_stop(const char *reason)
+ {
+-    if (temp_fd >= 0)
+-        TEMP_LOG("SENSOR_TEMP_STOP fd=%d generation=%u reason=%s time_us=%llu",
+-                 temp_fd, temp_record.generation, reason, (unsigned long long)ack_now_us());
++    if (temp_fd < 0)
++        return;
++    uint64_t now = ack_now_us();
++    TEMP_LOG("SENSOR_TEMP_STOP fd=%d generation=%u reason=%s time_us=%llu",
++             temp_fd, temp_generation, reason, (unsigned long long)now);
+     (void)reason;
+-    temp_clear_samples();
++    int changed = 0;
++    for (unsigned i = 0; i < TALKMAN_TEMP_HISTORY_SIZE; ++i) {
++        struct talkman_temp_sample *sample = &temp_record.samples[i];
++        if (sample->generation != temp_generation)
++            continue;
++        sample->stop_us = now ? now : temp_start_us;
++        changed = 1;
++    }
+     temp_fd = -1;
+     temp_hold = 0;
++    temp_hold_reported = 0;
++    if (changed)
++        temp_update_record();
++    pthread_cond_signal(&temp_changed);
++}
++
++static void temp_disable(void)
++{
++    if (temp_fd >= 0)
++        temp_stop("property-off");
++    if (temp_record.count) {
++        temp_unpublish();
++        temp_record = (struct talkman_temp_record){.magic = TALKMAN_TEMP_MAGIC};
++    }
+ }
+ 
+ static int temp_ioctl(int fd, uint32_t type, void *setting)
+@@ -83,27 +118,29 @@
+     return result;
+ }
+ 
++static int temp_worker_start(void);
++
+ static void temp_start(int fd)
+ {
+     temp_stop("restart");
+     uint64_t now = ack_now_us();
+-    if (!now)
++    if (!now || temp_worker_start())
+         return;
+     struct ack_reg reg = {TEMP_ENABLE_REG, 1, 0};
+     struct ack_setting setting = {.regs = &reg, .size = 1, .addr_type = 2, .data_type = 1};
+     int result = temp_ioctl(fd, 2, &setting);
+-    TEMP_LOG("SENSOR_TEMP_ENABLE fd=%d rc=%d time_us=%llu", fd, result,
+-             (unsigned long long)now);
++    TEMP_LOG("SENSOR_TEMP_ENABLE fd=%d rc=%d errno=%d time_us=%llu", fd, result,
++             result ? errno : 0, (unsigned long long)now);
+     if (result)
+         return;
+     if (!++temp_generation)
+         ++temp_generation;
+     temp_fd = fd;
+-    temp_record = (struct talkman_temp_record){
+-        .magic = TALKMAN_TEMP_MAGIC, .generation = temp_generation, .start_us = now,
+-    };
+-    TEMP_LOG("SENSOR_TEMP_START fd=%d generation=%u time_us=%llu", fd, temp_generation,
+-             (unsigned long long)now);
++    temp_start_us = now;
++    temp_ready_us = ack_now_us() + TEMP_WARMUP_US;
++    pthread_cond_signal(&temp_changed);
++    TEMP_LOG("SENSOR_TEMP_START fd=%d generation=%u mode=periodic time_us=%llu",
++             fd, temp_generation, (unsigned long long)now);
+ }
+ 
+ static int temp_publish(void)
+@@ -115,11 +152,18 @@
+         fd = open(path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+     if (fd < 0)
+         return -1;
+-    if (flock(fd, LOCK_EX | LOCK_NB) ||
+-        write(fd, &temp_record, sizeof(temp_record)) != sizeof(temp_record) ||
+-        rename(path, TALKMAN_TEMP_PATH)) {
++    int ok = !flock(fd, LOCK_EX | LOCK_NB);
++    if (ok) {
++        ssize_t size = write(fd, &temp_record, sizeof(temp_record));
++        ok = size == sizeof(temp_record);
++        if (!ok && size >= 0)
++            errno = EIO;
++    }
++    if (!ok || rename(path, TALKMAN_TEMP_PATH)) {
++        int saved = errno;
+         close(fd);
+         unlink(path);
++        errno = saved;
+         return -1;
+     }
+     if (temp_record_fd >= 0)
+@@ -128,33 +172,33 @@
+     return 0;
+ }
+ 
+-static void temp_sample(int fd)
++static void temp_sample(int fd, uint64_t start)
+ {
+-    uint64_t start = ack_now_us();
+-    if (!start || (temp_last_read &&
+-        (start < temp_last_read || start - temp_last_read < 1000000u)))
+-        return;
+     struct temp_i2c_read payload = {.slave = 0x20, .reg = TEMP_READ_REG, .data_type = 1};
+     int result = temp_ioctl(fd, 1, &payload);
++    int error = result ? errno : 0;
+     uint64_t end = ack_now_us();
+     temp_last_read = end ? end : start;
+     int celsius = (int8_t)(uint8_t)payload.data;
+-    const char *status = "ok";
+-    if (result || payload.data > 255 || celsius == -128 || !end) {
+-        status = "invalid";
+-        temp_clear_samples();
+-    } else {
+-        memmove(&temp_record.samples[1], &temp_record.samples[0],
+-                sizeof(temp_record.samples) - sizeof(temp_record.samples[0]));
+-        temp_record.samples[0] = (struct talkman_temp_sample){end, celsius, 0};
+-        if (temp_publish()) {
+-            status = "ipc_error";
+-            temp_clear_samples();
+-        }
++    const char *status = "invalid";
++    if (!result && payload.data <= 255 && celsius != -128 && end) {
++        temp_record.samples[temp_record.next] = (struct talkman_temp_sample){
++            .time_us = end, .start_us = temp_start_us, .celsius = celsius,
++            .generation = temp_generation,
++        };
++        temp_record.next = (temp_record.next + 1) % TALKMAN_TEMP_HISTORY_SIZE;
++        if (temp_record.count < TALKMAN_TEMP_HISTORY_SIZE)
++            ++temp_record.count;
++        temp_update_record();
++        status = temp_record_fd >= 0 ? "ok" : "ipc_error";
+     }
+-    TEMP_LOG("SENSOR_TEMP_READ fd=%d generation=%u rc=%d c=%d status=%s time_us=%llu",
+-             fd, temp_record.generation, result, celsius, status, (unsigned long long)end);
++    TEMP_LOG("SENSOR_TEMP_READ fd=%d generation=%u rc=%d errno=%d c=%d status=%s start_us=%llu time_us=%llu",
++             fd, temp_generation, result, error, celsius, status,
++             (unsigned long long)start, (unsigned long long)end);
++    (void)error;
+     (void)status;
++    if (error == EHOSTDOWN || error == EBUSY)
++        temp_stop("kernel-rejected-read");
+ }
+ 
+ struct temp_controls {
+@@ -204,6 +248,76 @@
+     return rear;
+ }
+ 
++/* Run under temp_guard. A deadline of zero means the worker can sleep
++ * until a stream transition or release of group hold. */
++static uint64_t temp_poll(void)
++{
++    if (temp_fd < 0)
++        return 0;
++    if (!temp_enabled()) {
++        temp_disable();
++        return 0;
++    }
++    uint64_t due = temp_last_read + TALKMAN_TEMP_READ_INTERVAL_US;
++    if (!temp_last_read || due < temp_ready_us)
++        due = temp_ready_us;
++    uint64_t now = ack_now_us();
++    if (!now || now < due)
++        return due;
++    if (temp_hold) {
++        if (!temp_hold_reported) {
++            TEMP_LOG("SENSOR_TEMP_PAUSE fd=%d generation=%u reason=group-hold time_us=%llu",
++                     temp_fd, temp_generation, (unsigned long long)now);
++            temp_hold_reported = 1;
++        }
++        return 0;
++    }
++    if (!temp_is_rear(temp_fd, ack_prepare(temp_fd))) {
++        temp_stop("worker-fd-changed");
++        return 0;
++    }
++    temp_sample(temp_fd, now);
++    return temp_fd < 0 ? 0 : temp_last_read + TALKMAN_TEMP_READ_INTERVAL_US;
++}
++
++#ifndef TALKMAN_TEMP_TEST_MANUAL
++static void *temp_worker(void *arg)
++{
++    (void)arg;
++    pthread_mutex_lock(&temp_guard);
++    for (;;) {
++        uint64_t due = temp_poll();
++        if (!due) {
++            pthread_cond_wait(&temp_changed, &temp_guard);
++            continue;
++        }
++        struct timespec deadline = {due / 1000000u, (due % 1000000u) * 1000u};
++        pthread_cond_clockwait(&temp_changed, &temp_guard, CLOCK_MONOTONIC, &deadline);
++    }
++    return NULL;
++}
++#endif
++
++static int temp_worker_start(void)
++{
++#ifndef TALKMAN_TEMP_TEST_MANUAL
++    static int started;
++    if (!started) {
++        pthread_t thread;
++        int rc = pthread_create(&thread, NULL, temp_worker, NULL);
++        if (rc) {
++            TEMP_LOG("SENSOR_TEMP_WORKER_ERROR errno=%d", rc);
++            return rc;
++        }
++        pthread_detach(thread);
++        started = 1;
++    }
++#else
++    (void)temp_poll;
++#endif
++    return 0;
++}
++
+ static void temp_observe(int fd, unsigned long request, const struct ack_cfg *cfg,
+                          int result, int rear)
+ {
+@@ -234,8 +348,13 @@
+     }
+     if (fd != temp_fd)
+         return;
+-    if (c.hold != -1)
++    if (c.hold != -1 && temp_hold != (c.hold != 0)) {
+         temp_hold = c.hold != 0;
+-    if (!temp_hold)
+-        temp_sample(fd);
++        if (!temp_hold && temp_hold_reported) {
++            TEMP_LOG("SENSOR_TEMP_RESUME fd=%d generation=%u reason=group-hold-released time_us=%llu",
++                     temp_fd, temp_generation, (unsigned long long)ack_now_us());
++            temp_hold_reported = 0;
++        }
++        pthread_cond_signal(&temp_changed);
++    }
+ }
+--- a/android-19/device/msft/talkman/camera/windows_arc/sensor_temperature_worker.inc
++++ b/android-19/device/msft/talkman/camera/windows_arc/sensor_temperature_worker.inc
+@@ -2,11 +2,18 @@
+  * with the original Windows setter independently of the gain/ISO inputs. */
+   int temp=20;
+   if(real_raw){
+-   const char *input=getenv("TALKMAN_SENSOR_TEMP");
++   const char *input=getenv("TALKMAN_SENSOR_TEMP_FRAMES");
++   int per_frame=input!=NULL;
++   if(per_frame){
++    for(unsigned i=0;i<n&&input;i++){
++     input=strchr(input,',');
++     if(input)++input;
++    }
++   }else input=getenv("TALKMAN_SENSOR_TEMP");
+    if(input){
+     char *end;
+     long celsius=strtol(input,&end,10);
+-    if(end!=input&&!*end&&celsius>-128&&celsius<=127){
++    if(end!=input&&(!*end||(per_frame&&*end==','))&&celsius>-128&&celsius<=127){
+      temp=(int)celsius;
+      if(FN(f3,0x100bfe0c)(image,(uintptr_t)"NIPA.SensorTemperature",(uintptr_t)temp))return 130;
+ #ifdef TALKMAN_LOG_TEMP_STASH
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -94,7 +94,7 @@
+  *w=hd[2];*h=hd[3];return 0;
+ }
+ static int prop_on(const char *name){char v[PROP_VALUE_MAX]={0};__system_property_get(name,v);return !strcmp(v,"1");}
+-static uint64_t now_us(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000u+t.tv_nsec/1000u;}
++static uint64_t now_us(void){struct timespec t;if(clock_gettime(CLOCK_MONOTONIC,&t))return 0;return (uint64_t)t.tv_sec*1000000u+t.tv_nsec/1000u;}
+ /* Latest really forwarded original AWB result + gamma curve for this camera
+  * (written by the original-AWB bridge). 0 on success. */
+ static int read_3a(uint32_t camera,struct talkman_3a_live *out){
+@@ -152,34 +152,96 @@
+  * Windows .nar ArtisticHDR from Arc.HDR_ArcSoft.Config[Artistic]); written at out_offset of the output. */
+ /* zoom: NULL, or "factor,width,height" = Windows zoom through the original ARC scaler (R17); the harness
+  * then writes the LowRes output as lowres.bin and w,h are the target size. */
+-/* The pinned harness accepts one scalar per run. Use a sample from the
+- * active generation preceding every RAW timestamp, or leave Icaros at T20. */
+-static int set_sensor_temperature(const int *packets,unsigned count)
++static const char *temperature_status(enum talkman_temp_status status)
+ {
+- uint64_t first=UINT64_MAX,last=0;
++ static const char *const names[]={
++  "ok","raw-clock","raw-too-old","record-open","record-invalid","producer-unlocked",
++  "no-matching-stream","no-near-sample",
++ };
++ return names[status];
++}
++
++static int set_sensor_temperature(const int *packets,unsigned count,int per_frame)
++{
++ if(!per_frame)count=1; /* Legacy LLF/DNG workers accept one scalar. */
++ struct talkman_temp_record record;
++ struct talkman_temp_sample samples[TALKMAN_TEMP_MAX_FRAMES];
++ enum talkman_temp_status statuses[TALKMAN_TEMP_MAX_FRAMES];
++ uint64_t raw_us[TALKMAN_TEMP_MAX_FRAMES]={0};
+  for(unsigned i=0;i<count;i++){
+-  uint64_t ns;
+-  if(pread(packets[i],&ns,sizeof(ns),40)!=sizeof(ns)||!ns){
+-   LOG("ARC_SENSOR_TEMP source=T20 reason=missing-raw-timestamp");
+-   return 0;
++  uint64_t ns=0;
++  if(pread(packets[i],&ns,sizeof(ns),40)==sizeof(ns))
++   raw_us[i]=ns/1000u;
++ }
++
++ uint64_t entered=now_us(),now;
++ int ipc_error;
++ for(;;){
++  enum talkman_temp_status ipc=talkman_temp_snapshot(&record);
++  ipc_error=ipc==TEMP_OPEN?errno:0;
++  now=now_us();
++  int pending=0;
++  for(unsigned i=0;i<count;i++){
++   uint64_t raw=raw_us[i];
++   statuses[i]=ipc==TEMP_OK?talkman_temp_select(&record,now,raw,&samples[i]):ipc;
++   int may_arrive=statuses[i]==TEMP_NO_NEAR_SAMPLE||statuses[i]==TEMP_NO_STREAM||
++                  (statuses[i]==TEMP_OPEN&&ipc_error==ENOENT);
++   if(may_arrive&&raw&&raw<=now&&now-raw<TALKMAN_TEMP_MAX_AFTER_US)
++    pending=1;
+   }
+-  uint64_t us=ns/1000u;
+-  if(us<first)first=us;
+-  if(us>last)last=us;
++  /* A fast first still can arrive before the first periodic read. Let the
++   * worker use its normal slot and keep the delay bounded on failure. */
++  if(!per_frame||!pending||!entered||now<entered||now-entered>=1000000u)
++   break;
++  usleep(25000);
+  }
+- struct talkman_temp_sample sample;
+- if(!talkman_temp_read(now_us(),first,last,&sample)){
+-  LOG("ARC_SENSOR_TEMP source=T20 reason=no-eligible-sample first_us=%llu last_us=%llu",
+-      (unsigned long long)first,(unsigned long long)last);
+-  return 0;
++
++ int values[TALKMAN_TEMP_MAX_FRAMES]={-128,-128,-128};
++ unsigned matched=0;
++ for(unsigned i=0;i<count;i++){
++  uint64_t raw=raw_us[i];
++  if(!raw){
++   LOG("ARC_SENSOR_TEMP source=T20 frame=%u reason=missing-raw-timestamp",i);
++   continue;
++  }
++  enum talkman_temp_status status=statuses[i];
++  if(status!=TEMP_OK){
++   LOG("ARC_SENSOR_TEMP source=T20 frame=%u reason=%s errno=%d raw_us=%llu now_us=%llu wait_us=%llu",
++       i,temperature_status(status),ipc_error,(unsigned long long)raw,(unsigned long long)now,
++       (unsigned long long)(now>=entered?now-entered:0));
++   continue;
++  }
++  struct talkman_temp_sample sample=samples[i];
++  values[i]=sample.celsius;
++  ++matched;
++  int64_t delta=(int64_t)raw-(int64_t)sample.time_us;
++  LOG("ARC_SENSOR_TEMP source=imx230 frame=%u c=%d generation=%u sample_us=%llu raw_us=%llu now_us=%llu raw_minus_sample_us=%lld wait_us=%llu",
++      i,sample.celsius,sample.generation,(unsigned long long)sample.time_us,
++      (unsigned long long)raw,(unsigned long long)now,(long long)delta,
++      (unsigned long long)(now>=entered?now-entered:0));
+  }
+- char value[8];
+- snprintf(value,sizeof(value),"%d",sample.celsius);
+- if(setenv("TALKMAN_SENSOR_TEMP",value,1))return 0;
+- LOG("ARC_SENSOR_TEMP source=imx230 c=%d sample_us=%llu first_us=%llu last_us=%llu",
+-      sample.celsius,(unsigned long long)sample.time_us,(unsigned long long)first,
+-      (unsigned long long)last);
+- return 1;
++ if(!matched)
++  return 0;
++ char value[24];
++ if(per_frame){
++  snprintf(value,sizeof(value),"%d,%d,%d",values[0],values[1],values[2]);
++  if(!setenv("TALKMAN_SENSOR_TEMP_FRAMES",value,1))
++   return 1;
++ }else if(values[0]!=-128){
++  snprintf(value,sizeof(value),"%d",values[0]);
++  if(!setenv("TALKMAN_SENSOR_TEMP",value,1))
++   return 1;
++ }else return 0;
++ LOG("ARC_SENSOR_TEMP source=T20 reason=env-error errno=%d",errno);
++ return 0;
++}
++
++static const char *temperature_worker(const char *exe)
++{
++ if(!strcmp(exe,ANALYZER_EXE))return "/vendor/bin/talkman-icaros-temp-analyzer";
++ if(!strcmp(exe,HDR_EXE))return "/vendor/bin/talkman-icaros-temp-hdr";
++ if(!strcmp(exe,FNF_EXE))return "/vendor/bin/talkman-icaros-temp-fnf";
++ return NULL;
+ }
+ static int run_pipe_z(const char *exe,uint32_t camera,const int *packets,unsigned count,int output,uint32_t w,uint32_t h,uint32_t *elapsed,const char *hdr_config,size_t out_offset,const char *zoom);
+ static int run_pipe(const char *exe,uint32_t camera,const int *packets,unsigned count,int output,uint32_t w,uint32_t h,uint32_t *elapsed,const char *hdr_config,size_t out_offset){
+@@ -211,17 +273,14 @@
+    char l[48];snprintf(l,sizeof l,"%u,%u,%u",isp_q8[0]?isp_q8[0]:256,isp_q8[1]?isp_q8[1]:256,isp_q8[2]?isp_q8[2]:256);
+    setenv("TALKMAN_ARC_INPUTS","1",1);setenv("TALKMAN_ISP_DG_Q8",l,1);
+   }
++  unsetenv("TALKMAN_SENSOR_TEMP");
++  unsetenv("TALKMAN_SENSOR_TEMP_FRAMES");
+   if(camera==0&&prop_on(TALKMAN_TEMP_PROP)){
+-   unsetenv("TALKMAN_SENSOR_TEMP");
+-   /* The stock worker gates the stash setter with arc_inputs. Use the
+-    * temperature-only worker when the other Windows inputs are off. */
+-   if(!add_inputs){
+-    const char *worker=!strcmp(exe,HDR_EXE)?"/vendor/bin/talkman-icaros-temp-hdr":
+-                         !strcmp(exe,FNF_EXE)?"/vendor/bin/talkman-icaros-temp-fnf":
+-                                              "/vendor/bin/talkman-icaros-temp-analyzer";
+-    if(access(worker,X_OK))LOG("ARC_SENSOR_TEMP source=T20 reason=worker-unavailable");
+-    else if(set_sensor_temperature(packets,count))exe=worker;
+-   }else set_sensor_temperature(packets,count);
++   const char *worker=temperature_worker(exe);
++   if(worker){
++    if(access(worker,X_OK))LOG("ARC_SENSOR_TEMP source=T20 reason=worker-unavailable errno=%d",errno);
++    else if(set_sensor_temperature(packets,count,1))exe=worker;
++   }else if(add_inputs)set_sensor_temperature(packets,count,0);
+   }else if(add_inputs&&camera==0){
+    /* Preserve the legacy R02 kernel input when the userspace trial is off. */
+    int tf=open("/sys/module/msm_sensor/parameters/talkman_sensor_temperature",O_RDONLY|O_CLOEXEC);

@@ -1,0 +1,186 @@
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+@@ -311,6 +311,17 @@
+     private static final long lumia_precapture_done_timeout_c = 10000;
+     private int lumia_precapture_out_frames = 0;
+     private long lumia_precapture_last_frame = -1;
++    private LumiaPrecapture lumiaPrecapture;
++    private CaptureRequest lumiaPrecaptureStart;
++    private boolean lumiaFreshFlashStill;
++    private boolean lumiaLongAf;
++
++    private boolean guardLumiaFlash() {
++        return "talkman".equals(Build.DEVICE) && "0".equals(cameraIdS)
++                && !previewIsVideoMode && burst_type == BurstType.BURSTTYPE_NONE
++                && net.sourceforge.opencamera.LumiaWindowsArc.flag("persist.debug.lumia.flash_guard");
++    }
++
+ 
+     private boolean use_fake_precapture; // see CameraController.setUseCamera2FakeFlash() for details - this is the user/application setting, see use_fake_precapture_mode for whether fake precapture is enabled (as we may do this for other purposes, e.g., front screen flash)
+     private boolean use_fake_precapture_mode; // true if either use_fake_precapture is true, or we're temporarily using fake precapture mode (e.g., for front screen flash or exposure bracketing)
+@@ -6164,6 +6175,8 @@
+         }
+         AutoFocusCallback push_autofocus_cb = null;
+         synchronized( background_camera_lock ) {
++            lumiaLongAf = "talkman".equals(Build.DEVICE) && "0".equals(cameraIdS)
++                    && net.sourceforge.opencamera.LumiaWindowsArc.flag("persist.debug.lumia.af_wait");
+             fake_precapture_torch_focus_performed = false;
+             if( !hasCaptureSession() ) {
+                 if( MyDebug.LOG )
+@@ -6543,7 +6556,7 @@
+                     // unclear why we wouldn't want to request ZSL
+                     // this is also required to enable HDR+ on Google Pixel devices when using Camera2: https://opensource.google.com/projects/pixelvisualcorecamera
+                     // but don't set for extension sessions (in theory it should be ignored, but just in case)
+-                    stillBuilder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true);
++                    stillBuilder.set(CaptureRequest.CONTROL_ENABLE_ZSL, !lumiaFreshFlashStill);
+                     if( MyDebug.LOG ) {
+                         Boolean zsl = stillBuilder.get(CaptureRequest.CONTROL_ENABLE_ZSL);
+                         Log.d(TAG, "CONTROL_ENABLE_ZSL: " + (zsl==null ? "null" : zsl));
+@@ -7474,6 +7487,42 @@
+         }
+     }
+ 
++    private void abortLumiaPrecapture() {
++        ErrorCallback error;
++        synchronized (background_camera_lock) {
++            lumiaPrecapture = null;
++            lumiaPrecaptureStart = null;
++            state = STATE_NORMAL;
++            precapture_state_change_time_ms = -1;
++            count_precapture_timeout++;
++            jpeg_todo = false;
++            raw_todo = false;
++            picture_cb = null;
++            error = take_picture_error_cb;
++            take_picture_error_cb = null;
++            if (hasCaptureSession() && previewBuilder != null) {
++                previewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                        CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL);
++                try {
++                    capture();
++                } catch (CameraAccessException | IllegalStateException e) {
++                    Log.w(TAG, "Lumia flash: CANCEL failed", e);
++                } finally {
++                    previewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
++                            CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
++                }
++                try {
++                    setRepeatingRequest();
++                } catch (CameraAccessException | IllegalStateException e) {
++                    Log.w(TAG, "Lumia flash: preview restore failed", e);
++                }
++            }
++        }
++        if (error != null) {
++            error.onError();
++        }
++    }
++
+     private void runPrecapture() {
+         if( MyDebug.LOG )
+             Log.d(TAG, "runPrecapture");
+@@ -7529,7 +7578,10 @@
+ 
+                 // now set precapture
+                 precaptureBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+-                captureSession.capture(precaptureBuilder.build(), previewCaptureCallback, handler);
++                CaptureRequest startRequest = precaptureBuilder.build();
++                lumiaPrecapture = guardLumiaFlash() ? new LumiaPrecapture() : null;
++                lumiaPrecaptureStart = lumiaPrecapture != null ? startRequest : null;
++                captureSession.capture(startRequest, previewCaptureCallback, handler);
+             }
+             catch(CameraAccessException e) {
+                 MyDebug.logStackTrace(TAG, "failed to precapture", e);
+@@ -7714,6 +7766,9 @@
+             this.raw_todo = imageReaderRaw != null;
+             this.done_all_captures = false;
+             this.take_picture_error_cb = error;
++            lumiaPrecapture = null;
++            lumiaPrecaptureStart = null;
++            lumiaFreshFlashStill = false;
+             // Lumia Dynamic Flash: ambient (no-flash) AE of the preview before any pre-flash
+             lumia_ambient_exposure = capture_result_has_exposure_time ? capture_result_exposure_time : -1;
+             lumia_ambient_iso = capture_result_has_iso ? capture_result_iso : -1;
+@@ -8351,7 +8406,7 @@
+              * finish before the precapture so the pre-flash runs. */
+             String lumia_flash = camera_settings.flash_value;
+             boolean lumia_flash_af = lumia_flash != null && !lumia_flash.equals("flash_off") && !lumia_flash.contains("torch") && !lumia_flash.contains("frontscreen");
+-            long lumia_af_timeout = lumia_flash_af ? lumia_flash_autofocus_timeout_c : autofocus_timeout_c;
++            long lumia_af_timeout = lumia_flash_af || lumiaLongAf ? lumia_flash_autofocus_timeout_c : autofocus_timeout_c;
+             boolean autofocus_timeout = autofocus_time_ms != -1 && System.currentTimeMillis() > autofocus_time_ms + lumia_af_timeout;
+             if( MyDebug.LOG && autofocus_timeout )
+                 Log.d(TAG, "autofocus timeout!");
+@@ -8503,6 +8558,25 @@
+                     }
+                 }
+             }
++            else if (state == STATE_WAITING_PRECAPTURE_START && lumiaPrecapture != null) {
++                boolean precapture = ae_state != null && ae_state == CaptureResult.CONTROL_AE_STATE_PRECAPTURE;
++                boolean ready = ae_state != null && (ae_state == CaptureResult.CONTROL_AE_STATE_CONVERGED
++                        || ae_state == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
++                        || ae_state == CaptureResult.CONTROL_AE_STATE_LOCKED);
++                if (lumiaPrecapture.update(result.getFrameNumber(), request == lumiaPrecaptureStart, precapture, ready)) {
++                    lumiaPrecapture = null;
++                    lumiaPrecaptureStart = null;
++                    lumiaFreshFlashStill = true;
++                    state = STATE_NORMAL;
++                    precapture_state_change_time_ms = -1;
++                    Log.i(TAG, "LUMIA_FLASH_PRECAPTURE_READY frame=" + result.getFrameNumber());
++                    takePictureAfterPrecapture();
++                } else if (precapture_state_change_time_ms != -1
++                        && System.currentTimeMillis() - precapture_state_change_time_ms > lumia_precapture_done_timeout_c) {
++                    Log.w(TAG, "LUMIA_FLASH_PRECAPTURE_UNCONFIRMED frame=" + result.getFrameNumber());
++                    abortLumiaPrecapture();
++                }
++            }
+             else if( state == STATE_WAITING_PRECAPTURE_START ) {
+                 if( MyDebug.LOG )
+                     Log.d(TAG, "waiting for precapture start...");
+@@ -8967,6 +9041,15 @@
+                 Log.d(TAG, "capture request completed");
+             test_capture_results++;
+             modified_from_camera_settings = false;
++
++            if (lumiaFreshFlashStill) {
++                Log.i(TAG, "LUMIA_FLASH_STILL frame=" + result.getFrameNumber()
++                        + " flash=" + result.get(CaptureResult.FLASH_STATE)
++                        + " ae=" + result.get(CaptureResult.CONTROL_AE_STATE)
++                        + " exposureNs=" + result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
++                        + " iso=" + result.get(CaptureResult.SENSOR_SENSITIVITY));
++                lumiaFreshFlashStill = false;
++            }
+ 
+             handleRawCaptureResult(result);
+ 
+--- /dev/null
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/LumiaPrecapture.java
+@@ -0,0 +1,29 @@
++package net.sourceforge.opencamera.cameracontroller;
++
++/** Tracks AE results for one explicit precapture START. */
++final class LumiaPrecapture {
++    private long lastFrame = -1;
++    private boolean seenStart;
++    private boolean seenPrecapture;
++    private int stable;
++
++    boolean update(long frame, boolean startRequest, boolean precapture, boolean ready) {
++        if (!seenStart && !startRequest) {
++            return false;
++        }
++        seenStart = true;
++        if (frame < lastFrame) {
++            return false;
++        }
++        if (precapture) {
++            seenPrecapture = true;
++            stable = 0;
++        } else if (!ready) {
++            stable = 0;
++        } else if (seenPrecapture && frame > lastFrame) {
++            stable++;
++        }
++        lastFrame = frame;
++        return stable >= 3;
++    }
++}

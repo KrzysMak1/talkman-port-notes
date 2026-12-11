@@ -1,0 +1,62 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -46,5 +46,5 @@
+   * terminal state (4 focused /5 failed) for monitor state6 and locks. */
+  struct af_lens_frame lens_frame;
+- int frame_gate,windows_hpf,pd_motor;uint32_t pending_terminal;
++ int frame_gate,windows_hpf,pd_motor,physical_ack;uint32_t pending_terminal;
+  struct af_region viewport;int cropped,roi_extended;
+  int caf,caf_locked;uint32_t runmode,caf_terminal;uint64_t caf_hold;
+@@ -165,6 +165,7 @@
+     (sensor_height==3006||sensor_height==3008)&&af_pd_enabled()&&
+     af_measure_attach_pd(s,q->frame,&phase)){
+-  /* This permission is sampled on begin and carries no stale-frame override. */
+-  phase.motor=s->pd_motor&&s->frame_gate;
++  /* The normalized Clark position is only a contrast AF seed. An
++   * acknowledged DAC plus the existing frame gate is required for phase. */
++  phase.motor=s->pd_motor&&s->frame_gate&&s->physical_ack;
+   struct iovec iov[]={{(void *)wire,wire_bytes},{&phase,sizeof(phase)}};
+   struct msghdr message={.msg_iov=iov,.msg_iovlen=2};
+@@ -204,5 +205,5 @@
+  if(s->caf){s->caf_hold=now_us()+2000000u;s->caf=0;s->caf_locked=0;s->caf_terminal=0;}
+  s->pending_terminal=0;
+- disconnect_worker(s);s->phase=2;s->frames=s->invalid_frames=0;clear_output(s,out,frame);
++ disconnect_worker(s);s->physical_ack=0;s->phase=2;s->frames=s->invalid_frames=0;clear_output(s,out,frame);
+  memcpy(s->object+0x3c18,s->backup,0xf8);uint32_t gen=frame?frame:1;put32(s->object,0x3c18,gen);
+  config_output(s);publish(s,out,2);LOG("RESTORE_NATIVE frame=%u reason=%s generation=%u",frame,reason,gen);
+@@ -219,5 +220,5 @@
+   * the native compatibility cache remains in its own0..999 index domain.
+   */
+- s->physical=target;int mapped=999-(int)(((target-621)*1000u+430u)/860u);if(mapped<0)mapped=0;if(mapped>999)mapped=999;
++ s->physical=target;s->physical_ack=1;int mapped=999-(int)(((target-621)*1000u+430u)/860u);if(mapped<0)mapped=0;if(mapped>999)mapped=999;
+  put32(s->object,0x10d4,(uint32_t)mapped);s->settling=now_us()+(uint64_t)delay*1000u;
+  if(s->frame_gate)af_lens_frame_arm(&s->lens_frame,sof,frame);
+@@ -281,5 +282,5 @@
+   Dl_info info={0};const void *p=(void *)(uintptr_t)get32(parameter,16);
+   s->owned=p&&dladdr(p,&info)&&info.dli_fname&&strstr(info.dli_fname,"libactuator_talkman_bu24210_")!=NULL;
+-  s->roi_ok=1;
++  s->roi_ok=1;s->physical_ack=0;
+   if(!previously_owned&&windows_ois_enabled())windows_ois_apply(s,s->runmode);
+  }
+@@ -378,5 +379,5 @@
+  if(s&&type==6&&enabled())LOG("NATIVE_AF_REQUEST mode=%u owner=%d fullViewport=%d sensor=%ux%u crop=%u/%u/%u/%u pp=%u/%u/%u/%u out=%u/%u",get32(obj,0x3d5c),s->owned,s->full,get32(obj,0x3b64),get32(obj,0x3b60),get32(obj,0x5940),get32(obj,0x5944),get32(obj,0x5948),get32(obj,0x594c),get32(obj,0x5950),get32(obj,0x5954),get32(obj,0x5958),get32(obj,0x595c),get32(obj,0x5960),get32(obj,0x5964));
+  int result=original(parameter,out,obj);
+- if(s&&type==3){memset(&s->aec,0,sizeof(s->aec));s->sensor_start=now_us();}
++ if(s&&type==3){s->physical_ack=0;memset(&s->aec,0,sizeof(s->aec));s->sensor_start=now_us();}
+  if(s&&s->owned&&type==17&&result){
+   float seconds,gain;memcpy(&seconds,(const uint8_t *)parameter+36,4);memcpy(&gain,(const uint8_t *)parameter+28,4);
+@@ -476,5 +477,13 @@
+  if(!obj){original(obj,success);return;}
+  pthread_mutex_lock(&guard);uint32_t dac=get32(obj,0x3500),physical=get32(obj,0x3504);original(obj,success);
+- struct af_live *s=find(obj,0);if(s&&success){uint32_t index=get32(obj,0x10d4);if(dac&&physical>=621&&physical<=1481)s->physical=physical;else if(index<=999)s->physical=621+860*(999-index)/1000u;}
++ struct af_live *s=find(obj,0);
++ if(s){
++  s->physical_ack=success&&dac&&physical>=621&&physical<=1481;
++  if(success){
++   uint32_t index=get32(obj,0x10d4);
++   if(s->physical_ack)s->physical=physical;
++   else if(index<=999)s->physical=621+860*(999-index)/1000u;
++  }
++ }
+  pthread_mutex_unlock(&guard);
+ }

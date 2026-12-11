@@ -1,0 +1,261 @@
+--- a/android-19/device/msft/talkman/camera/windows_gamma/Android.mk
++++ b/android-19/device/msft/talkman/camera/windows_gamma/Android.mk
+@@ -1,7 +1,7 @@
+ LOCAL_PATH := $(call my-dir)
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := libtalkman_windows_gamma
+-LOCAL_SRC_FILES := windows_gamma_bridge.c windows_ltm_hook.c isp_program_observer.c isp_ioctl_observer.c
++LOCAL_SRC_FILES := windows_gamma_bridge.c windows_ltm_hook.c windows_tone_index.c isp_program_observer.c isp_ioctl_observer.c
+ LOCAL_VENDOR_MODULE := true
+ LOCAL_MULTILIB := 32
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror -fvisibility=hidden
+--- a/android-19/device/msft/talkman/camera/windows_gamma/windows_gamma_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_gamma/windows_gamma_bridge.c
+@@ -13,7 +13,7 @@
+ #include <android/log.h>
+ #include "gamma_snapshot.h"
+ #include "windows_base_gamma.h"
+-#include "tone_aec.h"
++#include "windows_tone_index.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsGamma",__VA_ARGS__)
+ typedef int (*gamma_three_fn)(void *,void *,void *);
+ typedef int (*gamma_two_fn)(void *,void *);
+@@ -73,8 +73,8 @@
+ /* An explicit reference index isolates the stock branch for optical A/B.
+  * Temporal Windows gamma keeps priority; special/manual native modes are excluded. */
+ static int gamma_base_reference(void *context,void *private,const struct gamma_state *owner,
+-                                uint32_t *frame){
+- *frame=0;
++                                uint32_t *frame,uint32_t *windows_frame){
++ *frame=*windows_frame=0;
+  if(!context||!private||owner->private_state!=private||!owner->session||
+     gamma_profile(owner->fingerprint)<0||!gamma_ordinary(context,private))return -1;
+  char value[PROP_VALUE_MAX]={0};
+@@ -87,6 +87,11 @@
+  uint64_t gains=gamma_components((unsigned)gamma_profile(owner->fingerprint));
+  if(!tone_gain_matches(gains>>32,(uint32_t)gains,owner->aec.gain))return -1;
+  *frame=owner->aec.frame;
++ struct windows_tone_sample tone;
++ if(talkman_tone_sample((unsigned)gamma_profile(owner->fingerprint),owner->session,&owner->aec,now,&tone)){
++  *windows_frame=tone.source_frame;
++  return tone.index;
++ }
+  return owner->aec.index;
+ }
+ static int gamma_pack(uint8_t output[3076],const uint16_t curves[768]){
+@@ -163,8 +168,8 @@
+   int why=gamma_snapshot_for(context,private,&owner,&q),valid=!why;
+   int index=-1;
+   if(!valid){
+-   uint32_t source=0;
+-   index=gamma_base_reference(context,private,&owner,&source);
++   uint32_t source=0,windows_source=0;
++   index=gamma_base_reference(context,private,&owner,&source,&windows_source);
+    if(index>=0){q.frame=source?source:UINT32_MAX-(uint32_t)index;valid=1;}
+   }
+   { static unsigned seen[3];int pr=gamma_profile(owner.fingerprint);unsigned p=pr<0?2u:(unsigned)pr;
+@@ -198,8 +203,8 @@
+ int talkman_gamma_queue(void *context,void *private,gamma_two_fn original){
+  struct gamma_state owner={0};struct talkman_gamma_snapshot q;uint8_t packed[3076],old[4608];
+  int why=gamma_snapshot_for(context,private,&owner,&q);
+- uint32_t source=0;
+- int index=why?gamma_base_reference(context,private,&owner,&source):-1;
++ uint32_t source=0,windows_source=0;
++ int index=why?gamma_base_reference(context,private,&owner,&source,&windows_source):-1;
+  if(index>=0){
+   q.profile=(uint32_t)gamma_profile(owner.fingerprint);q.session=owner.session;
+   q.frame=source?source:UINT32_MAX-(uint32_t)index;
+@@ -227,8 +232,8 @@
+  }
+  pthread_mutex_unlock(&gamma_guard);
+  if(result&&replace&&source&&(report<12||gamma_property("persist.camera.talkman.gammadiag")))
+-  LOG("WINDOWS_BASE_GAMMA_AUTO profile=%u session=%08x aecSof=%u index=%d settled=%u aecGain=%.4f DMI_FNV=%08x",
+-      q.profile,q.session,source,index,owner.aec.settled,owner.aec.gain,gamma_fnv(packed+4,3072));
++  LOG("WINDOWS_BASE_GAMMA_AUTO profile=%u session=%08x aecSof=%u index=%d settled=%u aecGain=%.4f DMI_FNV=%08x indexSource=%s windowsSourceFrame=%u",
++      q.profile,q.session,source,index,owner.aec.settled,owner.aec.gain,gamma_fnv(packed+4,3072),windows_source?"windows":"clark",windows_source);
+  if(result&&replace&&index>=0&&!source&&(report<12||gamma_property("persist.camera.talkman.gammadiag")))
+   LOG("WINDOWS_BASE_GAMMA profile=%u session=%08x fixtureIndex=%d DMI_FNV=%08x",
+       q.profile,q.session,index,gamma_fnv(packed+4,3072));
+--- a/android-19/device/msft/talkman/camera/windows_gamma/windows_ltm_hook.c
++++ b/android-19/device/msft/talkman/camera/windows_gamma/windows_ltm_hook.c
+@@ -8,7 +8,7 @@
+ #pragma clang fp contract(off)
+ #endif
+ 
+-#include "tone_aec.h"
++#include "windows_tone_index.h"
+ #include "windows_ltm_algo.h"
+ #include "windows_ltm_luts.h"
+ 
+@@ -23,7 +23,8 @@
+     const void *chromatix;
+     uint32_t session, ag, dg, frames;
+     struct tone_aec aec;
+-    float strength;
++    struct windows_tone_sample tone;
++    float strength, tone_strength;
+     uint64_t time_us;
+     unsigned reports;
+     int restore;
+@@ -126,6 +127,9 @@
+     const void *chroma = valid && tone_word(ctx, 0x50) && tone_word(ctx, 0x5c) &&
+         tone_gain_matches(ag, dg, aec.gain) ? rear_profile(ctx, ptr_at(ctx, 0x312c)) : NULL;
+     uint64_t now = now_us();
++    struct windows_tone_sample tone = {0};
++    if (chroma)
++        talkman_tone_sample(0, session, &aec, now, &tone);
+     pthread_mutex_lock(&guard);
+     struct ltm_frame *slot = find_slot(ctx, chroma != NULL);
+     if (slot && !chroma) {
+@@ -150,13 +154,29 @@
+                 unsigned gts = (unsigned)((1.f - (1.f - weight)) * 256 + (1.f - weight) * 320 + .5f);
+                 float product = ((float)ag * dg) / 65536.f;
+                 float previous = slot->strength;
++                float previous_tone = slot->tone_strength;
++                int had_tone = slot->tone.aec_frame && slot->tone.aec_frame == slot->aec.frame;
+                 slot->strength = windows_ltm_strength(product, aec.index, slot->aec.index,
+-                    slot->frames, aec.settled, slot->strength, gts);
++                    slot->frames, aec.settled, previous, gts);
++                if (!tone.epoch) {
++                    slot->tone = tone;
++                    slot->tone_strength = 0;
++                } else if (tone.epoch != slot->tone.epoch ||
++                           (int32_t)(tone.source_frame - slot->tone.source_frame) > 0) {
++                    int contiguous = tone.epoch == slot->tone.epoch;
++                    slot->tone_strength = windows_ltm_strength(tone.gain_q8 / 256.f, tone.index,
++                        contiguous ? slot->tone.index : 0, tone.count, tone.settled,
++                        contiguous ? previous_tone : 0, gts);
++                    slot->tone = tone;
++                } else if (tone_same_result(&tone, &slot->tone)) {
++                    slot->tone.aec_frame = aec.frame;
++                }
+                 slot->aec = aec;
+                 slot->ag = ag;
+                 slot->dg = dg;
+                 slot->time_us = now;
+-                if (!slot->restore || slot->strength != previous) {
++                if (!slot->restore || slot->strength != previous ||
++                    had_tone || slot->tone.aec_frame == aec.frame) {
+                     uint32_t dirty = 1;
+                     memcpy((uint8_t *)ctx + 0x48, &dirty, sizeof(dirty));
+                 }
+@@ -194,13 +214,18 @@
+     uint32_t *sc = (void *)((uint8_t *)state + 0x250);
+     uint32_t *ss = (void *)((uint8_t *)state + 0x350);
+     uint32_t saved_mc[64], saved_sc[64], saved_ss[64];
++    struct windows_tone_sample sample;
++    int windows = replace && frame.tone.epoch && frame.tone.aec_frame == frame.aec.frame &&
++        talkman_tone_sample(0, frame.session, &frame.aec, now, &sample) &&
++        tone_same_result(&frame.tone, &sample);
++    float strength = windows ? frame.tone_strength : frame.strength;
+     if (replace) {
+         memcpy(saved_mc, mc, sizeof(saved_mc));
+         memcpy(saved_sc, sc, sizeof(saved_sc));
+         memcpy(saved_ss, ss, sizeof(saved_ss));
+-        windows_ltm_pack(mc, windows_ltm_mc, frame.strength);
++        windows_ltm_pack(mc, windows_ltm_mc, strength);
+         memcpy(sc, windows_ltm_sc, sizeof(saved_sc));
+-        windows_ltm_pack(ss, windows_ltm_ss, frame.strength);
++        windows_ltm_pack(ss, windows_ltm_ss, strength);
+     }
+     /* Writer 0x3594 normally skips SS after frame 5. Select its full
+      * six-bank path for the experimental queue and the native restore. */
+@@ -224,9 +249,12 @@
+     }
+     pthread_mutex_unlock(&guard);
+     if (status && replace && (frame.reports < 24 || frame.reports % 60 == 0))
+-        LOG("WINDOWS_LTM_DMI session=%08x aecSof=%u index=%d AG=%u DG=%u settled=%u frames=%u strength=%.6f SC=windows",
+-            frame.session, frame.aec.frame, frame.aec.index, frame.ag, frame.dg,
+-            frame.aec.settled, frame.frames, frame.strength);
++        LOG("WINDOWS_LTM_DMI session=%08x aecSof=%u index=%d AG=%u DG=%u settled=%u frames=%u strength=%.6f SC=windows indexSource=%s windowsSourceFrame=%u windowsGainQ8=%u proxyIndex=%d",
++            frame.session, frame.aec.frame, windows ? frame.tone.index : frame.aec.index,
++            frame.ag, frame.dg, windows ? frame.tone.settled : frame.aec.settled,
++            windows ? frame.tone.count : frame.frames, strength,
++            windows ? "windows" : "clark", windows ? frame.tone.source_frame : 0,
++            windows ? frame.tone.gain_q8 : 0, frame.aec.index);
+     return status;
+ }
+ 
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_gamma/windows_tone_index.c
+@@ -0,0 +1,27 @@
++#include <dlfcn.h>
++#include <sys/system_properties.h>
++
++#include "windows_tone_index.h"
++
++int talkman_tone_sample(unsigned profile, uint32_t session, const struct tone_aec *aec,
++                        uint64_t now, struct windows_tone_sample *out)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get(TALKMAN_TONE_INDEX_PROPERTY, value);
++    if (value[0] != '1' || value[1] || profile > 1 || !session || !aec->frame)
++        return 0;
++
++    void *lib = dlopen("/vendor/lib/libtalkman_windows_af.so",
++                       RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
++    if (!lib)
++        return 0;
++
++    windows_tone_sample_fn get = dlsym(lib, "talkman_windows_aec_tone_sample_v1");
++    struct windows_tone_sample sample = {0};
++    int valid = get && !get(profile, session, aec->frame, &sample) &&
++        tone_index_valid(&sample, profile, session, aec, now);
++    dlclose(lib);
++    if (valid)
++        *out = sample;
++    return valid;
++}
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_gamma/windows_tone_index.h
+@@ -0,0 +1,50 @@
++#ifndef TALKMAN_WINDOWS_TONE_INDEX_H
++#define TALKMAN_WINDOWS_TONE_INDEX_H
++
++#include "tone_aec.h"
++
++#define TALKMAN_TONE_INDEX_PROPERTY "persist.camera.talkman.wintoneidx"
++
++/* Optional talkman_windows_aec_tone_sample_v1 export in the AEC bridge.
++ * Returns 0 with the published WinCore property (+0x9c), with gain (+0x3c,
++ * Q8) and convergence/count (+0), or nonzero if unavailable.
++ * A provider must match the exact Android AEC event, reject manual/LED and
++ * invalidated sessions, and return a coherent sample without IPC or waiting
++ * for a new worker result. AE20 lux and NIPS LuxLevelFloat use other axes.
++ * Frames use the same Android counter domain. time_us is the stats time
++ * (CLOCK_MONOTONIC), epoch uniquely identifies a stream/solver generation.
++ * Existing consumers can call under an ISP context lock. The provider may
++ * only read its own cache and must never acquire an ISP lock. */
++struct windows_tone_sample {
++    uint64_t epoch, time_us;
++    uint32_t session, profile, aec_frame, source_frame;
++    int32_t index;
++    uint32_t gain_q8, count, settled;
++};
++_Static_assert(sizeof(struct windows_tone_sample) == 48, "Windows tone sample v1");
++
++typedef int (*windows_tone_sample_fn)(unsigned, uint32_t, uint32_t,
++                                      struct windows_tone_sample *);
++
++static inline int tone_index_valid(const struct windows_tone_sample *s, unsigned profile,
++                                  uint32_t session, const struct tone_aec *aec, uint64_t now)
++{
++    return s->epoch && s->time_us && s->time_us <= now && now - s->time_us <= 250000u &&
++        s->profile == profile && session && s->session == session &&
++        aec->frame && s->aec_frame == aec->frame && s->source_frame &&
++        (int32_t)(aec->frame - s->source_frame) >= 0 &&
++        s->index >= 0 && s->gain_q8 >= 256 && s->gain_q8 <= 65536 && s->settled <= 1;
++}
++
++static inline int tone_same_result(const struct windows_tone_sample *a,
++                                  const struct windows_tone_sample *b)
++{
++    return a->epoch == b->epoch && a->source_frame == b->source_frame &&
++        a->time_us == b->time_us && a->index == b->index && a->gain_q8 == b->gain_q8 &&
++        a->count == b->count && a->settled == b->settled;
++}
++
++int talkman_tone_sample(unsigned profile, uint32_t session, const struct tone_aec *aec,
++                        uint64_t now, struct windows_tone_sample *out);
++
++#endif

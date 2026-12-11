@@ -1,0 +1,169 @@
+--- /dev/null
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaArcFlash.java
+@@ -0,0 +1,27 @@
++package net.sourceforge.opencamera;
++
++import android.hardware.camera2.CaptureRequest;
++import android.hardware.camera2.CaptureResult;
++
++/** EXIF Flash from the result of the same RAW exposure as the ARC JPEG. */
++final class LumiaArcFlash {
++    private LumiaArcFlash() {}
++
++    static int exifValue(int state, Integer ae, Integer flashMode) {
++        if (flashMode != null && flashMode == CaptureRequest.FLASH_MODE_TORCH)
++            return -1;
++        boolean auto = ae != null && (ae == CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
++                || ae == CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH_REDEYE);
++        boolean single = flashMode != null && flashMode == CaptureRequest.FLASH_MODE_SINGLE;
++        boolean forced = ae != null && ae == CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH;
++        // Clark reports PARTIAL on a still exposed during the main strobe.
++        // Require an explicit still-flash mode before interpreting PARTIAL.
++        if (state == CaptureResult.FLASH_STATE_FIRED
++                || (state == CaptureResult.FLASH_STATE_PARTIAL && (auto || forced || single)))
++            return 0x19;
++        if (auto && (state == CaptureResult.FLASH_STATE_READY
++                || state == CaptureResult.FLASH_STATE_CHARGING))
++            return 0x18;
++        return -1;
++    }
++}
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaArcJpeg.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaArcJpeg.java
+@@ -60,7 +60,7 @@
+         }
+     }
+ 
+-    static void copyTags(ExifInterface src, ExifInterface dst, int rotation)
++    static void copyTags(ExifInterface src, ExifInterface dst, int rotation, int flash)
+             throws IllegalAccessException {
+         for (Field field : ExifInterface.class.getFields()) {
+             if (!field.getName().startsWith("TAG_") || field.getType() != String.class) continue;
+@@ -86,6 +86,8 @@
+         String srcOrientation = src.getAttribute(ExifInterface.TAG_ORIENTATION);
+         dst.setAttribute(ExifInterface.TAG_ORIENTATION,
+                 rotation != 0 || srcOrientation == null ? String.valueOf(o) : srcOrientation);
++        if (flash >= 0)
++            dst.setAttribute(ExifInterface.TAG_FLASH, Integer.toString(flash));
+         dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Aparat Lumia / Windows ARC");
+     }
+ 
+@@ -93,11 +95,11 @@
+      * saveAttributes(). Fresh YuvImage/Bitmap JPEGs have no EXIF thumbnail
+      * to cache before serialization. The caller uses saveAttributes() if
+      * the dependency's private method is missing or fails. */
+-    static byte[] writeExif(ExifInterface src, byte[] encoded, int rotation) throws Exception {
++    static byte[] writeExif(ExifInterface src, byte[] encoded, int rotation, int flash) throws Exception {
+         ByteArrayInputStream pixels = new ByteArrayInputStream(encoded);
+         ExifInterface dst = new ExifInterface(pixels);
+         if (dst.hasThumbnail()) throw new IOException("unexpected ARC JPEG thumbnail");
+-        copyTags(src, dst, rotation);
++        copyTags(src, dst, rotation, flash);
+         pixels.reset();
+         ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length + 4096);
+         Method writer = ExifInterface.class.getDeclaredMethod(
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -58,6 +58,7 @@
+         FileDescriptor fd;
+         int bytes, camera, width, height, orientation;
+         boolean failed, flashFired, requireFired;
++        int exifFlash = -1;
+         float zoom = 1f; // digital zoom of this capture (CONTROL_ZOOM_RATIO or SCALER_CROP_REGION)
+     }
+ 
+@@ -180,6 +181,15 @@
+             }
+             Integer flash = result.get(CaptureResult.FLASH_STATE);
+             p.flashFired = flash != null && flash == CaptureResult.FLASH_STATE_FIRED;
++            if (camera == 0 && flash != null && flag("persist.debug.lumia.arc_exif_flash")) {
++                CaptureRequest request = result.getRequest();
++                Integer ae = request.get(CaptureRequest.CONTROL_AE_MODE);
++                Integer mode = request.get(CaptureRequest.FLASH_MODE);
++                p.exifFlash = LumiaArcFlash.exifValue(flash, ae, mode);
++                if (p.exifFlash >= 0)
++                    Log.i(TAG, "ARC_EXIF_FLASH capture=" + s + " state=" + flash
++                            + " ae=" + ae + " mode=" + mode + " value=" + p.exifFlash);
++            }
+             p.camera = camera; p.width = w; p.height = h; p.orientation = orientation != null ? orientation : 0;
+             p.zoom = zoomOf(result, w, h);
+             Log.i(TAG, "ARC_RAW_QUEUED capture=" + s + " camera=" + camera + " exposure_ns=" + exposure + " iso=" + iso + " flash=" + p.flashFired);
+@@ -572,13 +582,15 @@
+             int status = callFrames(frames, mode, out, artistic);
+             if (status != 0) { Log.w(TAG, what + "_FALLBACK capture=" + s + " service status " + status); return null; }
+             ExifInterface source = exifSource(baseJpeg, fast, s, what);
++            // FnF contains an ambient reference and the flashed still at index 1.
++            int flash = mode == 2 ? frames[1].exifFlash : ref.exifFlash;
+             byte[] result = encodeWindow(context, out, ref.width, ref.height, win, jw, jh, 0,
+-                    baseJpeg, source, rotated ? ref.orientation : 0, fast, s, what);
++                    baseJpeg, source, rotated ? ref.orientation : 0, flash, fast, s, what);
+             if (artistic) {
+                 long size = Os.fstat(out).st_size;
+                 if (size == 2L * outBytes) {
+                     byte[] art = encodeWindow(context, out, ref.width, ref.height, win, jw, jh, outBytes,
+-                            baseJpeg, source, rotated ? ref.orientation : 0, fast, s, "Artistic");
++                            baseJpeg, source, rotated ? ref.orientation : 0, flash, fast, s, "Artistic");
+                     artisticOf.put(result, art);
+                     Log.i(TAG, "HDR_ARTISTIC capture=" + s + " bytes=" + art.length);
+                 } else Log.i(TAG, "HDR_ARTISTIC capture=" + s + " none (service returned Natural only)");
+@@ -596,15 +608,15 @@
+ 
+     private static byte[] encodeWindow(Context context, FileDescriptor out, int width, int height,
+                                        Rect win, int tw, int th, long offset, byte[] baseJpeg,
+-                                       ExifInterface source, int rotation, String fast, long capture,
++                                       ExifInterface source, int rotation, int flash, String fast, long capture,
+                                        String render) throws Exception {
+         if ("verify2".equals(fast)) {
+             byte[] baseline = encodeWindow(context, out, width, height, win, tw, th, offset,
+-                    baseJpeg, null, rotation, "0", capture, render);
++                    baseJpeg, null, rotation, flash, "0", capture, render);
+             byte[] candidate;
+             try {
+                 candidate = encodeWindow(context, out, width, height, win, tw, th, offset,
+-                        baseJpeg, source, rotation, "2", capture, render);
++                        baseJpeg, source, rotation, flash, "2", capture, render);
+             } catch (Exception e) {
+                 Log.w(TAG, "ARC_APP_VERIFY capture=" + capture + " render=" + render + " failed", e);
+                 return baseline;
+@@ -641,14 +653,14 @@
+         started = stageStart(fast);
+         if (source != null) {
+             try {
+-                byte[] result = LumiaArcJpeg.writeExif(source, encoded, rotation);
++                byte[] result = LumiaArcJpeg.writeExif(source, encoded, rotation, flash);
+                 stage(started, capture, render, "exif_memory");
+                 return result;
+             } catch (Exception e) {
+                 Log.w(TAG, "ARC_APP_EXIF_FALLBACK capture=" + capture + " render=" + render, e);
+             }
+         }
+-        byte[] result = copyExif(context, baseJpeg, encoded, rotation);
++        byte[] result = copyExif(context, baseJpeg, encoded, rotation, flash);
+         stage(started, capture, render, "exif_file");
+         return result;
+     }
+@@ -947,7 +959,7 @@
+             win = arcZoom ? new Rect(0, 0, ow, oh) : zoomWindow(win, p.zoom);
+             if (status != 0) { Log.w(TAG, "ARC_FALLBACK capture=" + s + " service status " + status + (windowIn ? " window16x9" : "") + (arcZoom ? " arczoom" : "")); return jpeg; }
+             byte[] result = encodeWindow(context, out, ow, oh, win, jw, jh, 0,
+-                    jpeg, exifSource(jpeg, fast, s, "ARC"), rotated ? p.orientation : 0, fast, s, "ARC");
++                    jpeg, exifSource(jpeg, fast, s, "ARC"), rotated ? p.orientation : 0, p.exifFlash, fast, s, "ARC");
+             Log.i(TAG, "ARC_APPLIED capture=" + s + " camera=" + p.camera + " zoom=" + p.zoom + (windowIn ? " input=5344x3008" : "") + (arcZoom ? " arc_scaler=" + ow + "x" + oh : "") + " window=" + win.toShortString()
+                     + " bytes=" + result.length + " ms=" + (System.currentTimeMillis() - start));
+             return result;
+@@ -1049,13 +1061,13 @@
+ 
+     /** All EXIF tags of the original JPEG on the Windows JPEG; orientation set
+      *  when the original pixels were rotated by the encoder. */
+-    private static byte[] copyExif(Context context, byte[] original, byte[] encoded, int rotation) throws Exception {
++    private static byte[] copyExif(Context context, byte[] original, byte[] encoded, int rotation, int flash) throws Exception {
+         File tmp = File.createTempFile("lumia-arc", ".jpg", context.getCacheDir());
+         try {
+             try (FileOutputStream f = new FileOutputStream(tmp)) { f.write(encoded); }
+             ExifInterface src = new ExifInterface(new ByteArrayInputStream(original));
+             ExifInterface dst = new ExifInterface(tmp.getPath());
+-            LumiaArcJpeg.copyTags(src, dst, rotation);
++            LumiaArcJpeg.copyTags(src, dst, rotation, flash);
+             dst.saveAttributes();
+             byte[] all = new byte[(int) tmp.length()];
+             try (FileInputStream in = new FileInputStream(tmp)) {

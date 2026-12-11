@@ -1,0 +1,39 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -63,4 +63,12 @@
+ 
+ namespace qcamera {
++
++static bool talkmanCppTuningEnabled(const char *property)
++{
++    char value[PROPERTY_VALUE_MAX];
++    // Match the exact single-digit modes accepted by the detail2 CPP provider.
++    return property_get(property, value, "0") == 1 &&
++            (value[0] == '1' || value[0] == '2');
++}
+ 
+ /* Talkman: offline CPP reprocess streams are rejected by the mm-camera daemon
+@@ -3580,6 +3588,6 @@
+         if (gCamCapability[mCameraId]->position == CAM_POSITION_BACK &&
+             ((*cppFrame % 30u) == 0 || capture_intent == ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE) &&
+-            (property_get_int32("persist.camera.talkman.winasf", 0) == 1 ||
+-             property_get_int32("persist.camera.talkman.winwnr", 0) == 1)) {
++            (talkmanCppTuningEnabled("persist.camera.talkman.winasf") ||
++             talkmanCppTuningEnabled("persist.camera.talkman.winwnr"))) {
+             IF_META_AVAILABLE(int32_t, cppIso, CAM_INTF_META_SENSOR_SENSITIVITY, metadata) {
+                 ALOGI("TALKMAN_CPP_RESULT frame=%u intent=%u iso=%d sensor_ns=%" PRId64,
+@@ -6984,5 +6992,6 @@
+             char edgeMode[PROPERTY_VALUE_MAX];
+             property_get("persist.camera.talkman.detail", edgeMode, "0");
+-            if (strcmp(edgeMode, "1") == 0) {
++            if (strcmp(edgeMode, "1") == 0 &&
++                    !talkmanCppTuningEnabled("persist.camera.talkman.winasf")) {
+                 edge_application.edge_mode = CAM_EDGE_MODE_OFF;
+                 edge_application.sharpness = 0;
+@@ -6997,5 +7006,5 @@
+             frame_settings.find(ANDROID_CONTROL_AE_MODE).data.u8[0] == ANDROID_CONTROL_AE_MODE_OFF &&
+             frame_settings.exists(ANDROID_SENSOR_SENSITIVITY) &&
+-            property_get_int32("persist.camera.talkman.winasf", 0) != 1 &&
++            !talkmanCppTuningEnabled("persist.camera.talkman.winasf") &&
+             property_get_bool("persist.camera.talkman.sharpeniso", false)) {
+             int iso = frame_settings.find(ANDROID_SENSOR_SENSITIVITY).data.i32[0];

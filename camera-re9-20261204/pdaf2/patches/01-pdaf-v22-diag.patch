@@ -1,0 +1,161 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -280,9 +280,9 @@
+ 
+ /* Lab probe for Clark's 16:9 non-HDR mode. Read both properties once, when
+  * the sensor library is first opened in the daemon. */
+-static void enable_pdaf_probe(struct ducati_sensor_lib *lib)
++static void enable_pdaf_probe(struct ducati_sensor_lib *lib, int probe, int bottom)
+ {
+-    if (!property_get_bool("persist.camera.talkman.pdafprobe", 0))
++    if (!probe)
+         return;
+     struct ducati_mode_info *mode = &lib->modes.mode[2];
+     const struct ducati_csid_lut *lut = &lib->csi.mode[2].csid.lut;
+@@ -293,7 +293,7 @@
+         return;
+     }
+     int bottom_line = 0;
+-    if (property_get_bool("persist.camera.talkman.pdafbottom", 0)) {
++    if (bottom) {
+         int result = enable_pdaf_bottom_line(lib);
+         bottom_line = result == 0;
+         __android_log_print(bottom_line ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG,
+@@ -305,6 +305,35 @@
+             mode->width, mode->height, bottom_line ? "clark-3123" : "clark");
+ }
+ 
++static void report_pdaf_modes(const struct ducati_sensor_lib *lib)
++{
++    for (unsigned i = 0; i < lib->modes.count; ++i) {
++        const struct ducati_mode_info *mode = &lib->modes.mode[i];
++        const struct ducati_setting *table = &lib->resolutions.setting[i];
++        const struct ducati_csid_lut *lut = &lib->csi.mode[i].csid.lut;
++        int pd_grid = -1, bottom = -1, cid = -1, decode = -1;
++        if (table->regs && table->size <= 256) {
++            for (unsigned j = 0; j < table->size; ++j) {
++                if (table->regs[j].address == 0x3121)
++                    pd_grid = table->regs[j].value;
++                if (table->regs[j].address == 0x3123)
++                    bottom = table->regs[j].value;
++            }
++        }
++        for (unsigned j = 0; j < lut->count && j < 16; ++j) {
++            if (lut->vc[j].dt == 0x36) {
++                cid = lut->vc[j].cid;
++                decode = lut->vc[j].decode;
++            }
++        }
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++                "PDAF2_TABLE mode=%u size=%ux%u supported=%u entries=%u"
++                " reg3121=%d reg3123=%d dt36_cid=%d decode=%d",
++                i, mode->width, mode->height, mode->pdaf, table->size,
++                pd_grid, bottom, cid, decode);
++    }
++}
++
+ static void initialize(void)
+ {
+     original_handle = dlopen(ORIGINAL_PATH, RTLD_NOW | RTLD_LOCAL);
+@@ -329,7 +358,16 @@
+     char split[PROPERTY_VALUE_MAX];
+     property_get(GAIN_SPLIT_PROPERTY, split, "0");
+     int enable_split = strcmp(split, "1") == 0;
+-    if (!longexp && !enable_split && !property_get_bool("persist.camera.talkman.pdafprobe", 0)) {
++    const int probe = property_get_bool("persist.camera.talkman.pdafprobe", 0);
++    const int diag = property_get_bool("persist.camera.talkman.pdafdiag", 0);
++    const int bottom = (probe || diag) &&
++            property_get_bool("persist.camera.talkman.pdafbottom", 0);
++    if (diag)
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++                "PDAF2_INIT probe=%d bottom=%d observe=%d native=%d",
++                probe, bottom, property_get_bool("persist.camera.talkman.pdaf", 0),
++                property_get_bool("persist.camera.pdaf.enable", 0));
++    if (!longexp && !enable_split && !probe && !diag) {
+         __android_log_print(ANDROID_LOG_INFO, TAG, "Disabled; return original unchanged");
+         return;
+     }
+@@ -345,7 +383,9 @@
+     if (!longexp) {
+         if (windows_gain_split)
+             original_library->exposure.calculate = calculate_split_gain;
+-        enable_pdaf_probe(original_library);
++        enable_pdaf_probe(original_library, probe, bottom);
++        if (diag)
++            report_pdaf_modes(original_library);
+         return;
+     }
+     original_fill = original_library->exposure.fill;
+@@ -358,7 +398,9 @@
+                 "Windows sensor geometry result=%d max=%ux%u physicalOriginY=136",
+                 result, original_library->pixel_array.width, original_library->pixel_array.height);
+     }
+-    enable_pdaf_probe(original_library);
++    enable_pdaf_probe(original_library, probe, bottom);
++    if (diag)
++        report_pdaf_modes(original_library);
+     original_library->exposure.fill = fill_long_exposure;
+     /* The calculate function preserves a uint32 line_count unchanged, and the
+      * proven caller preserves it to fill. This cap must NEVER change alone.
+--- a/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
+@@ -34,6 +34,30 @@
+  * are readable only during the divert and within the completed plane. */
+ _Static_assert(offsetof(struct v4l2_buffer,sequence)==0x2c,"Clark V4L2 sequence offset");
+ _Static_assert(sizeof(struct v4l2_buffer)==0x44,"Clark V4L2 buffer size");
++enum { AF_PD_CLARK_RDI_CAPACITY = 21376 };
++
++/* Copy the native RDI mmap extent in bounded log records. This is diagnostic
++ * data and never reaches the AF sample cache. */
++static void af_measure_pd_diagnostic(const uint8_t *raw, uint32_t identity,
++                                     uint32_t frame, uint32_t index, uint32_t used)
++{
++ static const char digits[] = "0123456789abcdef";
++ char hex[2 * AF_PD_PACKED_BYTES + 1];
++ for(unsigned offset=0;offset<AF_PD_CLARK_RDI_CAPACITY;){
++  unsigned count=AF_PD_CLARK_RDI_CAPACITY-offset;
++  if(count>AF_PD_PACKED_BYTES)count=AF_PD_PACKED_BYTES;
++  for(unsigned j=0;j<count;++j){
++   uint8_t value=raw[offset+j];
++   hex[2*j]=digits[value>>4];
++   hex[2*j+1]=digits[value&15];
++  }
++  hex[2*count]='\0';
++  LOG("PDAF2_RDI id=%08x frame=%u idx=%u used=%u offset=%u hex=%s",
++      identity,frame,index,used,offset,hex);
++  offset+=count;
++ }
++}
++
+ static void af_measure_pd_event(struct af_measure_port *m,const void *event,uint32_t identity)
+ {
+  const void *divert=(const void *)(uintptr_t)get32(event,20);
+@@ -49,8 +73,27 @@
+   used=buffer.m.planes[0].bytesused;capacity=buffer.m.planes[0].length;
+  }
+  int usable=frame&&raw&&used>=AF_PD_PACKED_BYTES&&used<=capacity;
+- if(m->pd_reports++<8)LOG("PDAF_DIVERT frame=%u type=%u used=%u capacity=%u usable=%d",
++ unsigned report=m->pd_reports++;
++ if(report<8)LOG("PDAF_DIVERT frame=%u type=%u used=%u capacity=%u usable=%d",
+                          frame,buffer.type,used,capacity,usable);
++ if(report<8&&af_pd_property("persist.camera.talkman.pdafdiag")){
++  /* Frozen IFACE 0x4f58/0x14eca/0x14f38. For the other address branch
++   * +4 points to the inline plane-address array (planes + 480), not pixels.
++   * For this native queue USERPTR carries the shared fd, not a CPU pointer. */
++  int mapped=frame&&raw&&(uintptr_t)raw%4096==0&&
++      buffer.type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE&&
++      buffer.memory==V4L2_MEMORY_USERPTR&&buffer.length==1&&buffer.m.planes&&
++      !buffer.m.planes[0].data_offset&&capacity==AF_PD_CLARK_RDI_CAPACITY&&used<=capacity&&
++      !(buffer.flags&V4L2_BUF_FLAG_ERROR)&&
++      buffer.m.planes[0].m.userptr==get32(divert,8)&&
++      (uintptr_t)raw!=(uintptr_t)buffer.m.planes+480;
++  LOG("PDAF2_DIVERT id=%08x frame=%u idx=%u memory=%u planes=%u"
++      " flags=0x%x used=%u capacity=%u mapped=%d",
++      identity,frame,buffer.index,buffer.memory,buffer.length,buffer.flags,
++      used,capacity,mapped);
++  if(mapped&&report<2)
++   af_measure_pd_diagnostic(raw,identity,frame,buffer.index,used);
++ }
+  if(!usable)return;
+  struct af_pd_sample *sample=m->pd+frame%4;
+  *sample=(struct af_pd_sample){.magic=AF_PD_WIRE_MAGIC,.frame=frame,

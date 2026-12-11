@@ -1,0 +1,178 @@
+--- a/android-19/device/msft/talkman/camera/windows_arc/Android.mk
++++ b/android-19/device/msft/talkman/camera/windows_arc/Android.mk
+@@ -1,23 +1,50 @@
+ LOCAL_PATH := $(call my-dir)
+ 
+-# ROM 24.11.2026: the ARC service and GPU tool are pinned to the binaries the
+-# return kit (Aparat 9643, android-return-20261121/install.py) installs on the
++# The GPU tool is pinned to the binary the return kit (Aparat 9643, android-return-20261121/install.py) installs on the
+ # phone: camera-parity-20261113/full-plan/arc-service-9641-20261122/candidate,
+-# built by its build.py from talkman_icarosd.c and hdr-framework/talkman_icaros_gpu.c.
++# built by its build.py from the service and GPU harness sources.
+ # The fallback harness talkman-icaros-arc is the R02 binary already on the phone
+ # (r02-arc-20261118/awb-live/svc/candidate). See rom-current-20261124/REPORT.md.
+ 
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := talkman-icarosd
++LOCAL_SRC_FILES := talkman_icarosd.c
++LOCAL_CFLAGS := -Os -Wall -Wextra -Werror
++LOCAL_SHARED_LIBRARIES := libdl liblog libm
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_INIT_RC := talkman-icarosd.rc
++LOCAL_REQUIRED_MODULES := talkman-icaros-stock
++ifneq ($(wildcard $(LOCAL_PATH)/rom/talkman-icaros-temp-gpu),)
++LOCAL_REQUIRED_MODULES += talkman-icaros-temp-gpu
++endif
++include $(BUILD_EXECUTABLE)
++
++# Keep the deployed v19 service executable on the property-off path.
++include $(CLEAR_VARS)
++LOCAL_MODULE := talkman-icaros-stock
+ LOCAL_MODULE_CLASS := EXECUTABLES
+ LOCAL_SRC_FILES := rom/talkman-icarosd
+ LOCAL_VENDOR_MODULE := true
+ LOCAL_MULTILIB := 32
+ LOCAL_STRIP_MODULE := false
+ LOCAL_CHECK_ELF_FILES := false
+-LOCAL_INIT_RC := talkman-icarosd.rc
+ include $(BUILD_PREBUILT)
+ 
++# Local ARM32 harness built from the pinned ARC source by the temperature kit.
++ifneq ($(wildcard $(LOCAL_PATH)/rom/talkman-icaros-temp-gpu),)
++include $(CLEAR_VARS)
++LOCAL_MODULE := talkman-icaros-temp-gpu
++LOCAL_MODULE_CLASS := EXECUTABLES
++LOCAL_SRC_FILES := rom/talkman-icaros-temp-gpu
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_STRIP_MODULE := false
++LOCAL_CHECK_ELF_FILES := false
++LOCAL_MODULE_SYMLINKS := talkman-icaros-temp-analyzer talkman-icaros-temp-fnf talkman-icaros-temp-hdr
++include $(BUILD_PREBUILT)
++endif
++
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := talkman-icaros-gpu
+ LOCAL_MODULE_CLASS := EXECUTABLES
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_arc/sensor_temperature_worker.inc
+@@ -0,0 +1,17 @@
++/* Included inside the GPU harness's per-image stash setup. Allow temperature
++ * with the original Windows setter independently of the gain/ISO inputs. */
++  int temp=20;
++  if(real_raw){
++   const char *input=getenv("TALKMAN_SENSOR_TEMP");
++   if(input){
++    char *end;
++    long celsius=strtol(input,&end,10);
++    if(end!=input&&!*end&&celsius>-128&&celsius<=127){
++     temp=(int)celsius;
++     if(FN(f3,0x100bfe0c)(image,(uintptr_t)"NIPA.SensorTemperature",(uintptr_t)temp))return 130;
++#ifdef TALKMAN_LOG_TEMP_STASH
++     __android_log_print(4,"TalkmanWindowsARC","ARC_SENSOR_TEMP_STASH frame=%u c=%d",n,temp);
++#endif
++    }
++   }
++  }
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -29,6 +29,7 @@
+ #include "../sensors/imx230_long_exposure/clark_sensor_abi.h"
+ #include "talkman_arc_protocol.h"
+ #include "talkman_3a_live.h"
++#include "../sensor_ack/sensor_temperature.h"
+ #include <sys/system_properties.h>
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsARC",__VA_ARGS__)
+ #define ARC_EXE "/vendor/bin/talkman-icaros-arc"
+@@ -151,6 +152,35 @@
+  * Windows .nar ArtisticHDR from Arc.HDR_ArcSoft.Config[Artistic]); written at out_offset of the output. */
+ /* zoom: NULL, or "factor,width,height" = Windows zoom through the original ARC scaler (R17); the harness
+  * then writes the LowRes output as lowres.bin and w,h are the target size. */
++/* The pinned harness accepts one scalar per run. Use a sample from the
++ * active generation preceding every RAW timestamp, or leave Icaros at T20. */
++static int set_sensor_temperature(const int *packets,unsigned count)
++{
++ uint64_t first=UINT64_MAX,last=0;
++ for(unsigned i=0;i<count;i++){
++  uint64_t ns;
++  if(pread(packets[i],&ns,sizeof(ns),40)!=sizeof(ns)||!ns){
++   LOG("ARC_SENSOR_TEMP source=T20 reason=missing-raw-timestamp");
++   return 0;
++  }
++  uint64_t us=ns/1000u;
++  if(us<first)first=us;
++  if(us>last)last=us;
++ }
++ struct talkman_temp_sample sample;
++ if(!talkman_temp_read(now_us(),first,last,&sample)){
++  LOG("ARC_SENSOR_TEMP source=T20 reason=no-eligible-sample first_us=%llu last_us=%llu",
++      (unsigned long long)first,(unsigned long long)last);
++  return 0;
++ }
++ char value[8];
++ snprintf(value,sizeof(value),"%d",sample.celsius);
++ if(setenv("TALKMAN_SENSOR_TEMP",value,1))return 0;
++ LOG("ARC_SENSOR_TEMP source=imx230 c=%d sample_us=%llu first_us=%llu last_us=%llu",
++      sample.celsius,(unsigned long long)sample.time_us,(unsigned long long)first,
++      (unsigned long long)last);
++ return 1;
++}
+ static int run_pipe_z(const char *exe,uint32_t camera,const int *packets,unsigned count,int output,uint32_t w,uint32_t h,uint32_t *elapsed,const char *hdr_config,size_t out_offset,const char *zoom);
+ static int run_pipe(const char *exe,uint32_t camera,const int *packets,unsigned count,int output,uint32_t w,uint32_t h,uint32_t *elapsed,const char *hdr_config,size_t out_offset){
+  return run_pipe_z(exe,camera,packets,count,output,w,h,elapsed,hdr_config,out_offset,NULL);
+@@ -176,12 +206,28 @@
+   if(zoom)setenv("TALKMAN_ARC_ZOOM",zoom,1);
+   int dng=!strcmp(exe,DNG_EXE);
+   if(dng){setenv("TALKMAN_DNG_MAKE","Microsoft",1);setenv("TALKMAN_DNG_MODEL","Lumia 950",1);}
+-  if(dng||!strcmp(exe,LLF_EXE)||prop_on("persist.camera.talkman.arc_inputs")){ /* the DNG encoder needs the Windows frame inputs */char l[48];snprintf(l,sizeof l,"%u,%u,%u",isp_q8[0]?isp_q8[0]:256,isp_q8[1]?isp_q8[1]:256,isp_q8[2]?isp_q8[2]:256);
++  int add_inputs=dng||!strcmp(exe,LLF_EXE)||prop_on("persist.camera.talkman.arc_inputs");
++  if(add_inputs){ /* the DNG encoder needs the Windows frame inputs */
++   char l[48];snprintf(l,sizeof l,"%u,%u,%u",isp_q8[0]?isp_q8[0]:256,isp_q8[1]?isp_q8[1]:256,isp_q8[2]?isp_q8[2]:256);
+    setenv("TALKMAN_ARC_INPUTS","1",1);setenv("TALKMAN_ISP_DG_Q8",l,1);
+-   /* rear sensor temperature (register 0x013A) from the kernel patch r02-sensor-temp-20261121; -128 = unknown */
+-   int tf=camera==0?open("/sys/module/msm_sensor/parameters/talkman_sensor_temperature",O_RDONLY|O_CLOEXEC):-1;
++  }
++  if(camera==0&&prop_on(TALKMAN_TEMP_PROP)){
++   unsetenv("TALKMAN_SENSOR_TEMP");
++   /* The stock worker gates the stash setter with arc_inputs. Use the
++    * temperature-only worker when the other Windows inputs are off. */
++   if(!add_inputs){
++    const char *worker=!strcmp(exe,HDR_EXE)?"/vendor/bin/talkman-icaros-temp-hdr":
++                         !strcmp(exe,FNF_EXE)?"/vendor/bin/talkman-icaros-temp-fnf":
++                                              "/vendor/bin/talkman-icaros-temp-analyzer";
++    if(access(worker,X_OK))LOG("ARC_SENSOR_TEMP source=T20 reason=worker-unavailable");
++    else if(set_sensor_temperature(packets,count))exe=worker;
++   }else set_sensor_temperature(packets,count);
++  }else if(add_inputs&&camera==0){
++   /* Preserve the legacy R02 kernel input when the userspace trial is off. */
++   int tf=open("/sys/module/msm_sensor/parameters/talkman_sensor_temperature",O_RDONLY|O_CLOEXEC);
+    if(tf>=0){char t[16]={0};ssize_t k=read(tf,t,sizeof t-1);close(tf);int tv=k>0?atoi(t):-128;
+-    if(tv>-128&&tv<=127){char tb[8];snprintf(tb,sizeof tb,"%d",tv);setenv("TALKMAN_SENSOR_TEMP",tb,1);}}}
++    if(tv>-128&&tv<=127){char tb[8];snprintf(tb,sizeof tb,"%d",tv);setenv("TALKMAN_SENSOR_TEMP",tb,1);}}
++  }
+   if(count==1)execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],(char *)NULL);
+   else if(count==2)execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],(char *)NULL);
+   else execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],in[2],(char *)NULL);
+@@ -215,6 +261,8 @@
+  return run_pipe(ANALYZER_EXE,camera,&packet,1,output,w,h,elapsed,NULL,0);
+ }
+ static int run_child(uint32_t camera,int packet,int output,uint32_t *elapsed){
++ if(camera==0&&prop_on(TALKMAN_TEMP_PROP))
++  LOG("ARC_SENSOR_TEMP source=T20 reason=default-pipe");
+  char in[40],out[40];
+  snprintf(in,sizeof(in),"/proc/self/fd/%d",packet);snprintf(out,sizeof(out),"/proc/self/fd/%d",output);
+  const char *dcc=camera?"/vendor/etc/camera/windows-front.dcc":"/vendor/etc/camera/windows-rear.dcc";
+@@ -257,6 +305,12 @@
+  return WEXITSTATUS(status)?100+WEXITSTATUS(status):0;
+ }
+ int main(void){
++ /* With the trial disabled, use the deployed v19 service byte for byte. */
++ if(!prop_on(TALKMAN_TEMP_PROP)){
++  execl("/vendor/bin/talkman-icaros-stock","/vendor/bin/talkman-icarosd",(char *)NULL);
++  LOG("ARC_SENSOR_TEMP stock-exec-error errno=%d",errno);
++  return 127;
++ }
+  signal(SIGPIPE,SIG_IGN);
+  /* One process per connection (handlers are reaped automatically) so a bracketing
+   * query of the camera app is answered while an earlier photo is still processed. */

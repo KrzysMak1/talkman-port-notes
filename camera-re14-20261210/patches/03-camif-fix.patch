@@ -1,0 +1,429 @@
+diff -urN a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_guard.h b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_guard.h
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_guard.h
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_guard.h
+@@ -0,0 +1,122 @@
++#ifndef TALKMAN_NATIVE_GUARD_H
++#define TALKMAN_NATIVE_GUARD_H
++
++/* Fail-safe for the experimental binned preview slots (7 and 8).
++ *
++ * A bad sensor/CSI/ISP program is only visible to the stock blobs and the
++ * kernel: the failure ends as an IOMMU fault and a SIGABRT of
++ * mm-qcamera-daemon a few seconds after the preview was started, and the
++ * camera then stays unusable for as long as the property selects the mode.
++ * The sensor library cannot observe that, but it can observe its own death:
++ *
++ *   pick  -> write PENDING (content = variant), start a detached timer;
++ *   timer -> after the grace period unlink PENDING (the session survived);
++ *   next daemon start -> PENDING still there means the daemon died inside the
++ *            grace period: turn it into FAILED (content = variant) and keep
++ *            the binned preview off until the variant property changes or the
++ *            file is removed. The camera falls back to the legacy preview.
++ *
++ * Known false positive: a daemon that is stopped on purpose inside the grace
++ * period (service restart, reboot, kill) also leaves PENDING behind.
++ *
++ * Files live in /data/vendor/camera, where the camera domain already has
++ * create_file_perms (create, unlink, rename); no property, no sepolicy rule. */
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++enum { NATIVE_GUARD_TEXT = 32, NATIVE_GUARD_PATH = 128 };
++
++static inline int native_guard_read(const char *path, char *text)
++{
++    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0)
++        return -1;
++    const ssize_t n = read(fd, text, NATIVE_GUARD_TEXT - 1);
++    close(fd);
++    if (n < 0)
++        return -1;
++    size_t length = (size_t)n;
++    while (length && (text[length - 1] == '\n' || text[length - 1] == '\r'))
++        --length;
++    text[length] = 0;
++    return (int)length;
++}
++
++static inline int native_guard_write(const char *path, const char *text)
++{
++    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
++    if (fd < 0)
++        return -1;
++    const size_t length = strlen(text);
++    const int ok = write(fd, text, length) == (ssize_t)length &&
++                   write(fd, "\n", 1) == 1;
++    close(fd);
++    return ok ? 0 : -1;
++}
++
++/* Daemon start. Returns 1 when `variant` has failed before and the binned
++ * preview must stay off, 0 otherwise. *crashed is set when this start found a
++ * PENDING marker, i.e. the previous daemon died inside the grace period. */
++static inline int talkman_native_guard_begin(const char *pending, const char *failed,
++                                             const char *variant, int *crashed)
++{
++    char pending_text[NATIVE_GUARD_TEXT], failed_text[NATIVE_GUARD_TEXT];
++    const int had_pending = native_guard_read(pending, pending_text) >= 0;
++    if (crashed)
++        *crashed = had_pending;
++    if (had_pending) {
++        /* An unreadable or empty marker still means a crash: blame the
++         * variant that is requested now. */
++        if (native_guard_write(failed, pending_text[0] ? pending_text : variant) == 0)
++            unlink(pending);
++    }
++    const int n = native_guard_read(failed, failed_text);
++    if (n < 0)
++        return 0;
++    if (!strcmp(failed_text, variant))
++        return 1;
++    unlink(failed); /* a different variant is requested: try again */
++    return 0;
++}
++
++static const char *native_guard_path;
++static unsigned native_guard_ms;
++static unsigned native_guard_generation;
++
++static inline void *native_guard_wait(void *arg)
++{
++    /* An early wake-up only shortens the guarded window. */
++    const struct timespec grace = { native_guard_ms / 1000,
++                                    (long)(native_guard_ms % 1000) * 1000000L };
++    nanosleep(&grace, 0);
++    /* A later arm() owns the marker now. */
++    if (__atomic_load_n(&native_guard_generation, __ATOMIC_ACQUIRE) == (unsigned)(uintptr_t)arg)
++        unlink(native_guard_path);
++    return 0;
++}
++
++/* A binned preview slot was picked. Returns 0 when the marker is written and
++ * the timer runs, -1 when the session runs unguarded (the marker is removed
++ * so that a missing timer cannot trip the next start). */
++static inline int talkman_native_guard_arm(const char *pending, const char *variant,
++                                           unsigned grace_ms)
++{
++    native_guard_path = pending;
++    native_guard_ms = grace_ms;
++    const unsigned generation = __atomic_add_fetch(&native_guard_generation, 1, __ATOMIC_ACQ_REL);
++    if (native_guard_write(pending, variant))
++        return -1;
++    pthread_t thread;
++    if (pthread_create(&thread, 0, native_guard_wait, (void *)(uintptr_t)generation)) {
++        unlink(pending);
++        return -1;
++    }
++    pthread_detach(thread);
++    return 0;
++}
++
++#endif
+diff -urN a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_modes.h b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_modes.h
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_modes.h
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_modes.h
+@@ -4,21 +4,39 @@
+ #define TALKMAN_NATIVE_MODES_PROP "persist.camera.talkman.nativemodes"
+ #define TALKMAN_NATIVE_READY_FILE "/data/vendor/camera/talkman-native-modes.lock"
+ #define TALKMAN_NATIVE_PDAF_PROP "persist.camera.talkman.nativepdaf"
++/* Binned preview variant: dpcm (default), dpcm_clark, raw10 or off. */
++#define TALKMAN_NATIVE_PREVIEW_PROP "persist.camera.talkman.nativepreview"
++#define TALKMAN_NATIVE_PREVIEW_PENDING "/data/vendor/camera/talkman-native-preview.pending"
++#define TALKMAN_NATIVE_PREVIEW_FAILED "/data/vendor/camera/talkman-native-preview.failed"
+ 
+-enum { TALKMAN_NATIVE_LL = 6024 };
++enum {
++    TALKMAN_NATIVE_LL = 6024,
++    /* Fail-safe window after a binned preview was picked (native_guard.h). */
++    TALKMAN_NATIVE_PREVIEW_GRACE_MS = 15000,
++    /* DPCM output point of the Windows DCC 11/12 (OP 379.2 MHz) on the 24 MHz
++     * INCK: OP VCO = 24 MHz / 12 * 380 = 760 Mbit/s per lane, OPPXCK_DIV 8
++     * gives 4 * 760 / 8 = 380 Mpixel/s. Clark RAW10 runs 1420 Mbit/s per lane. */
++    TALKMAN_NATIVE_OP_MPY_DPCM = 380,
++    TALKMAN_NATIVE_LINK_MBPS_DPCM = 4 * TALKMAN_NATIVE_OP_MPY_DPCM * 2,
++};
+ 
+ struct talkman_native_mode {
+     unsigned dcc, slot, offset, hash, width, height, x, y, binning, windows_vt, windows_op;
++    /* Binned previews only: the Windows block with the same window and
++     * binning in plain RAW10 (DCC 4 for 11, DCC 5 for 12), else zero. */
++    unsigned raw_dcc, raw_offset, raw_hash;
+ };
+ 
+ /* The hashes pin the local 0AEACA05.dcc revision. The clock columns
+  * describe the Windows 9.6 MHz profile. Android uses the Clark 24 MHz PLL
+  * program and matching timing descriptor. FLL is absent from the DCC. */
+ static const struct talkman_native_mode talkman_native_modes[] = {
+-    { 2, 2, 0x0ab1, 0x0394964f, 5344, 3008,   0, 504, 1, 476160000, 476160000},
+-    { 3, 9, 0x0b8f, 0xb27e732f, 4992, 3744, 176, 136, 1, 476160000, 476160000},
+-    {11, 7, 0x127f, 0xb70d7251, 2672, 1504,   0, 504, 2, 595200000, 379200000},
+-    {12, 8, 0x135d, 0xc52ab928, 2496, 1872, 176, 136, 2, 595200000, 379200000},
++    { 2, 2, 0x0ab1, 0x0394964f, 5344, 3008,   0, 504, 1, 476160000, 476160000, 0, 0, 0},
++    { 3, 9, 0x0b8f, 0xb27e732f, 4992, 3744, 176, 136, 1, 476160000, 476160000, 0, 0, 0},
++    {11, 7, 0x127f, 0xb70d7251, 2672, 1504,   0, 504, 2, 595200000, 379200000,
++      4, 0x0c6d, 0x15ebcae9},
++    {12, 8, 0x135d, 0xc52ab928, 2496, 1872, 176, 136, 2, 595200000, 379200000,
++      5, 0x0d4b, 0xbea8c9e0},
+ };
+ enum { TALKMAN_NATIVE_MODE_COUNT = sizeof(talkman_native_modes) / sizeof(talkman_native_modes[0]) };
+ 
+diff -urN a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+@@ -95,11 +95,21 @@
+         /* Preserve the original HFR and HDR decisions (Clark slots 4–6). */
+         unsigned chosen = native < 4 ? win_native_dcc(mask, width, height, fps100, hfr) : 0;
+         const struct talkman_native_mode *mode = talkman_native_mode(chosen);
++        const int binned = mode && mode->binning == 2;
++        /* Binned preview off (property, unknown variant or a tripped guard):
++         * keep Clark's own choice for the request. */
++        if (binned && !__atomic_load_n(&native_preview_active, __ATOMIC_ACQUIRE))
++            mode = 0;
+         *index = mode ? mode->slot : native >= 7 ? 0 : native;
++        if (mode && binned)
++            native_preview_arm();
+         __android_log_print(ANDROID_LOG_INFO, TAG,
+-            "NATIVEMODES_PICK req=%ux%u mask=0x%x fps100=%u hfr=%u native=%u slot=%u dcc=%u",
++            "NATIVEMODES_PICK req=%ux%u mask=0x%x fps100=%u hfr=%u native=%u slot=%u dcc=%u"
++            " preview=%s",
+             width, height, mask, fps100, hfr, native, *index,
+-            mode ? mode->dcc : *index == 2 ? 2 : 0);
++            mode ? mode->dcc : *index == 2 ? 2 : 0,
++            binned && mode ? native_preview_name(native_preview_variant) :
++            binned ? "inactive" : "-");
+     } else {
+         int still = win_exact_still(mask, width, height, dcc, hfr, fps100);
+         if (still >= 0 && (native == 0 || native == 2) &&
+diff -urN a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc
+@@ -1,13 +1,56 @@
+ /* Native geometry, using the validated Clark 24 MHz input clock program.
+  * Keep the complete Clark CSI LUT, including the separate DT 0x36 path.
+- * Only the image datatype/decode changes for DCC 11 and 12. */
++ * Only the image datatype/decode changes for DCC 11 and 12.
++ *
++ * Binned preview variants (persist.camera.talkman.nativepreview):
++ *   dpcm        DCC 11/12 as Windows: 0112=0a08 and the output-pixel divider
++ *               0309=8, OP PLL moved to the Windows OP point (760 Mbit/s/lane)
++ *   dpcm_clark  as dpcm, Clark PLL kept (1420 Mbit/s/lane, OP 710 Mpixel/s)
++ *   raw10       Windows DCC 4/5: the same window and binning in plain RAW10
++ *   off         no binned preview slot (placeholder copies of slot 2)
++ * The first test of DCC 12 (v26) wrote 0112=0a08 but kept the RAW10 divider
++ * 0309=0a of the Clark program. All 18 Windows blocks have 0309 == output
++ * bits per pixel; DPCM blocks differ from their RAW10 twins in 0113, 0309 and
++ * the clock plan only. */
+ #include "../../windows_af/af_pdaf.h"
++#include "native_guard.h"
+ #include "native_ready.h"
+ 
+ static struct ducati_reg native_regs[TALKMAN_NATIVE_MODE_COUNT][256];
+ static int native_modes_installed;
+ static int native_pdaf_installed;
+ 
++enum native_preview { NATIVE_PREVIEW_DPCM, NATIVE_PREVIEW_DPCM_CLARK, NATIVE_PREVIEW_RAW10,
++                      NATIVE_PREVIEW_OFF };
++/* Fixed-width strings, not a pointer table (and not a switch the compiler may
++ * turn into one): the replay harness loads the image without applying
++ * R_ARM_RELATIVE relocations. */
++static const char native_preview_text[4][11] = { "dpcm", "dpcm_clark", "raw10", "off" };
++static const char *native_preview_name(unsigned variant)
++{
++    return native_preview_text[variant < 4 ? variant : NATIVE_PREVIEW_OFF];
++}
++static int native_preview_active;
++static unsigned native_preview_variant = NATIVE_PREVIEW_OFF;
++
++static unsigned native_preview_parse(const char *name)
++{
++    for (unsigned i = 0; i < NATIVE_PREVIEW_OFF; ++i)
++        if (!strcmp(name, native_preview_name(i)))
++            return i;
++    return NATIVE_PREVIEW_OFF;
++}
++
++/* A binned preview slot was picked: remember it until the session proved
++ * itself (native_guard.h). */
++static void native_preview_arm(void)
++{
++    if (talkman_native_guard_arm(TALKMAN_NATIVE_PREVIEW_PENDING,
++            native_preview_name(native_preview_variant), TALKMAN_NATIVE_PREVIEW_GRACE_MS))
++        __android_log_print(ANDROID_LOG_WARN, TAG,
++            "NATIVEMODES_GUARD unarmed variant=%s", native_preview_name(native_preview_variant));
++}
++
+ __attribute__((visibility("default")))
+ int talkman_sensor_native_modes_v1(void)
+ {
+@@ -20,6 +63,14 @@
+     return __atomic_load_n(&native_pdaf_installed, __ATOMIC_ACQUIRE);
+ }
+ 
++static int byte_value(const struct ducati_setting *table, unsigned address)
++{
++    for (unsigned i = 0; i < table->size; ++i)
++        if (table->regs[i].address == address)
++            return table->regs[i].value;
++    return -1;
++}
++
+ static int native_byte(struct ducati_setting *table, unsigned address, unsigned value)
+ {
+     for (unsigned i = 0; i < table->size; ++i) {
+@@ -41,10 +92,14 @@
+ }
+ 
+ /* Safe subset of the DCC mode program. The DCC PLL and MIPI rate use a
+- * different INCK from the voted clock in the Talkman device tree. */
++ * different INCK from the voted clock in the Talkman device tree, so
++ * 0300-0308 and 030a-030f stay with Clark. 0309 (OPPXCK_DIV) is not a clock
++ * plan: it is the number of bits per pixel on the CSI link (10 RAW10, 8 DPCM,
++ * 14 RAW14 in every Windows block) and has to follow 0112. */
+ static int native_dcc_register(unsigned address)
+ {
+     return (address >= 0x0111 && address <= 0x0113) ||
++           address == 0x0309 ||
+            (address >= 0x0344 && address <= 0x034f) ||
+            (address >= 0x0381 && address <= 0x0387) ||
+            (address >= 0x0400 && address <= 0x040f) ||
+@@ -54,15 +109,19 @@
+ }
+ 
+ static int merge_native_mode(int fd, const struct talkman_native_mode *mode,
+-                             struct ducati_setting *table, int phase)
++                             struct ducati_setting *table, int phase, unsigned variant)
+ {
++    const int binned = mode->binning == 2;
++    const int raw = binned && variant == NATIVE_PREVIEW_RAW10;
++    const int dpcm = binned && !raw;
+     uint8_t bytes[222];
+-    if (pread(fd, bytes, sizeof(bytes), mode->offset) != (ssize_t)sizeof(bytes))
++    if (pread(fd, bytes, sizeof(bytes), raw ? mode->raw_offset : mode->offset) !=
++            (ssize_t)sizeof(bytes))
+         return -1;
+     uint32_t hash = 2166136261u;
+     for (unsigned i = 0; i < sizeof(bytes); ++i)
+         hash = (hash ^ bytes[i]) * 16777619u;
+-    if (hash != mode->hash)
++    if (hash != (raw ? mode->raw_hash : mode->hash))
+         return -1;
+ 
+     for (unsigned i = 0; i < sizeof(bytes) - 3; i += 3) {
+@@ -70,7 +129,8 @@
+         if (native_dcc_register(address) && native_byte(table, address, bytes[i + 2]))
+             return -1;
+     }
+-    if (word(table, 0x0112) != (mode->binning == 2 ? 0x0a08 : 0x0a0a) ||
++    if (word(table, 0x0112) != (dpcm ? 0x0a08 : 0x0a0a) ||
++        byte_value(table, 0x0309) != (dpcm ? 8 : 10) ||
+         word(table, 0x0342) != TALKMAN_NATIVE_LL ||
+         word(table, 0x0344) != (int)mode->x || word(table, 0x0346) != (int)mode->y ||
+         word(table, 0x0348) != (int)(mode->x + mode->width * mode->binning - 1) ||
+@@ -81,6 +141,15 @@
+         native_byte(table, 0x3123, phase))
+         return -1;
+ 
++    if (dpcm && variant == NATIVE_PREVIEW_DPCM) {
++        /* Windows OP point on the 24 MHz INCK. The donor must be the known
++         * Clark plan: OP pre-divider 12 (2 MHz) and OPSYCK_DIV 1. */
++        if (byte_value(table, 0x030d) != 12 || byte_value(table, 0x030b) != 1 ||
++            native_word(table, 0x030e, TALKMAN_NATIVE_OP_MPY_DPCM) ||
++            native_word(table, 0x0820, TALKMAN_NATIVE_LINK_MBPS_DPCM))
++            return -1;
++    }
++
+     if (phase) {
+         const struct af_pd_geometry g = af_pd_native_geometry(mode);
+         /* 31B0=0 and the word addresses come from Windows 0x417064.
+@@ -120,6 +189,23 @@
+         __android_log_print(ANDROID_LOG_WARN, TAG,
+             "NATIVEMODES_PDAF_DISABLED legacy_bottom=%d; requires pdaf=1 pdafrdi=1",
+             legacy_phase);
++    char variant_name[PROPERTY_VALUE_MAX];
++    property_get(TALKMAN_NATIVE_PREVIEW_PROP, variant_name, "dpcm");
++    const unsigned variant = native_preview_parse(variant_name);
++    if (strcmp(variant_name, native_preview_name(variant)))
++        __android_log_print(ANDROID_LOG_WARN, TAG,
++            "NATIVEMODES_PREVIEW unknown variant '%s', binned preview off", variant_name);
++    /* A previous daemon that died inside the guard window blames its variant
++     * (native_guard.h). Only a variant that was asked for can be tripped. */
++    int crashed = 0, tripped = 0;
++    if (variant != NATIVE_PREVIEW_OFF)
++        tripped = talkman_native_guard_begin(TALKMAN_NATIVE_PREVIEW_PENDING,
++            TALKMAN_NATIVE_PREVIEW_FAILED, native_preview_name(variant), &crashed);
++    const int preview = variant != NATIVE_PREVIEW_OFF && !tripped;
++    __android_log_print(preview ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG,
++        "NATIVEMODES_PREVIEW variant=%s active=%d tripped=%d previous_crash=%d",
++        native_preview_name(variant), preview, tripped, crashed);
++
+     int fd = open("/vendor/etc/camera/windows-rear.dcc", O_RDONLY | O_CLOEXEC);
+     if (fd < 0)
+         return -1;
+@@ -127,6 +213,8 @@
+     const struct ducati_mode_info still43 = lib->modes.mode[0], wide = lib->modes.mode[2];
+     for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i) {
+         const struct talkman_native_mode *mode = &talkman_native_modes[i];
++        if (mode->binning == 2 && !preview)
++            continue; /* placeholder copy of slot 2 below */
+         unsigned donor = mode->dcc == 3 ? 0 : 2;
+         tables[i] = lib->resolutions.setting[donor];
+         if (!tables[i].regs || !tables[i].size ||
+@@ -138,7 +226,7 @@
+         }
+         memcpy(native_regs[i], tables[i].regs, tables[i].size * sizeof(native_regs[i][0]));
+         tables[i].regs = native_regs[i];
+-        if (merge_native_mode(fd, mode, &tables[i], phase) ||
++        if (merge_native_mode(fd, mode, &tables[i], phase, variant) ||
+             word(&tables[i], 0x0340) != lib->modes.mode[donor].frame_length) {
+             __android_log_print(ANDROID_LOG_WARN, TAG, "NATIVEMODES_REJECT dcc=%u table", mode->dcc);
+             close(fd);
+@@ -159,7 +247,22 @@
+     for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i) {
+         const struct talkman_native_mode *spec = &talkman_native_modes[i];
+         unsigned slot = spec->slot;
+-        const int dpcm = spec->binning == 2;
++        const int dpcm = spec->binning == 2 && variant != NATIVE_PREVIEW_RAW10;
++        if (spec->binning == 2 && !preview) {
++            /* Slots 7 and 8 stay in the ten-entry ABI as inert duplicates of
++             * the native DCC 2 entry (slot 2 is installed first): Clark never
++             * picks them (mode 0) and neither does the callback. */
++            lib->resolutions.setting[slot] = lib->resolutions.setting[2];
++            lib->modes.mode[slot] = lib->modes.mode[2];
++            lib->modes.mode[slot].mode = 0;
++            lib->csi.mode[slot] = lib->csi.mode[2];
++            lib->crops.mode[slot] = lib->crops.mode[2];
++            lib->chromatix.mode[slot] = lib->chromatix.mode[2];
++            __android_log_print(ANDROID_LOG_INFO, TAG,
++                "NATIVEMODES_TABLE dcc=%u slot=%u placeholder=2 variant=%s", spec->dcc, slot,
++                native_preview_name(variant));
++            continue;
++        }
+         lib->resolutions.setting[slot] = tables[i];
+         lib->modes.mode[slot] = spec->dcc == 3 ? still43 : wide;
+         struct ducati_mode_info *mode = &lib->modes.mode[slot];
+@@ -191,7 +294,20 @@
+             mode->output_clock, mode->line_length, mode->frame_length,
+             lib->csi.mode[slot].csid.lut.vc[0].dt, phase, mode->height - 1,
+             g.x0, g.y0, g.dx, g.dy);
++        /* What the sensor is told: format, output bits per pixel (0309), OP
++         * PLL (030d..030f) and requested link rate (0820), against the CSID
++         * decode the ISP side is given. */
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++            "NATIVEMODES_SENSOR dcc=%u slot=%u fmt=0x%04x oppxck=%d op_pre=%d op_mpy=%d "
++            "opsy=%d vt_mpy=%d link=%d csid_df=%u variant=%s",
++            spec->dcc, slot, word(&tables[i], 0x0112), byte_value(&tables[i], 0x0309),
++            byte_value(&tables[i], 0x030d), word(&tables[i], 0x030e),
++            byte_value(&tables[i], 0x030b), word(&tables[i], 0x0306),
++            word(&tables[i], 0x0820), lib->csi.mode[slot].csid.lut.vc[0].decode,
++            spec->binning == 2 ? native_preview_name(variant) : "still");
+     }
++    native_preview_variant = variant;
++    __atomic_store_n(&native_preview_active, preview, __ATOMIC_RELEASE);
+     lib->resolutions.count = lib->modes.count = lib->csi.count =
+         lib->crops.count = lib->chromatix.count = 10;
+     __atomic_store_n(&native_pdaf_installed, phase, __ATOMIC_RELEASE);

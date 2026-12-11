@@ -1,0 +1,31 @@
+Offline deep reverse-engineering task (reports in Polish). Lumia 950 RM-1104 "talkman" (MSM8992, rear Sony IMX230 + OIS, front OV5693, Windows 10 Mobile). Goal: the Android camera (LineageOS 19.1 / Android 12L, Qualcomm mm-camera blobs from Moto X Style "clark" + the port's own Windows-derived components) should produce images and behave as close as possible to the Windows camera. Go deeper into the Windows camera DRIVER stack than before and turn findings into implementable changes for the Android side.
+
+HARD CONSTRAINTS
+- No adb/fastboot/phone access, no network, no git commit/reset/push/branch changes.
+- WRITE ONLY under $WORK/camera-re2-20261129/driver/ (create it). Everything else is read-only for you, even if the sandbox allows writes. Code changes for Android go into copies under driver/src/ plus unified patches against the originals; never edit the original trees.
+- Windows binaries and extracted data are the owner's private assets: keep everything local.
+- Never claim "1:1"/"identical" without byte-level or numeric evidence; separate PROVEN (with file+offset, emulator replay or byte comparison) from INFERRED.
+
+EXISTING WORK (read first, do not redo)
+- $WORK/camera-re-20261129/ (README.md, gap-list.md, r01/ with decode.py, replay.py (Unicorn ARM emulation of original Windows routines), curves.json; evidence/).
+- $WORK/camera-parity-20261113/ (checkpoint-CURRENT.md, parity-ledger.json R01-R27, full-plan/progress.md, full-plan/powrot-do-androida-20261124.md, r01-ltm-android-20261123, r02-sensor-temp-20261121, r10-wb-20261122, r14-auto-hdr-re-20261123, arc-service-9641-20261122).
+- Android port camera code (what runs today): $WORK/android-19/device/msft/talkman/camera/ (windows_aec, windows_awb, windows_af, windows_lsc, windows_gamma, windows_color, windows_arc, QCamera2 HAL, sensor_ack, actuators) and vendor blobs $WORK/android-19/vendor/msft/talkman/. These run the original Windows AEC/AWB/AF/LSC/gamma math from the mapped Windows image with the owner's NVM.
+- Windows sources: $WORK/windows-rear-camera-20261030, windows-backup-source, windows-display-20261125, camera-* folders, windows-ref-tools (incl. re/), icaros-gpu. Search them for the Windows camera driver package (Qualcomm camera platform / sensor / ISP / CPP / JPEG / flash drivers, *.sys, *.dll, DCC files, NIPS/Icaros/ARC DLLs, camera INF/registry settings).
+
+LIVE OBSERVATIONS FROM THE PHONE TODAY (12L v15, Aparat 9650)
+- Original Windows AEC is applied in preview (ORIGINAL_AEC_APPLIED); at capture with flash AUTO the native Qualcomm AE takes over (route=native reason=4: native flash flags out+0x60/0x68/0x90) and sets ISO 50, 1/40 s while EXIF says the flash did not fire; in a dark room this gives a nearly black JPEG. With flash OFF the original AEC reaches its limit (ISO 1600, 66 ms).
+- ARC (Icaros) single still ~6.6 s, MultiFrame FnF 2 frames ~11-12 s; HAL-side "ARC_FALLBACK no same-frame RAW" appears in cameraserver while the app-side ARC applies.
+- Rich Capture decides "single still" in the dark scene.
+
+TASKS (priority order; save intermediate results as you go)
+0. TOP PRIORITY, owner's explicit request: automatic focusing and image sharpness are clearly worse on Android than on Windows. Spend the largest share of the work here, covering BOTH:
+   a) Autofocus: the Windows AF algorithm and driver path end to end (contrast AF statistics/BAF windows, PDAF if used on IMX230, CAF/continuous behaviour in preview and video, search strategy, fine search, face/touch AF, lens actuator BU24210 driving, settle/ringing times, hyperfocal/infinity positions from the owner's NVM/OTP, temperature compensation). Compare with what runs on Android today (device/msft/talkman/camera/windows_af, talkman-stock-afd, actuators/, QCamera2 HAL AF modes, persist.camera.talkman.windowsaf/windowscaf/afdiag props, earlier work in work/camera-autofocus-20261106 and camera-af-brightness-20261106). Find why Android focuses worse (wrong statistics source, timing, step sizes, thresholds, missing fine search, CAF not triggering, etc.) and deliver a concrete patch with tests.
+   b) Sharpening/detail: the Windows sharpening and detail chain (ISP ASF/sharpening, CPP, ARC/Icaros detail, JPEG quality/chroma subsampling) per ISO/zoom/mode vs Android chromatix and ARC settings; exact tables and an Android patch (switchable by property, default off) with the expected MTF/halo effect.
+   Both need a phone A/B test plan (fixed scene with fine text at 0.3 m and 2 m, a slanted-edge target; time-to-focus measurement from logcat).
+1. Flash pipeline: how Windows decides, meters (pre-flash), times and fires the LED for still capture (driver + Nips3A/AEC flash estimation + FnF/Dynamic Flash), and what exposure it uses for the main and the no-flash frame. Compare with the Android path above (native AE flash flags, QCamera2 HAL flash handling, app LumiaWindowsArc FnF). Propose a concrete fix so Android fires the LED and exposes like Windows; patch in driver/src/ with tests where logic allows.
+2. Tone/gamma and LTM (R01 continuation): which exact curve and LTM parameters Windows applies per frame and per mode; produce the data tables and the exact Android change (which file/blob/HAL hook, where the existing windows_gamma path would carry it) as a patch, switchable by a property, default off.
+3. Noise reduction (CPP/ISP and ARC): Windows parameters vs Android chromatix for the same ISO/gain; propose mapping (balanced against the sharpening work in task 0b).
+4. Video: encoder settings Windows uses (profile, level, bitrate per resolution/fps, GOP, B-frames, audio), stabilization (OIS/EIS crop) vs Android media_profiles/QCamera2; propose exact XML/prop changes.
+5. Anything else in the driver that changes image or behaviour and the Android port does not replicate yet (e.g. sensor modes, black level, defect pixel, lens shading interpolation, AF fine search, sensor temperature use).
+
+DELIVER driver/README.md (Polish): per topic PROVEN vs INFERRED, file+offset evidence, the proposed Android change with patch path, risk, and the exact phone test needed (adb commands, scenes; test photos only in DCIM/LumiaCameraTest). Unit tests for any decoder/logic. Reply with a short summary and the top 10 actionable changes.

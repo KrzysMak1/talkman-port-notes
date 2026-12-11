@@ -1,0 +1,108 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -27,6 +27,7 @@
+ #include "af_measure_cache.h"
+ #include "af_rgb_cache.h"
+ #include "original_af_ae.h"
++#include "talkman_ois_mode.h"
+ #ifndef AF_SOCKET
+ #define AF_SOCKET "/data/vendor/camera/windows-af.sock"
+ #endif
+@@ -63,6 +64,27 @@
+ }
+ static int af_regions_enabled(void){return af_opt_in("persist.camera.talkman.afregions");}
+ static int af_video_enabled(void){return af_opt_in("persist.camera.talkman.afvideocaf");}
++#define OIS_RUNTIME "/sys/module/msm_actuator/parameters/talkman_eaca_ois_runtime"
++static int windows_ois_enabled(void){return af_opt_in("persist.camera.talkman.winois");}
++static int windows_ois_send(char command){
++ int fd=open(OIS_RUNTIME,O_WRONLY|O_CLOEXEC);
++ if(fd<0){
++  int rc=-errno;
++  LOG("WINOIS_RUNTIME command=%c open_error=%d",command,rc);
++  return rc;
++ }
++ ssize_t n=write(fd,&command,1);
++ int rc=n==1?0:(n<0?-errno:-EIO);
++ close(fd);
++ LOG("WINOIS_RUNTIME command=%c result=%d",command,rc);
++ return rc;
++}
++static void windows_ois_apply(const struct af_live *s,uint32_t mode){
++ if(!s->owned||mode<1||mode>3)return;
++ int rc=talkman_ois_request(mode,windows_ois_send);
++ LOG("WINOIS_REQUEST runmode=%u use=%s result=%d",mode,
++      mode==1?"viewfinder":mode==2?"video":"still",rc);
++}
+ static int af_roi_supported(const struct af_live *s){
+  return s->roi_ok&&(!s->roi_extended||af_regions_enabled());
+ }
+@@ -251,7 +273,13 @@
+    LOG("AF_DIAG_SET type=%u w2=%u w3=%u w4=%u w5=%u w6=%u mode3d5c=%u status=%u phase=%d",type,get32(parameter,8),get32(parameter,12),get32(parameter,16),get32(parameter,20),get32(parameter,24),get32(obj,0x3d5c),get32(obj,0xc),s?s->phase:-1);}
+   if(!(v[0]=='1'&&!v[1]))diag_count=0;
+  }
+- if(s&&type==2){Dl_info info={0};const void *p=(void *)(uintptr_t)get32(parameter,16);s->owned=p&&dladdr(p,&info)&&info.dli_fname&&strstr(info.dli_fname,"libactuator_talkman_bu24210_")!=NULL;s->roi_ok=1;}
++ if(s&&type==2){
++  int previously_owned=s->owned;
++  Dl_info info={0};const void *p=(void *)(uintptr_t)get32(parameter,16);
++  s->owned=p&&dladdr(p,&info)&&info.dli_fname&&strstr(info.dli_fname,"libactuator_talkman_bu24210_")!=NULL;
++  s->roi_ok=1;
++  if(!previously_owned&&windows_ois_enabled())windows_ois_apply(s,s->runmode);
++ }
+  if(s&&type==13){
+   /* The pinned core copies 0x4c bytes at parameter+8. Rectangles start
+    * at +24, stride 8, with space for up to ten before the struct ends. */
+@@ -320,9 +348,12 @@
+     LOG("ORIGINAL_CAF_RUNMODE from=%u to=%u",s->runmode,mode);
+     restore(s,out,"CAF-runmode-change",get32(obj,0x5984));
+    }
+-   int fd=open("/sys/module/msm_actuator/parameters/talkman_eaca_ois_runtime",O_WRONLY|O_CLOEXEC);
+-   if(fd>=0){const char *v=mode==2?"2":"1";ssize_t n=write(fd,v,1);close(fd);
+-    LOG("WINDOWS_OIS_RUNMODE runmode=%u ois=%s result=%zd",mode,mode==2?"video":"viewfinder-still",n);}
++   if(windows_ois_enabled())windows_ois_apply(s,mode);
++   else {
++    int fd=open(OIS_RUNTIME,O_WRONLY|O_CLOEXEC);
++    if(fd>=0){const char *v=mode==2?"2":"1";ssize_t n=write(fd,v,1);close(fd);
++     LOG("WINDOWS_OIS_RUNMODE runmode=%u ois=%s result=%zd",mode,mode==2?"video":"viewfinder-still",n);}
++   }
+   }
+   s->runmode=mode;
+  }
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_af/talkman_ois_mode.h
+@@ -0,0 +1,20 @@
++#ifndef TALKMAN_OIS_MODE_H
++#define TALKMAN_OIS_MODE_H
++
++#include <errno.h>
++#include <stdint.h>
++
++/* The pinned AF core reports 1=preview, 2=video, 3=snapshot.
++ * Runtime 4/5/6 are optional extended commands on the same sysfs node.
++ */
++static inline int talkman_ois_request(uint32_t runmode, int (*send_mode)(char))
++{
++    if (runmode < 1 || runmode > 3)
++        return -EINVAL;
++    int rc = send_mode((char)('3' + runmode));
++    if (rc == -EINVAL)
++        rc = send_mode(runmode == 2 ? '2' : '1');
++    return rc;
++}
++
++#endif
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -2424,6 +2424,13 @@
+             mStreamConfigInfo.is_type = IS_TYPE_NONE;
+         }
+ 
++        char winOis[PROPERTY_VALUE_MAX];
++        property_get("persist.camera.talkman.winois", winOis, "0");
++        if (strcmp(winOis, "1") == 0) {
++            ALOGI("WINOIS_HAL camera=%u intent=%u eis_policy=%d eis_size=%d dis=%d is_type=%d",
++                    static_cast<unsigned>(mCameraId), static_cast<unsigned>(mCaptureIntent),
++                    m_bEisEnable, m_bEisSupportedSize, vsMode, mStreamConfigInfo.is_type);
++        }
+         ADD_SET_PARAM_ENTRY_TO_BATCH(mParameters,
+                 CAM_INTF_META_STREAM_INFO, mStreamConfigInfo);
+         int32_t tintless_value = 1;

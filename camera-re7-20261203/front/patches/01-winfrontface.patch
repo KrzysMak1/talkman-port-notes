@@ -1,0 +1,380 @@
+--- a/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
++++ b/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
+@@ -16,6 +16,7 @@
+ #include <sys/time.h>
+ #include <sys/system_properties.h>
+ #include <android/log.h>
++#include "front_face.h"
+ #include "aec_live.h"
+ #include "physical_timing.h"
+ #include "../sensors/imx230_long_exposure/clark_sensor_abi.h"
+@@ -31,6 +32,9 @@
+  struct talkman_aec_request queued;
+  struct talkman_aec_reply result,held;
+  unsigned reports,applications,native_reports,failures,fallback;
++ struct talkman_front_face face;
++ struct talkman_face_geometry face_geometry;
++ unsigned face_submitted,face_calculated;
+ };
+ static struct ae_state state[2];static uint64_t next_epoch;
+ struct fps_input {void *owner;uint32_t min,max;};static struct fps_input fps_inputs[4];
+@@ -45,6 +49,40 @@
+  pthread_mutex_unlock(&guard);return status;
+ }
+ static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;}
++static int front_face_enabled(void){
++ char value[PROP_VALUE_MAX]={0};
++ __system_property_get("persist.camera.talkman.winfrontface",value);
++ return value[0]=='1'&&!value[1];
++}
++static void front_face_update(void *ctx,unsigned type,const void *parameter){
++ const uint32_t ll=get32(ctx,0x43b0),vt=get32(ctx,0x43ac),fl=get32(ctx,0x4398);
++ if(!talkman_timing_mode_valid(1,ll,vt,fl))return;
++ pthread_mutex_lock(&guard);
++ struct ae_state *s=state+1;
++ if(s->owner!=ctx||!s->active){pthread_mutex_unlock(&guard);return;}
++ if((type!=21&&type!=47)||!parameter||s->manual||((const uint8_t *)ctx)[0x4458]){
++  s->face=(struct talkman_front_face){0};
++  pthread_mutex_unlock(&guard);return;
++ }
++ /* Clark op21 takes rectangles in stats-port output pixels. Op47 records
++  * VFE and post-processing crops. Accept the path without an extra PP crop. */
++ struct talkman_face_geometry g={
++  .vfe={get32(ctx,0x44cc),get32(ctx,0x44d0),get32(ctx,0x44d4),get32(ctx,0x44d8)},
++  .output_w=get32(ctx,0x44ec),.output_h=get32(ctx,0x44f0)};
++ const int pp_crop=get32(ctx,0x44dc)||get32(ctx,0x44e0)||
++    (get32(ctx,0x44e4)&&get32(ctx,0x44e4)!=g.output_w)||
++    (get32(ctx,0x44e8)&&get32(ctx,0x44e8)!=g.output_h);
++ if(pp_crop||memcmp(&s->face_geometry,&g,sizeof(g)))s->face=(struct talkman_front_face){0};
++ s->face_geometry=g;
++ if(type==21&&!pp_crop){
++  struct talkman_face_box boxes[TALKMAN_FACE_LIMIT];
++  uint32_t count=get32(parameter,0x84);
++  if(count>TALKMAN_FACE_LIMIT)count=0;
++  memcpy(boxes,(const uint8_t *)parameter+8,count*sizeof(*boxes));
++  talkman_front_face_select(&s->face,boxes,count,&g,now_us());
++ }
++ pthread_mutex_unlock(&guard);
++}
+ static int sensor_limits(unsigned profile,struct talkman_aec_limits *l){
+  void *h=dlopen(profile?"/vendor/lib/libmmcamera_ducati.so":"/vendor/lib/libmmcamera_mot_imx230_longexp.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);if(!h)return 1;
+  struct ducati_sensor_lib *(*open)(void)=dlsym(h,"sensor_open_lib");struct ducati_sensor_lib *lib=open?open():NULL;int status=1;
+@@ -62,19 +100,21 @@
+ EXPORT void talkman_windows_aec_stream_v1(unsigned profile,uint64_t start,uint32_t session,unsigned action){
+  if(profile>1||!start||action>2)return;
+  pthread_mutex_lock(&guard);struct ae_state *s=state+profile;
++ if(action==0||(action==2&&s->start==start)){s->face=(struct talkman_front_face){0};s->face_submitted=s->face_calculated=0;}
+  if(action==0){s->epoch=++next_epoch;s->start=start;s->session=session;s->active=s->manual=0;s->last_frame=0;s->reports=s->applications=s->native_reports=s->failures=s->fallback=0;invalidate(s);}
+  else if(s->start==start){s->active=action==1;if(action==2){s->epoch=++next_epoch;invalidate(s);}}
+  pthread_cond_signal(&ready);pthread_mutex_unlock(&guard);
+ }
+ EXPORT void talkman_windows_aec_manual_v1(unsigned profile,uint64_t start,int manual){
+  if(profile>1||manual<0||manual>1)return;pthread_mutex_lock(&guard);struct ae_state *s=state+profile;
+- if(s->start==start&&s->manual!=manual){s->manual=manual;s->epoch=++next_epoch;invalidate(s);pthread_cond_signal(&ready);}
++ if(s->start==start&&s->manual!=manual){s->face=(struct talkman_front_face){0};s->manual=manual;s->epoch=++next_epoch;invalidate(s);pthread_cond_signal(&ready);}
+  pthread_mutex_unlock(&guard);
+ }
+ EXPORT void talkman_windows_aec_submit_v1(unsigned profile,uint64_t start,uint32_t frame,int wb_mode,
+  const struct talkman_exposure_program *program,const void *bg,const void *hist){
+  if(profile>1||!program||!bg||!hist||!frame||!talkman_windows_aec_mode_v1())return;
+  pthread_once(&once,start_thread);if(!__atomic_load_n(&thread_ready,__ATOMIC_ACQUIRE))return;
++ const int use_face=profile==1&&front_face_enabled();
+  uint64_t now=now_us();struct talkman_aec_timing clock={0};uint32_t exposure=0;
+  if(talkman_aec_mode_v1(profile,start,now,&clock)||talkman_register_program_exposure(&clock,profile,start,now,program,&exposure))return;
+  pthread_mutex_lock(&guard);struct ae_state *s=state+profile;
+@@ -88,10 +128,22 @@
+   .exposure_us=exposure,.analog_q8=program->gain.analog_q8,.digital_q8=program->gain.digital_q8,
+   .preview_control=1,.gain_cap_q8=256,.windows_mode=wb_mode>=0?(uint32_t)wb_mode:0};
+  memcpy(&q->statistics.grid,bg,sizeof(q->statistics.grid));for(unsigned c=0;c<4;++c)memcpy(q->statistics.histogram[c],(const uint8_t *)hist+c*0x4000,1024);
++ uint16_t edges[4]={0};
++ if(use_face&&!s->locked&&talkman_front_face_edges(&s->face,&s->face_geometry,&q->statistics.grid,now,edges)){
++  q->version=TALKMAN_AEC_FACE_VERSION;
++  memcpy(q->reserved,edges,sizeof(edges));
++ }
++ unsigned face_active=q->version==TALKMAN_AEC_FACE_VERSION;
++ if(!use_face)s->face=(struct talkman_front_face){0};
++ if(s->face_submitted!=face_active||(face_active&&frame%30==0)){
++  s->face_submitted=face_active;
++  LOG("WIN_FRONT_FACE_INPUT profile=1 frame=%u active=%u edges=%u/%u/%u/%u",
++      frame,face_active,edges[0],edges[1],edges[2],edges[3]);
++ }
+  s->pending=1;s->last_frame=frame;pthread_cond_signal(&ready);pthread_mutex_unlock(&guard);
+ }
+ void talkman_windows_aec_close(void *ctx){
+- pthread_mutex_lock(&guard);for(unsigned i=0;i<4;++i)if(fps_inputs[i].owner==ctx)memset(fps_inputs+i,0,sizeof(fps_inputs[i]));for(unsigned i=0;i<2;++i)if(state[i].owner==ctx){state[i].owner=NULL;state[i].limits.version=0;invalidate(state+i);}
++ pthread_mutex_lock(&guard);for(unsigned i=0;i<4;++i)if(fps_inputs[i].owner==ctx)memset(fps_inputs+i,0,sizeof(fps_inputs[i]));for(unsigned i=0;i<2;++i)if(state[i].owner==ctx){state[i].owner=NULL;state[i].face=(struct talkman_front_face){0};state[i].limits.version=0;invalidate(state+i);}
+  pthread_cond_signal(&ready);pthread_mutex_unlock(&guard);
+ }
+ static int reply_valid(const struct talkman_aec_request *q,const struct talkman_aec_reply *r){
+@@ -132,6 +184,12 @@
+   pthread_mutex_lock(&guard);s=state+chosen;
+   if(s->epoch==q->epoch&&s->generation==q->generation&&s->active&&!s->manual&&completed>=q->queued_us&&completed-q->queued_us<=250000u){
+    if(valid){s->result=r;s->received=q->queued_us;s->have=1;
++    const unsigned face_active=q->version==TALKMAN_AEC_FACE_VERSION;
++    if(s->face_calculated!=face_active){
++     s->face_calculated=face_active;
++     LOG("WIN_FRONT_FACE_SOLVER profile=1 frame=%u active=%u timeUs=%u",
++         r.frame,face_active,get32(r.original_AE,0));
++    }
+     if(s->reports++<24){uint16_t ag;memcpy(&ag,r.original_AE+0x12,2);LOG("ORIGINAL_AEC_SOLVER profile=%u frame=%u timeUs=%u analogQ8=%u digitalQ8=%u factoryISO=%u converged=%u EVsixths=%d minUs=%u maxUs=%u mode=%d original_code=true",chosen,r.frame,get32(r.original_AE,0),ag,get32(r.original_AE,0x1c),get32(r.original_AE,0x44),r.original_AE[0x3a],q->ev_sixths,q->limits.min_exposure_us,q->limits.max_exposure_us,talkman_windows_aec_mode_v1());}
+    }else if(s->failures++<8)LOG("ORIGINAL_AEC_UNAVAILABLE profile=%u transport=%d status=%u valid=%d timeUs=%u iso=%u flags=%u/%u",chosen,error,r.status,valid,get32(r.original_AE,0),get32(r.original_AE,0x44),r.original_AE[0x10],r.original_AE[0x3a]);
+   }
+@@ -175,6 +233,8 @@
+   pthread_mutex_unlock(&ev_guard);
+   if(reports++<16)LOG("WINDOWS_EV_REQUEST requested=%d nativeStatus=%d nativeEV=%d",req,status,(int32_t)get32(ctx,0x12c4));
+  }
++ if(ctx&&(type==17||type==21||type==40||type==47)&&talkman_windows_aec_mode_v1()&&front_face_enabled())
++  front_face_update(ctx,type,parameter);
+  if(!ctx||(!status&&type!=35&&type!=2)||(type!=2&&type!=16&&type!=35&&type!=40&&type!=42&&type!=57))return;
+  if(type==16&&parameter){
+   uint32_t lo=get32(parameter,8),hi=get32(parameter,12);unsigned slot=4;
+@@ -199,7 +259,7 @@
+  if(period<=margin||period>1000000u||sensor_limits(profile,&limits))return;limits.max_exposure_us=period-margin;
+  int ev=requested_ev(ctx,(int32_t)get32(ctx,0x12c4)),locked=get32(ctx,0x4808)!=0;if(ev< -18||ev>18)return; /* Windows +-3 EV */
+  pthread_mutex_lock(&guard);struct ae_state *s=state+profile;
+- if(s->owner!=ctx||memcmp(&s->limits,&limits,sizeof(limits))){s->owner=ctx;s->limits=limits;invalidate(s);}
++ if(s->owner!=ctx||memcmp(&s->limits,&limits,sizeof(limits))){s->owner=ctx;s->limits=limits;s->face=(struct talkman_front_face){0};invalidate(s);}
+  if(s->ev!=ev){s->ev=ev;s->reports=s->applications=0;++s->generation;s->pending=s->have=0;if(!locked)s->applied=0;}
+  if(s->locked!=locked)s->applications=0;
+  if(s->locked&&!locked)invalidate(s);s->locked=locked;
+--- a/android-19/device/msft/talkman/camera/windows_aec/aec_protocol.h
++++ b/android-19/device/msft/talkman/camera/windows_aec/aec_protocol.h
+@@ -4,6 +4,7 @@
+ #include "../sensors/imx230_long_exposure/gain_snapshot.h"
+ #define TALKMAN_AEC_MAGIC 0x31454157u
+ #define TALKMAN_AEC_VERSION 1u
++#define TALKMAN_AEC_FACE_VERSION 2u
+ /* Actual current mode/driver limits, not inferred from cropped dimensions.
+  * ISO in the original controller uses its named DCC base80/110. Native ISO
+  * conversion is performed only at the Android adapter boundary. */
+@@ -16,7 +17,9 @@
+  uint64_t epoch,start_us,queued_us;
+  struct talkman_aec_limits limits;
+  int32_t ev_sixths;
+- uint32_t locked,reserved[2];
++ uint32_t locked;
++ /* Version 2 uses these eight bytes for four LE uint16 BG pixel edges. */
++ uint32_t reserved[2];
+  struct talkman_exposure_program program;
+  struct talkman_awb_request statistics;
+  uint32_t tail_reserved;
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_aec/front_face.h
+@@ -0,0 +1,160 @@
++#ifndef TALKMAN_AEC_FRONT_FACE_H
++#define TALKMAN_AEC_FRONT_FACE_H
++
++#include <stdint.h>
++#include <string.h>
++
++#include "aec_protocol.h"
++
++#define TALKMAN_FACE_LIMIT 7u
++#define TALKMAN_FACE_MAX_AGE_US 250000u
++#define TALKMAN_FACE_MAX_DIMENSION 8192u
++
++struct talkman_face_box {
++ uint32_t x, y, w, h;
++};
++
++struct talkman_front_face {
++ struct talkman_face_box box;
++ uint32_t previous_x, previous_y;
++ uint64_t event_us;
++};
++
++struct talkman_face_geometry {
++ struct talkman_face_box vfe;
++ uint32_t output_w, output_h;
++};
++
++/* CProcessor_FaceTracker::CalculateFaceWeights: truncate after each bonus. */
++static inline void talkman_front_face_select(struct talkman_front_face *face,
++ const struct talkman_face_box *boxes, uint32_t count,
++ const struct talkman_face_geometry *geometry, uint64_t now)
++{
++ uint32_t weights[TALKMAN_FACE_LIMIT] = {0};
++ if (count > TALKMAN_FACE_LIMIT ||
++     !geometry->output_w || geometry->output_w > TALKMAN_FACE_MAX_DIMENSION ||
++     !geometry->output_h || geometry->output_h > TALKMAN_FACE_MAX_DIMENSION)
++  count = 0;
++ uint32_t previous = 0, central = 0, best = 0;
++ uint32_t previous_distance = UINT32_MAX, central_distance = UINT32_MAX;
++ int track = face->event_us && now >= face->event_us &&
++             now - face->event_us <= TALKMAN_FACE_MAX_AGE_US;
++ for (uint32_t i = 0; i < count; ++i) {
++  const struct talkman_face_box *box = boxes + i;
++  if (!box->w || box->x >= geometry->output_w ||
++      box->w > geometry->output_w - box->x || !box->h ||
++      box->y >= geometry->output_h || box->h > geometry->output_h - box->y)
++   continue;
++  weights[i] = box->w * box->h;
++  int32_t x = box->x + box->w / 2, y = box->y + box->h / 2;
++  int32_t dx = x - (int32_t)(geometry->output_w / 2);
++  int32_t dy = y - (int32_t)(geometry->output_h / 2);
++  uint32_t distance = dx * dx + dy * dy;
++  if (distance < central_distance) {
++   central = i;
++   central_distance = distance;
++  }
++  dx = x - (int32_t)face->previous_x;
++  dy = y - (int32_t)face->previous_y;
++  distance = dx * dx + dy * dy;
++  if (distance < previous_distance) {
++   previous = i;
++   previous_distance = distance;
++  }
++ }
++ if (track)
++  weights[previous] = weights[previous] * 3 / 2;
++ weights[central] = weights[central] * 5 / 2;
++ for (uint32_t i = 1; i < count; ++i) {
++  if (weights[i] > weights[best])
++   best = i;
++ }
++ if (!weights[best]) {
++  *face = (struct talkman_front_face){0};
++  return;
++ }
++ face->box = boxes[best];
++ face->previous_x = face->box.x + face->box.w / 2;
++ face->previous_y = face->box.y + face->box.h / 2;
++ face->event_us = now;
++}
++
++static inline int talkman_face_grid_size(const struct talkman_awb_grid *grid,
++ uint32_t *width, uint32_t *height)
++{
++ if (grid->h != 64 || grid->v != 48 || grid->region_w < 2 || grid->region_w > 128 ||
++     grid->region_h < 2 || grid->region_h > 128 ||
++     grid->offset_x > TALKMAN_FACE_MAX_DIMENSION || grid->offset_y > TALKMAN_FACE_MAX_DIMENSION)
++  return 0;
++ *width = grid->h * grid->region_w;
++ *height = grid->v * grid->region_h;
++ return 1;
++}
++
++/* The affine mapping follows the Clark face branch at 0x26b3e.
++ * The BG origin and extent define the normalized coordinates sent to NIPS. */
++static inline int talkman_front_face_edges(const struct talkman_front_face *face,
++ const struct talkman_face_geometry *geometry, const struct talkman_awb_grid *grid,
++ uint64_t now, uint16_t edges[4])
++{
++ uint32_t width, height;
++ if (!face->event_us || now < face->event_us || now - face->event_us > TALKMAN_FACE_MAX_AGE_US ||
++     !talkman_face_grid_size(grid, &width, &height))
++  return 0;
++ const struct talkman_face_box *vfe = &geometry->vfe, *box = &face->box;
++ if (!geometry->output_w || !geometry->output_h ||
++     !vfe->w || !vfe->h || vfe->x > TALKMAN_FACE_MAX_DIMENSION ||
++     vfe->y > TALKMAN_FACE_MAX_DIMENSION || vfe->w > TALKMAN_FACE_MAX_DIMENSION ||
++     vfe->h > TALKMAN_FACE_MAX_DIMENSION ||
++     vfe->x > grid->offset_x + width || vfe->y > grid->offset_y + height ||
++     vfe->x + vfe->w <= grid->offset_x || vfe->y + vfe->h <= grid->offset_y)
++  return 0;
++ uint32_t x = vfe->x + box->x * vfe->w / geometry->output_w;
++ uint32_t y = vfe->y + box->y * vfe->h / geometry->output_h;
++ uint32_t right = vfe->x + (box->x + box->w) * vfe->w / geometry->output_w;
++ uint32_t bottom = vfe->y + (box->y + box->h) * vfe->h / geometry->output_h;
++ uint32_t left = x > grid->offset_x ? x - grid->offset_x : 0;
++ uint32_t top = y > grid->offset_y ? y - grid->offset_y : 0;
++ if (right <= grid->offset_x || bottom <= grid->offset_y)
++  return 0;
++ right -= grid->offset_x;
++ bottom -= grid->offset_y;
++ if (right > width)
++  right = width;
++ if (bottom > height)
++  bottom = height;
++ if (right <= left || bottom <= top)
++  return 0;
++ edges[0] = left;
++ edges[1] = top;
++ edges[2] = right;
++ edges[3] = bottom;
++ return 1;
++}
++
++struct talkman_windows_face_roi {
++ uint32_t vtable;
++ float left, top, width, height;
++ uint32_t type;
++ float weight;
++};
++_Static_assert(sizeof(struct talkman_windows_face_roi) == 0x1c, "Windows TROI layout");
++
++static inline int talkman_windows_face_input(const struct talkman_aec_request *request,
++ struct talkman_windows_face_roi *roi)
++{
++ uint16_t edges[4];
++ uint32_t width, height;
++ memcpy(edges, request->reserved, sizeof(edges));
++ if (request->profile != 1 || !talkman_face_grid_size(&request->statistics.grid, &width, &height) ||
++     edges[0] >= edges[2] || edges[1] >= edges[3] || edges[2] > width || edges[3] > height)
++  return 0;
++ /* SaveFaceRoi divides both edges before subtracting. Default TROI weight is zero. */
++ roi->left = (float)edges[0] / (float)width;
++ roi->top = (float)edges[1] / (float)height;
++ roi->width = (float)edges[2] / (float)width - roi->left;
++ roi->height = (float)edges[3] / (float)height - roi->top;
++ roi->type = 1;
++ return 1;
++}
++#endif
+--- a/android-19/device/msft/talkman/camera/windows_aec/original_aec_engine.h
++++ b/android-19/device/msft/talkman/camera/windows_aec/original_aec_engine.h
+@@ -1,6 +1,6 @@
+ #ifndef TALKMAN_ORIGINAL_AEC_ENGINE_H
+ #define TALKMAN_ORIGINAL_AEC_ENGINE_H
+-#include "aec_protocol.h"
++#include "front_face.h"
+ #include <fcntl.h>
+ #include <time.h>
+ #include <sys/system_properties.h>
+@@ -12,6 +12,7 @@
+  uintptr_t aec,config,results,commands,caps,hardware;
+  struct talkman_aec_limits limits;
+  uint32_t factory_iso,configured;
++ unsigned face_active;
+  /* Windows Nips3A bracketing (CNips3A::Run3A tail): frame info object, applied
+   * TMultiframeMode (1 = OFF as after the original constructor). */
+  uintptr_t frameinfo;uint32_t bracket_mode,bracket_frames;uint8_t *bracket_tuning;
+@@ -28,7 +29,7 @@
+  if(e->config){FN(f3,0x44047c)(e->config,0,0);pool_free((void *)e->config);}
+  if(e->configured&&e->wb.settings){FN(f3,0x48bf5c)(e->wb.settings,0,0);memset((void *)e->wb.settings,0,0x3ac);FN(f1,0x48c71c)(e->wb.settings);}
+  free((void *)e->commands);free((void *)e->caps);free((void *)e->hardware);if(e->frameinfo)pool_free((void *)e->frameinfo);e->frameinfo=0;free(e->bracket_tuning);e->bracket_tuning=NULL;
+- e->aec=e->results=e->config=e->commands=e->caps=e->hardware=0;e->configured=0;
++ e->aec=e->results=e->config=e->commands=e->caps=e->hardware=0;e->configured=0;e->face_active=0;
+ }
+ static int original_bracketing_enabled(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.bracketing",v);return v[0]=='1';}
+ static int original_aec_limits_valid(const struct talkman_aec_limits *l){
+@@ -131,12 +132,27 @@
+  ssize_t n=read(fd,v,sizeof v-1);close(fd);if(n<=0)return 1;unsigned m=(unsigned)atoi(v);return m<=9?m:1;
+ }
+ static int original_aec_frame(struct original_aec_engine *e,const struct talkman_aec_request *q,struct talkman_aec_reply *reply){
+- if(q->magic!=TALKMAN_AEC_MAGIC||q->version!=TALKMAN_AEC_VERSION||q->profile>1||
++ const unsigned face_active=q->version==TALKMAN_AEC_FACE_VERSION;
++ struct talkman_windows_face_roi face={0};
++ if(q->magic!=TALKMAN_AEC_MAGIC||(!face_active&&q->version!=TALKMAN_AEC_VERSION)||q->profile>1||
+     q->profile!=(unsigned)front_mode||q->limits.profile!=q->profile||q->statistics.sequence!=q->sequence||!q->epoch||
+-    !q->start_us||q->queued_us<q->start_us||q->locked>1||q->reserved[0]||q->reserved[1]||
++    !q->start_us||q->queued_us<q->start_us||q->locked>1||
++    (face_active?(!talkman_windows_face_input(q,&face)||q->locked):(q->reserved[0]||q->reserved[1]))||
+     q->tail_reserved||q->ev_sixths< -18||q->ev_sixths>18)return 1;
+  if(!e->configured){int status=original_aec_construct(e,&q->limits);if(status)return 10+status;}
+  if(memcmp(&e->limits,&q->limits,sizeof(e->limits)))return 2;
++ if(face_active||e->face_active){
++  uintptr_t s=e->wb.settings;
++  /* SetAWB/AECRoICoordinates. Override the one-shot setting guard so each
++   * frame uses the current FD input. Zero count clears both solver views. */
++  FN(f4,0x48d970)(s,face_active,(uintptr_t)&face,1);
++  FN(f4,0x48deb4)(s,face_active,(uintptr_t)&face,1);
++  /* The AWB adapter treats count zero as no update. Its signed-negative
++   * path clears the persistent packed ROI count without reading a rectangle. */
++  if(!face_active)
++   FN(f3,0x499478)(e->wb.adapter,UINT32_MAX,0);
++  e->face_active=face_active;
++ }
+  struct talkman_awb_reply wb={0};int status=original_awb_frame(&e->wb,&q->statistics,&wb);if(status)return 100+status;
+  uintptr_t d=e->config,r=e->results,s=e->wb.settings,st=e->wb.statistics;
+  /* Original ConfigExposureCompensation443894 stores this float at the three

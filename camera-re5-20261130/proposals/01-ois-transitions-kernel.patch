@@ -1,0 +1,122 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/actuator/talkman_eaca_actuator.inc
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/actuator/talkman_eaca_actuator.inc
+@@ -19,6 +19,10 @@
+  * verified actuator under msm_actuator_mutex. talkman_eaca_ois_mode=0 keeps
+  * the OIS in standby regardless. Reset to 0 when the actuator powers down. */
+ static unsigned int talkman_eaca_ois_runtime;
++static bool talkman_eaca_ois_retry;
++#define TALKMAN_EACA_DCC_VF 4U
++#define TALKMAN_EACA_DCC_VIDEO 5U
++#define TALKMAN_EACA_DCC_STILL 6U
+ static struct msm_actuator_ctrl_t *talkman_eaca_active;
+ static int talkman_eaca_configure_ois(struct msm_actuator_ctrl_t *a);
+ 
+@@ -33,18 +37,26 @@
+ static int talkman_eaca_ois_runtime_set(const char *val,
+ 					const struct kernel_param *kp)
+ {
+-	unsigned int v, before;
++	unsigned int v, before, after;
+ 	int rc = kstrtouint(val, 0, &v);
+ 
+-	if (rc < 0 || v > 2)
++	if (rc < 0 || v == 3 || v > TALKMAN_EACA_DCC_STILL)
+ 		return -EINVAL;
+ 	mutex_lock(&msm_actuator_mutex);
+ 	before = talkman_eaca_effective_ois_mode();
+ 	talkman_eaca_ois_runtime = v;
++	after = talkman_eaca_effective_ois_mode();
+ 	if (talkman_eaca_active && talkman_eaca_active->talkman_eaca_verified &&
+ 	    talkman_eaca_active->actuator_state == ACT_OPS_ACTIVE &&
+-	    talkman_eaca_effective_ois_mode() != before)
++	    (after != before || (after >= TALKMAN_EACA_DCC_VF &&
++				 talkman_eaca_ois_retry))) {
+ 		rc = talkman_eaca_configure_ois(talkman_eaca_active);
++		talkman_eaca_ois_retry = after >= TALKMAN_EACA_DCC_VF && rc < 0;
++		/* EINVAL on an extended command means an unsupported ABI to
++		 * camera userspace. Keep an I2C failure distinguishable. */
++		if (talkman_eaca_ois_retry && rc == -EINVAL)
++			rc = -EIO;
++	}
+ 	mutex_unlock(&msm_actuator_mutex);
+ 	return rc < 0 ? rc : 0;
+ }
+@@ -55,7 +67,7 @@
+ };
+ module_param_cb(talkman_eaca_ois_runtime, &talkman_eaca_ois_runtime_ops,
+ 	&talkman_eaca_ois_runtime, 0644);
+-MODULE_PARM_DESC(talkman_eaca_ois_runtime, "EACA OIS run mode: 0 follow, 1 viewfinder/still, 2 video (live)");
++MODULE_PARM_DESC(talkman_eaca_ois_runtime, "EACA OIS runtime: 0 follow, 1 VF/still, 2 video; DCC transitions 4 VF, 5 video, 6 still");
+ 
+ static bool talkman_eaca_node(struct msm_actuator_ctrl_t *a)
+ {
+@@ -182,13 +194,31 @@
+ {
+ 	struct msm_camera_i2c_client *c = &a->i2c_client;
+ 	unsigned int mode = talkman_eaca_effective_ois_mode();
++	bool dcc = mode >= TALKMAN_EACA_DCC_VF &&
++		mode <= TALKMAN_EACA_DCC_STILL && talkman_eaca_ois_mode <= 2;
++	u16 selection = mode == 2 || mode == TALKMAN_EACA_DCC_VIDEO ? 6 : 2;
+ 	u16 status, selected, limit;
+ 	int rc;
+ 
+-	if (mode > 2)
++	if (mode > 2 && !dcc)
+ 		return -EINVAL;
+-	/* 0AEACA05 block20 (off) and blocks21/22/23 (VF/still/video).
+-	 * This revision uses E0 travel limits. No KAR upload or 0550 reset. */
++	/* From an active profile the Windows dispatcher enters standby first.
++	 * It then checks ready before running the new DCC block. */
++	if (dcc) {
++		if (a->talkman_eaca_verified) {
++			rc = c->i2c_func_tbl->i2c_write(c, 0x0520, 1,
++				MSM_CAMERA_I2C_BYTE_DATA);
++			if (rc < 0)
++				goto standby;
++			rc = talkman_eaca_poll(c, 0x0524, 0xff, true, 100, 1000);
++			if (rc < 0)
++				goto standby;
++		}
++		rc = talkman_eaca_poll(c, 0x0524, 0xff, true, 100, 1000);
++		if (rc < 0)
++			goto standby;
++	}
++	/* 0AEACA05: 0x0014 off, 0x0015 VF, 0x0016 video, 0x0017 still. */
+ 	rc = c->i2c_func_tbl->i2c_write(c, 0x0520, 1,
+ 		MSM_CAMERA_I2C_BYTE_DATA);
+ 	if (rc < 0)
+@@ -203,7 +233,7 @@
+ 	rc = talkman_eaca_poll(c, 0x0524, 0xff, true, 100, 1000);
+ 	if (rc < 0)
+ 		goto standby;
+-	rc = c->i2c_func_tbl->i2c_write(c, 0x0521, mode == 2 ? 6 : 2,
++	rc = c->i2c_func_tbl->i2c_write(c, 0x0521, selection,
+ 		MSM_CAMERA_I2C_BYTE_DATA);
+ 	if (rc < 0)
+ 		goto standby;
+@@ -229,7 +259,7 @@
+ 		MSM_CAMERA_I2C_BYTE_DATA);
+ 	if (rc < 0)
+ 		goto standby;
+-	if (status != 2 || selected != (mode == 2 ? 6 : 2) || limit != 0xe0) {
++	if (status != 2 || selected != selection || limit != 0xe0) {
+ 		rc = -EIO;
+ 		goto standby;
+ 	}
+@@ -264,7 +294,7 @@
+ 	rc = talkman_eaca_calibration(a);
+ 	if (rc < 0)
+ 		return rc;
+-	/* Matching 0AEACA05 block24, no external firmware payload. */
++	/* Matching 0AEACA05 block 0x0018, no external firmware payload. */
+ 	rc = c->i2c_func_tbl->i2c_write(c, 0x0520, 1,
+ 		MSM_CAMERA_I2C_BYTE_DATA);
+ 	if (rc < 0)
+@@ -391,6 +421,7 @@
+ 	if (talkman_eaca_active == a)
+ 		talkman_eaca_active = NULL;
+ 	talkman_eaca_ois_runtime = 0;
++	talkman_eaca_ois_retry = false;
+ 	return 0;
+ }
+ 

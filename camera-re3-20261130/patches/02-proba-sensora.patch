@@ -1,0 +1,84 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
+@@ -1,6 +1,17 @@
+ LOCAL_PATH := $(call my-dir)
+ # ROM 24.11.2026: pinned to the bytes on the phone (17f2da8e, full-plan/rear-video-iommu-20261118/
+ # geometry/candidate, built from imx230_longexp_wrapper.c + windows_geometry.c in this directory).
++ifeq ($(TALKMAN_PDAF_SENSOR_LAB),true)
++include $(CLEAR_VARS)
++LOCAL_MODULE := libmmcamera_mot_imx230_longexp
++LOCAL_SRC_FILES := imx230_longexp_wrapper.c windows_geometry.c
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_CFLAGS := -Os -Wall -Wextra -Werror -fvisibility=hidden
++LOCAL_SHARED_LIBRARIES := liblog libcutils libdl
++LOCAL_MODULE_SYMLINKS := libmmcamera_mot_imx230.so
++include $(BUILD_SHARED_LIBRARY)
++else
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := libmmcamera_mot_imx230_longexp
+ LOCAL_MODULE_CLASS := SHARED_LIBRARIES
+@@ -14,3 +25,4 @@
+ # Keep a distinct SONAME from the original Clark library loaded by the wrapper.
+ LOCAL_MODULE_SYMLINKS := libmmcamera_mot_imx230.so
+ include $(BUILD_PREBUILT)
++endif
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -216,6 +216,27 @@
+         && lib->group_off.regs[0].address == 0x0104 && lib->group_off.regs[0].value == 0;
+ }
+ 
++/* Lab probe for Clark's existing 16:9, non-HDR mode descriptor.
++ * Keep the original register table and CSI decoder. The property is
++ * read once when the sensor library is first opened in the daemon. */
++static void enable_pdaf_probe(struct ducati_sensor_lib *lib)
++{
++    if (!property_get_bool("persist.camera.talkman.pdafprobe", 0))
++        return;
++    struct ducati_mode_info *mode = &lib->modes.mode[2];
++    const struct ducati_csid_lut *lut = &lib->csi.mode[2].csid.lut;
++    if (mode->width != 5344 || (mode->height != 3006 && mode->height != 3008) ||
++            mode->pdaf != 0 || lut->count != 3 || lut->vc[1].cid != 1 ||
++            lut->vc[1].dt != 0x36 || lut->vc[1].decode != 2) {
++        __android_log_print(ANDROID_LOG_WARN, TAG, "PDAF_PROBE descriptor mismatch");
++        return;
++    }
++    mode->pdaf = 1;
++    __android_log_print(ANDROID_LOG_INFO, TAG,
++            "PDAF_PROBE mode=2 size=%ux%u cid=1 dt=0x36 register_program=clark",
++            mode->width, mode->height);
++}
++
+ static void initialize(void)
+ {
+     original_handle = dlopen(ORIGINAL_PATH, RTLD_NOW | RTLD_LOCAL);
+@@ -236,7 +257,8 @@
+     original_library = open_original();
+     char enabled[PROPERTY_VALUE_MAX];
+     property_get(ENABLE_PROPERTY, enabled, "1");
+-    if (strcmp(enabled, "1") != 0) {
++    int longexp = strcmp(enabled, "1") == 0;
++    if (!longexp && !property_get_bool("persist.camera.talkman.pdafprobe", 0)) {
+         __android_log_print(ANDROID_LOG_INFO, TAG, "Disabled; return original unchanged");
+         return;
+     }
+@@ -245,6 +267,10 @@
+     if (!dladdr((void *)open_original, &info)
+             || !expected_library(original_library, (uintptr_t)info.dli_fbase)) {
+         __android_log_print(ANDROID_LOG_ERROR, TAG, "ABI validation failed; original unchanged");
++        return;
++    }
++    if (!longexp) {
++        enable_pdaf_probe(original_library);
+         return;
+     }
+     original_fill = original_library->exposure.fill;
+@@ -258,6 +284,7 @@
+                 "Windows sensor geometry result=%d max=%ux%u physicalOriginY=136",
+                 result, original_library->pixel_array.width, original_library->pixel_array.height);
+     }
++    enable_pdaf_probe(original_library);
+     original_library->exposure.fill = fill_long_exposure;
+     /* The calculate function preserves a uint32 line_count unchanged, and the
+      * proven caller preserves it to fill. This cap must NEVER change alone.

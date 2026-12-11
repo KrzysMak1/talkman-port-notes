@@ -1,0 +1,284 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp
+@@ -839,6 +839,7 @@
+     ////Use below data to issue framework callback
+     resultBuffer = (buffer_handle_t *)mMemory.getBufferHandle(frameIndex);
+     resultFrameNumber = mMemory.getFrameNumber(frameIndex);
++    stream->logWineisBuffer(resultFrameNumber, *super_frame->bufs[0]);
+ 
+     if (mCamera3Stream->format == HAL_PIXEL_FORMAT_RAW16 ||
+             mCamera3Stream->format == HAL_PIXEL_FORMAT_RAW_OPAQUE) {
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -987,6 +987,8 @@
+ 
+     pthread_mutex_lock(&mMutex);
+ 
++    mWineis.configure(false, 0, 0);
++
+     /* Check whether we have video stream */
+     m_bIs4KVideo = false;
+     m_bIsVideo = false;
+@@ -1553,6 +1555,14 @@
+     mPendingReprocessResultList.clear();
+ 
+     mFirstRequest = true;
++    const bool observeEis = m_bIsVideo && talkmanWineisEnabled();
++    mWineis.configure(observeEis && mCameraId == 0, videoWidth, videoHeight);
++    if (observeEis) {
++        ALOGI("WINEIS_CONFIG camera=%u camera3Video=%ux%u expectedOverscan=%s",
++                mCameraId, videoWidth, videoHeight,
++                videoWidth == 1920 && videoHeight == 1080 ? "2112x1188" :
++                videoWidth == 1280 && videoHeight == 720 ? "1408x792" : "unsupported");
++    }
+     //Get min frame duration for this streams configuration
+     deriveMinFrameDuration();
+ 
+@@ -1894,6 +1904,14 @@
+         }
+     }
+ 
++    if (mWineis.enabled() && !mFlush && frame_number_valid) {
++        const auto* exposure = POINTER_OF_META(CAM_INTF_META_SENSOR_EXPOSURE_TIME, metadata);
++        const auto* skew = POINTER_OF_META(CAM_INTF_META_SENSOR_ROLLING_SHUTTER_SKEW, metadata);
++        const auto* buf = metadata_buf->bufs[0];
++        mWineis.observe(frame_number, buf->frame_idx, capture_time, buf->ts,
++                exposure ? *exposure : -1, skew ? *skew : -1);
++    }
++
+     if (urgent_frame_number_valid) {
+         CDBG("%s: valid urgent frame_number = %u, capture_time = %lld",
+           __func__, urgent_frame_number, capture_time);
+@@ -2424,6 +2442,12 @@
+             mStreamConfigInfo.is_type = IS_TYPE_NONE;
+         }
+ 
++        if (mWineis.enabled()) {
++            ALOGI("WINEIS_CONFIG camera=%u intent=%u dis=%d isType=%d eisSize=%d",
++                    mCameraId, mCaptureIntent, vsMode, mStreamConfigInfo.is_type,
++                    m_bEisSupportedSize);
++        }
++
+         char winOis[PROPERTY_VALUE_MAX];
+         property_get("persist.camera.talkman.winois", winOis, "0");
+         if (strcmp(winOis, "1") == 0) {
+@@ -2820,6 +2844,9 @@
+         mCameraHandle->ops->set_parms(mCameraHandle->camera_handle, mParameters);
+     }
+ 
++    if (mWineis.enabled() && !mFlush && mCaptureIntent == CAMERA3_TEMPLATE_VIDEO_RECORD) {
++        mWineis.start();
++    }
+     mFirstRequest = false;
+     // Added a timed condition wait
+     struct timespec ts;
+@@ -2943,6 +2970,7 @@
+     CDBG("%s: Unblocking Process Capture Request", __func__);
+     pthread_mutex_lock(&mMutex);
+     mFlush = true;
++    mWineis.stop();
+     pthread_mutex_unlock(&mMutex);
+ 
+     memset(&result, 0, sizeof(camera3_capture_result_t));
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.h
+@@ -37,6 +37,7 @@
+ #include <camera/CameraMetadata.h>
+ #include "QCamera3HALHeader.h"
+ #include "QCamera3Channel.h"
++#include "TalkmanWineisHal.h"
+ #include "QCamera3CropRegionMapper.h"
+ 
+ #include <hardware/power.h>
+@@ -273,6 +274,7 @@
+     bool m_bIs4KVideo;
+     bool m_bEisSupportedSize;
+     bool m_bEisEnable;
++    TalkmanWineisHal mWineis;
+     uint8_t m_MobicatMask;
+     int8_t  m_overrideAppFaceDetection;
+ 
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Stream.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Stream.cpp
+@@ -34,6 +34,7 @@
+ #include <utils/Errors.h>
+ #include "QCamera3HWI.h"
+ #include "QCamera3Stream.h"
++#include "TalkmanWineisHal.h"
+ #include "QCamera3Channel.h"
+ 
+ using namespace android;
+@@ -314,6 +315,7 @@
+     stream_config.userdata = this;
+     stream_config.stream_cb = dataNotifyCB;
+ 
++    mWineisLog = streamType == CAM_STREAM_TYPE_VIDEO && talkmanWineisEnabled();
+     rc = mCamOps->config_stream(mCamHandle,
+             mChannelHandle, mHandle, &stream_config);
+     if (rc < 0) {
+@@ -639,6 +641,13 @@
+     }
+ 
+     mFrameLenOffset = *offset;
++    if (mWineisLog) {
++        ALOGI("WINEIS_CONFIG streamId=%u buffer=%dx%d format=%d stride=%d scanline=%d"
++                " frameLen=%u isType=%d stage=hal_output ispOverscan=unavailable",
++                mStreamInfo->stream_svr_id, mStreamInfo->dim.width, mStreamInfo->dim.height,
++                mStreamInfo->fmt, offset->mp[0].stride, offset->mp[0].scanline,
++                offset->frame_len, mStreamInfo->is_type);
++    }
+     mMemOps = ops_tbl;
+ 
+     mStreamBufs = mChannel->getStreamBufs(mFrameLenOffset.frame_len);
+@@ -796,6 +805,15 @@
+     return 0;
+ }
+ 
++void QCamera3Stream::logWineisBuffer(int32_t requestFrame, const mm_camera_buf_def_t &buffer) const
++{
++    if (mWineisLog) {
++        ALOGI("WINEIS_BUFFER streamId=%u requestFrame=%d driverFrame=%u bufferNs=%" PRId64,
++                mStreamInfo->stream_svr_id, requestFrame, buffer.frame_idx,
++                int64_t{buffer.ts.tv_sec} * 1000000000 + buffer.ts.tv_nsec);
++    }
++}
++
+ /*===========================================================================
+  * FUNCTION   : getFrameDimension
+  *
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Stream.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Stream.h
+@@ -78,6 +78,7 @@
+     cam_stream_type_t getMyType() const;
+     int32_t getFrameOffset(cam_frame_len_offset_t &offset);
+     int32_t getFrameDimension(cam_dimension_t &dim);
++    void logWineisBuffer(int32_t requestFrame, const mm_camera_buf_def_t &buffer) const;
+     int32_t getFormat(cam_format_t &fmt);
+     QCamera3Memory *getStreamBufs() {return mStreamBufs;};
+     uint32_t getMyServerID();
+@@ -94,6 +95,7 @@
+     uint32_t mChannelHandle;
+     uint32_t mHandle; // stream handle from mm-camera-interface
+     mm_camera_ops_t *mCamOps;
++    bool mWineisLog = false;
+     cam_stream_info_t *mStreamInfo; // ptr to stream info buf
+     mm_camera_stream_mem_vtbl_t mMemVtbl;
+     mm_camera_map_unmap_ops_tbl_t *mMemOps;
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/TalkmanWineisHal.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/TalkmanWineisHal.h
+@@ -0,0 +1,115 @@
++#ifndef TALKMAN_WINEIS_HAL_H
++#define TALKMAN_WINEIS_HAL_H
++
++#include "../../eis/talkman_wineis_observer.h"
++
++#include <cutils/properties.h>
++#include <dlfcn.h>
++#include <inttypes.h>
++#include <log/log.h>
++#include <string.h>
++#include <time.h>
++
++namespace qcamera {
++
++inline bool talkmanWineisEnabled()
++{
++    char value[PROPERTY_VALUE_MAX];
++    property_get("persist.camera.talkman.wineis", value, "0");
++    return strcmp(value, "1") == 0;
++}
++
++class TalkmanWineisHal {
++public:
++    ~TalkmanWineisHal() { stop(); }
++
++    void configure(bool enabled, uint32_t width, uint32_t height)
++    {
++        stop();
++        enabled_ = enabled;
++        eligible_ = enabled && ((width == 1920 && height == 1080) ||
++                               (width == 1280 && height == 720));
++        width_ = width;
++        height_ = height;
++    }
++
++    bool enabled() const { return enabled_; }
++
++    void start()
++    {
++        if (!eligible_ || attempted_)
++            return;
++        attempted_ = true;
++        const auto& api = observerApi();
++        if (api.open && api.submit && api.close)
++            observer_ = api.open(width_, height_);
++        ALOGI("WINEIS_CONFIG shadow=%s rate=30 expected=%ux%u ispOverscan=unavailable",
++                observer_ ? "starting" : "unavailable", width_ * 11 / 10, height_ * 11 / 10);
++    }
++
++    void stop()
++    {
++        if (observer_) {
++            observerApi().close(observer_);
++            observer_ = nullptr;
++        }
++        attempted_ = false;
++    }
++
++    void observe(uint32_t request, uint32_t driver, int64_t capture, const timespec& ts,
++                 int64_t exposure, int64_t skew)
++    {
++        const int64_t before = now(CLOCK_MONOTONIC);
++        const int64_t boot = now(CLOCK_BOOTTIME);
++        const int64_t after = now(CLOCK_MONOTONIC);
++        const wineis_observation frame{request, driver, capture,
++                int64_t{ts.tv_sec} * 1000000000 + ts.tv_nsec,
++                exposure, skew, before + (after - before) / 2, boot};
++        ALOGI("WINEIS_SYNC requestFrame=%u driverFrame=%u captureNs=%" PRId64
++                " driverNs=%" PRId64 " exposureNs=%" PRId64 " skewNs=%" PRId64
++                " monoNs=%" PRId64 " bootNs=%" PRId64 " clockReadSpanNs=%" PRId64,
++                request, driver, capture, frame.driver_ns, exposure, skew,
++                frame.monotonic_ns, boot, after - before);
++        if (observer_)
++            observerApi().submit(observer_, &frame);
++    }
++
++private:
++    struct Api {
++        decltype(&wineis_observer_open) open;
++        decltype(&wineis_observer_submit) submit;
++        decltype(&wineis_observer_close) close;
++    };
++
++    static const Api& observerApi()
++    {
++        static const Api api = [] {
++            void* lib = dlopen("libtalkman_wineis_observer.so", RTLD_NOW | RTLD_LOCAL);
++            if (!lib) {
++                ALOGI("WINEIS_CONFIG observerLoadError=%s", dlerror());
++                return Api{};
++            }
++            // The async sensor worker can outlive the Camera3 session.
++            return Api{
++                reinterpret_cast<decltype(Api::open)>(dlsym(lib, "wineis_observer_open")),
++                reinterpret_cast<decltype(Api::submit)>(dlsym(lib, "wineis_observer_submit")),
++                reinterpret_cast<decltype(Api::close)>(dlsym(lib, "wineis_observer_close"))
++            };
++        }();
++        return api;
++    }
++
++    static int64_t now(clockid_t clock)
++    {
++        timespec ts{};
++        clock_gettime(clock, &ts);
++        return int64_t{ts.tv_sec} * 1000000000 + ts.tv_nsec;
++    }
++
++    void* observer_ = nullptr;
++    uint32_t width_ = 0, height_ = 0;
++    bool enabled_ = false, eligible_ = false, attempted_ = false;
++};
++
++}  // namespace qcamera
++#endif

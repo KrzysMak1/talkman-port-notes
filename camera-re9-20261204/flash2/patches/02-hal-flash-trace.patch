@@ -1,0 +1,63 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -1940,6 +1940,21 @@
+                 // Extract 3A metadata
+                 result.result =
+                     translateCbUrgentMetadataToResultMetadata(metadata);
++                if (gCamCapability[mCameraId]->position == CAM_POSITION_BACK &&
++                        property_get_bool("persist.camera.talkman.flashtrace", false)) {
++                    const uint32_t *ae = POINTER_OF_META(CAM_INTF_META_AEC_STATE, metadata);
++                    const cam_trigger_t *trigger =
++                            POINTER_OF_META(CAM_INTF_META_AEC_PRECAPTURE_TRIGGER, metadata);
++                    const int32_t *led = POINTER_OF_META(CAM_INTF_PARM_LED_MODE, metadata);
++                    const int32_t *flash = POINTER_OF_META(CAM_INTF_META_FLASH_STATE, metadata);
++                    const bool hasTrigger = metadata->is_valid[CAM_INTF_META_AEC_PRECAPTURE_TRIGGER];
++                    ALOGI("TALKMAN_FLASH_URGENT frame=%u ae=%d trigger=%d id=%d led=%d flash=%d",
++                            urgent_frame_number, metadata->is_valid[CAM_INTF_META_AEC_STATE]
++                                    ? static_cast<int>(*ae) : -1,
++                            hasTrigger ? trigger->trigger : -1, hasTrigger ? trigger->trigger_id : -1,
++                            metadata->is_valid[CAM_INTF_PARM_LED_MODE] ? *led : -1,
++                            metadata->is_valid[CAM_INTF_META_FLASH_STATE] ? *flash : -1);
++                }
+                 // Populate metadata result
+                 result.frame_number = urgent_frame_number;
+                 result.num_output_buffers = 0;
+@@ -2841,7 +2856,23 @@
+ 
+     if(request->input_buffer == NULL) {
+         /*set the parameters to backend*/
+-        mCameraHandle->ops->set_parms(mCameraHandle->camera_handle, mParameters);
++        int setRc = mCameraHandle->ops->set_parms(mCameraHandle->camera_handle, mParameters);
++        if (gCamCapability[mCameraId]->position == CAM_POSITION_BACK &&
++                property_get_bool("persist.camera.talkman.flashtrace", false)) {
++            const cam_trigger_t *ae =
++                    POINTER_OF_META(CAM_INTF_META_AEC_PRECAPTURE_TRIGGER, mParameters);
++            const cam_trigger_t *af = POINTER_OF_META(CAM_INTF_META_AF_TRIGGER, mParameters);
++            const bool hasAe = mParameters->is_valid[CAM_INTF_META_AEC_PRECAPTURE_TRIGGER];
++            const bool hasAf = mParameters->is_valid[CAM_INTF_META_AF_TRIGGER];
++            if ((hasAe && ae->trigger != CAM_AEC_TRIGGER_IDLE) ||
++                    (hasAf && af->trigger != CAM_AF_TRIGGER_IDLE)) {
++                const int32_t *led = POINTER_OF_META(CAM_INTF_PARM_LED_MODE, mParameters);
++                ALOGI("TALKMAN_FLASH_SUBMIT frame=%u trigger=%d id=%d afTrigger=%d afId=%d led=%d rc=%d",
++                        frameNumber, hasAe ? ae->trigger : -1, hasAe ? ae->trigger_id : -1,
++                        hasAf ? af->trigger : -1, hasAf ? af->trigger_id : -1,
++                        mParameters->is_valid[CAM_INTF_PARM_LED_MODE] ? *led : -1, setRc);
++            }
++        }
+     }
+ 
+     if (mWineis.enabled() && !mFlush && mCaptureIntent == CAMERA3_TEMPLATE_VIDEO_RECORD) {
+@@ -5356,6 +5387,13 @@
+     staticInfo.update(ANDROID_FLASH_INFO_AVAILABLE,
+             &flashAvailable, 1);
+ 
++    if (gCamCapability[cameraId]->position == CAM_POSITION_BACK &&
++            property_get_bool("persist.camera.talkman.flashtrace", false)) {
++        ALOGI("TALKMAN_FLASH_CAP camera=%u available=%u modes=%zu firingLevels=%zu",
++                static_cast<unsigned>(cameraId), static_cast<unsigned>(flashAvailable),
++                gCamCapability[cameraId]->supported_flash_modes_cnt, static_cast<size_t>(count));
++    }
++
+     Vector<uint8_t> avail_ae_modes;
+     count = CAM_AE_MODE_MAX;
+     count = MIN(gCamCapability[cameraId]->supported_ae_modes_cnt, count);

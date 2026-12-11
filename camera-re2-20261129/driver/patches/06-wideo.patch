@@ -1,0 +1,65 @@
+--- a/android-19/device/msft/talkman/configs/media_profiles.xml
++++ b/android-19/device/msft/talkman/configs/media_profiles.xml
+@@ -172,14 +172,14 @@
+ 
+         <EncoderProfile quality="1080p" fileFormat="mp4" duration="30">
+             <Video codec="h264"
+-                   bitRate="17000000"
++                   bitRate="17500000"
+                    width="1920"
+                    height="1080"
+                    frameRate="30" />
+             <Audio codec="aac"
+-                   bitRate="96000"
+-                   sampleRate="48000"
+-                   channels="1" />
++                   bitRate="192000"
++                   sampleRate="48000"
++                   channels="2" />
+         </EncoderProfile>
+ 
+         <EncoderProfile quality="2160p" fileFormat="mp4" duration="30">
+--- a/android-19/device/msft/talkman/configs/media_profiles_V1_0.xml
++++ b/android-19/device/msft/talkman/configs/media_profiles_V1_0.xml
+@@ -172,12 +172,12 @@
+ 
+         <EncoderProfile quality="1080p" fileFormat="mp4" duration="30">
+             <Video codec="h264"
+-                   bitRate="17000000"
++                   bitRate="17500000"
+                    width="1920"
+                    height="1080"
+                    frameRate="30" />
+             <Audio codec="aac"
+-                   bitRate="96000"
++                   bitRate="192000"
+                    sampleRate="48000"
+                    channels="2" />
+         </EncoderProfile>
+--- a/android-19/frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp
++++ b/android-19/frameworks/av/media/libmediaplayerservice/StagefrightRecorder.cpp
+@@ -2014,7 +2014,23 @@
+     format->setInt32("bitrate", mVideoBitRate);
+     format->setInt32("bitrate-mode", mVideoBitRateMode);
+     format->setInt32("frame-rate", mFrameRate);
+-    format->setInt32("i-frame-interval", mIFramesIntervalSec);
++    // RM-1104 comparison preset. OMX can quantize 28 frames to 27 when B=2.
++    const bool talkmanAvc = mVideoEncoder == VIDEO_ENCODER_H264
++            && mOutputFormat == OUTPUT_FORMAT_MPEG_4
++            && mVideoWidth == 1920 && mVideoHeight == 1080 && mFrameRate == 30
++            && (!mCaptureFpsEnable || mCaptureFps == 30.)
++            && mVideoEncoderProfile == -1 && mVideoEncoderLevel == -1
++            && mIFramesIntervalSec == 1
++            && ::android::base::GetProperty("ro.product.device", "") == "talkman"
++            && ::android::base::GetProperty("debug.stagefright.talkmanavc", "0") == "1";
++    if (talkmanAvc) {
++        format->setFloat("i-frame-interval", 28.f / 30.f);
++        format->setInt32("profile", OMX_VIDEO_AVCProfileMain);
++        format->setInt32("level", OMX_VIDEO_AVCLevel4);
++        format->setInt32("max-bframes", 2);
++    } else {
++        format->setInt32("i-frame-interval", mIFramesIntervalSec);
++    }
+ 
+     if (mVideoTimeScale > 0) {
+         format->setInt32("time-scale", mVideoTimeScale);
