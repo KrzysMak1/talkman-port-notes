@@ -1,0 +1,76 @@
+--- a/android-19/device/msft/talkman/sepolicy/file.te
++++ b/android-19/device/msft/talkman/sepolicy/file.te
+@@ -131,3 +131,6 @@
+ 
+ # DPP partition (factory calibration), mounted read-only by init only to copy display calibration
+ type talkman_dpp_file, fs_type, contextmount_type;
++
++# Read-only RPMB geometry reported by the eMMC driver.
++type sysfs_talkman_rpmb_size, fs_type, sysfs_type;
+--- a/android-19/device/msft/talkman/sepolicy/file_contexts
++++ b/android-19/device/msft/talkman/sepolicy/file_contexts
+@@ -55,7 +55,10 @@
+ 
+ # Block labeling
+ /dev/block/mmcblk0                                              u:object_r:mmc_block_device:s0
+-/sys/devices/soc.0/f9824900.sdhci(/.*)?                         u:object_r:mmc_block_device:s0
++/sys/devices/soc\.0/f9824900\.sdhci(/.*)?                                        u:object_r:sysfs_mmc:s0
++/sys/devices/soc\.0/f9824900\.sdhci/mmc_host/mmc0/mmc0:0001/block(/.*)?          u:object_r:sysfs_devices_block:s0
++/sys/devices/soc\.0/f9824900\.sdhci/mmc_host/mmc0/mmc0:0001/block/mmcblk0/stat   u:object_r:sysfs_mmc:s0
++/sys/devices/soc\.0/f9824900\.sdhci/mmc_host/mmc0/mmc0:0001/raw_rpmb_size_mult   u:object_r:sysfs_talkman_rpmb_size:s0
+ /dev/block/mmcblk0rpmb                                          u:object_r:drm_block_device:s0
+ /dev/block/zram0                                                u:object_r:swap_block_device:s0
+ /dev/block/platform/soc\.0/f9824900\.sdhci/by-name/boot         u:object_r:boot_block_device:s0
+@@ -276,3 +279,6 @@
+ 
+ # ClearKey DRM HAL 1.4: AOSP 12 has no hal_drm_clearkey domain; use the generic DRM HAL domain.
+ /(vendor|system/vendor)/bin/hw/android\.hardware\.drm@1\.4-service\.clearkey    u:object_r:hal_drm_default_exec:s0
++
++# Battery current limiter supplies the fg_adc power supply.
++/sys/devices/soc\.0/msm-bcl-[0-9]+/power_supply(/.*)?                            u:object_r:sysfs_batteryinfo:s0
+--- a/android-19/device/msft/talkman/sepolicy/genfs_contexts
++++ b/android-19/device/msft/talkman/sepolicy/genfs_contexts
+@@ -125,3 +125,11 @@
+ genfscon debugfs /talkman-cci-scan u:object_r:debugfs_cci_scan:s0
+ genfscon debugfs /talkman_cci_scan u:object_r:debugfs_cci_scan:s0
+ genfscon sysfs /devices/soc.0/f9923000.i2c/i2c-1/1-004b/wake_gesture     u:object_r:sysfs_touch_wake_gesture:s0
++
++# eMMC controller, block subtree and TEE RPMB size metadata.
++genfscon sysfs /devices/soc.0/f9824900.sdhci                                                u:object_r:sysfs_mmc:s0
++genfscon sysfs /devices/soc.0/f9824900.sdhci/mmc_host/mmc0/mmc0:0001/block                  u:object_r:sysfs_devices_block:s0
++genfscon sysfs /devices/soc.0/f9824900.sdhci/mmc_host/mmc0/mmc0:0001/raw_rpmb_size_mult     u:object_r:sysfs_talkman_rpmb_size:s0
++
++# MSM BCL exports /sys/class/power_supply/fg_adc through this sysfs node.
++genfscon sysfs /devices/soc.0/msm-bcl-15/power_supply                                       u:object_r:sysfs_batteryinfo:s0
+--- a/android-19/device/msft/talkman/sepolicy/tee.te
++++ b/android-19/device/msft/talkman/sepolicy/tee.te
+@@ -44,4 +44,8 @@
+ 
+ # allow tee to access data partition
+ allow tee system_data_file:dir r_dir_perms;
+-allow tee vendor_file:dir r_dir_perms;
+\ No newline at end of file
++allow tee vendor_file:dir r_dir_perms;
++
++# Traverse eMMC sysfs to read raw_rpmb_size_mult during QSEE startup.
++allow tee sysfs_mmc:dir search;
++allow tee sysfs_talkman_rpmb_size:file r_file_perms;
+--- a/android-19/device/msft/talkman/sepolicy/fsck.te
++++ b/android-19/device/msft/talkman/sepolicy/fsck.te
+@@ -1,3 +1,6 @@
+ allow fsck block_device:blk_file ioctl;
+ allow fsck fsck:blk_file read;
+ allow fsck persist_block_device:blk_file rw_file_perms;
++
++# Follow the power_supply symlink path during filesystem checks.
++allow fsck sysfs_batteryinfo:dir search;
+--- a/android-19/device/msft/talkman/sepolicy/thermal-engine.te
++++ b/android-19/device/msft/talkman/sepolicy/thermal-engine.te
+@@ -37,6 +37,7 @@
+ allow thermal-engine sysfs_battery:dir search;
+ allow thermal-engine sysfs_battery:file rw_file_perms;
+ allow thermal-engine sysfs_batteryinfo:dir r_dir_perms;
++allow thermal-engine sysfs_batteryinfo:lnk_file read;
+ allow thermal-engine sysfs_batteryinfo:file rw_file_perms;
+ 
+ r_dir_file(thermal-engine, sysfs_msm_subsys)

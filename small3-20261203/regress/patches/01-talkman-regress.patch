@@ -1,0 +1,1565 @@
+--- a/android-19-port/regress/talkman_regress.py
++++ b/android-19-port/regress/talkman_regress.py
+@@ -2,7 +2,7 @@
+ """Post-flash checks for LineageOS 19.1 on Lumia 950 (talkman)."""
+ 
+ import argparse
+-from collections import Counter, defaultdict
++from collections import Counter
+ from functools import cached_property
+ import ipaddress
+ import json
+@@ -14,71 +14,56 @@
+ import time
+ 
+ 
+-SENSITIVE_FIELDS = (
+-    r"imei[0-9]*|meid[0-9]*|imsi|iccid|msisdn|serial(?:[ _-]?(?:number|no))?"
+-    r"|(?:ro(?:\.boot)?\.)serialno|e[ _-]?mail|(?:m)?ssid|(?:m)?bssid"
+-    r"|mac(?:[ _-]?address)?|(?:wifi|bluetooth)[ _-]?address"
+-    r"|ip(?:v[46])?(?:[ _-]?address)?|(?:m)?accounts?(?:[ _-]?name)?|user[ _-]?name"
+-    r"|gps(?:[ _-]?(?:location|coordinates))?|latitude|longitude|lat|lon|lng"
+-    r"|phone[ _-]?number|tel(?:ephone)?"
+-)
+-SENSITIVE_KEY = re.compile(rf"(?:{SENSITIVE_FIELDS})", re.I)
+-SENSITIVE_LINE = re.compile(
+-    rf"(?i)(?<![\w.])(?:{SENSITIVE_FIELDS})[\"'\]]?\s*[:=]"
+-    r"|\bAccount\s*\{|\b(?:GPS|coordinates)\s+[-+]?\d"
+-)
+ PRIVATE_PATTERN = re.compile(
+-    r"(?i)[\w.+%'-]+@[\w.-]+\.[a-z]{2,}"
++    r"(?i)[\w.+%'-]+(?:@|%40)[\w.-]+\.[a-z]{2,}"
+     r"|(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])"
+     r"|(?<![0-9a-f])(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}(?![0-9a-f])"
++    r"|(?<![0-9a-f])[0-9a-f]{12,16}(?![0-9a-f])"
+     r"|(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"
+-    r"|(?<![\w.])[-+]?\d{1,3}\.\d{3,}\s*,\s*[-+]?\d{1,3}\.\d{3,}(?![\d.])"
+-    r"|(?<!\d)\d{14,15}(?!\d)"
+-    r"|(?<![\w.])\d{9,13}(?![\w.])"
++    r"|(?<![\w.])[-+]?\d{1,3}\.\d+\s*[,;/]\s*[-+]?\d{1,3}\.\d+(?![\d.])"
++    r"|\d{9,}"
+     r"|(?<!\w)\+(?:\d[ .()-]*){7,15}(?!\d)"
+-    r"|(?<!\w)\(?\d{3}\)?[- .]\d{3}[- .]\d{3,4}(?!\d)"
++    r"|(?<!\w)\(?\d{2,4}\)?(?:[ .()-]+\d{2,4}){2,4}(?!\d)"
++)
++SENSITIVE_LINE = re.compile(
++    r"(?i)\b(?:imei\d*|meid\d*|imsi|iccid|msisdn|serial(?:[ _-]?(?:number|no))?"
++    r"|(?:ro(?:\.boot)?\.)serialno|e[ _-]?mail|m?b?ssid|mac(?:[ _-]?address)?"
++    r"|(?:wifi|bluetooth)[ _-]?address|ip(?:v[46])?(?:[ _-]?address)?"
++    r"|m?accounts?(?:[ _-]?name)?|user[ _-]?name|gps(?:[ _-]?(?:location|coordinates))?"
++    r"|latitude|longitude|lat|lon|lng|phone(?:[ _-]?number)?|tel(?:ephone)?)"
++    r"[\x22'\]]?\s*[:=]|\bAccount\s*\{|\b(?:GPS|coordinates)\s+[-+]?\d"
+ )
+ IPV6_CANDIDATE = re.compile(
+     r"(?i)(?<![\w:])(?=[0-9a-f:]*:)[0-9a-f:]+(?:%[\w.-]+)?(?![\w:])"
+ )
+ 
+ 
+-def contains_ipv6(line):
+-    for match in IPV6_CANDIDATE.finditer(line):
+-        address = match.group().split("%", 1)[0]
+-        if address.count(":") < 2:
+-            continue
+-        try:
+-            ipaddress.IPv6Address(address)
+-        except ValueError:
+-            continue
++def private_text(text, serial):
++    if serial and serial.casefold() in text.casefold():
++        return True
++    if SENSITIVE_LINE.search(text) or PRIVATE_PATTERN.search(text):
+         return True
++    for match in IPV6_CANDIDATE.finditer(text):
++        address = match.group().split("%", 1)[0]
++        if address.count(":") >= 2:
++            try:
++                ipaddress.IPv6Address(address)
++            except ValueError:
++                continue
++            return True
+     return False
+ 
+ 
+-def scrub_lines(text, serial=""):
+-    """Drop whole lines containing known identifiers or personal data."""
+-    return "\n".join(
+-        line for line in text.splitlines()
+-        if not (serial and serial.casefold() in line.casefold())
+-        and not SENSITIVE_LINE.search(line)
+-        and not PRIVATE_PATTERN.search(line)
+-        and not contains_ipv6(line)
+-    )
+-
+-
+ def scrub_value(value, serial):
++    """Filter typed report data after projecting it from the device output."""
+     if isinstance(value, dict):
+-        return {
+-            key: scrub_value(item, serial)
+-            for key, item in value.items()
+-            if not SENSITIVE_KEY.fullmatch(key) and scrub_lines(key, serial) == key
+-        }
++        return {key: scrub_value(item, serial) for key, item in value.items()
++                if not private_text(key, serial)}
+     if isinstance(value, list):
+         return [scrub_value(item, serial) for item in value]
+-    if isinstance(value, str):
+-        return scrub_lines(value, serial)
+-    if type(value) is int and 10**8 <= abs(value) < 10**15:
++    if isinstance(value, str) and private_text(value, serial):
++        return None
++    if type(value) is int and abs(value) >= 10**8:
+         return None
+     return value
+ 
+@@ -93,11 +78,10 @@
+ 
+ 
+ def parse_uptime(text):
+-    value = match_value(r"^\s*([0-9]+(?:\.[0-9]+)?)(?:\s|$)", text)
++    value = match_value(r"^\s*([0-9]{1,8}(?:\.[0-9]{1,9})?)(?:\s|$)", text)
+     if value is None:
+         return None
+-    uptime = float(value)
+-    return uptime if math.isfinite(uptime) else None
++    return float(value)
+ 
+ 
+ def init_seconds(text):
+@@ -110,7 +94,9 @@
+     unattributed = 0
+     for line in text.splitlines():
+         epoch, sep, content = line.partition("\t")
+-        if not sep or not epoch.isdigit() or int(epoch) < math.floor(boot_epoch):
++        if not sep or not re.fullmatch(r"[0-9]{1,11}", epoch):
++            raise AdbError("Nieprawidłowy format spisu tombstones.")
++        if int(epoch) < math.floor(boot_epoch):
+             continue
+         cmd = match_value(r"^Cmdline:\s*([a-zA-Z0-9_./:@+-]+)(?:\s|$)", content)
+         if cmd:
+@@ -120,8 +106,7 @@
+     return dict(groups), unattributed
+ 
+ 
+-def parse_services(text):
+-    services = dict(re.findall(r"^\[init\.svc\.([-\w.]+)\]:\s*\[([-\w]+)\]", text, re.M))
++def parse_services(services):
+     expected_stopped = {"vendor.configstore-hal", "vendor.cnd", "cnd"}
+     restarting = sorted(name for name in services if services[name] == "restarting")
+     stopped = sorted(name for name in services
+@@ -131,7 +116,7 @@
+ 
+ def log_entries(text, boot_epoch):
+     """Return (epoch, logger PID, priority, tag, message) for this boot."""
+-    pattern = re.compile(r"^\s*(\d{9,11}(?:\.\d+)?)\s+(\d+)\s+\d+\s+([VDIWEFAS])\s+([^:]+):\s*(.*)")
++    pattern = re.compile(r"^\s*([0-9]{9,11}(?:\.[0-9]{1,9})?)\s+([0-9]{1,10})\s+[0-9]{1,10}\s+([VDIWEFAS])\s+([^:]+):\s*(.*)")
+     entries = []
+     for line in text.splitlines():
+         match = pattern.match(line)
+@@ -144,7 +129,7 @@
+     for line in lines:
+         if not re.search(r"\bavc:\s+denied\b", line):
+             continue
+-        fields = dict(re.findall(r"\b(scontext|tcontext|tclass)=([\w:.,-]+)", line))
++        fields = dict(re.findall(r"\b(scontext|tcontext|tclass)=([^\s]+)", line))
+         yield " ".join(fields.get(field, "?") for field in ("scontext", "tcontext", "tclass"))
+ 
+ 
+@@ -152,10 +137,32 @@
+     return dict(Counter(avc_keys(lines)))
+ 
+ 
+-def new_avc_groups(groups, previous):
+-    old_value = previous.get("value") if previous else None
+-    old_groups = old_value.get("groups") if isinstance(old_value, dict) else None
+-    return sorted(groups.keys() - old_groups.keys()) if isinstance(old_groups, dict) else []
++AVC_GROUP = re.compile(
++    r"(?:u:[a-z_]+:[a-z0-9_]+:s\d+(?::c\d+(?:[.,]c\d+)*)?|\?) "
++    r"(?:u:[a-z_]+:[a-z0-9_]+:s\d+(?::c\d+(?:[.,]c\d+)*)?|\?) "
++    r"(?:[a-z_][a-z0-9_]*|\?)"
++)
++
++
++def safe_avc_groups(groups, serial):
++    return {key: n for key, n in groups.items()
++            if AVC_GROUP.fullmatch(key) and not private_text(key, serial)
++            and type(n) is int and n > 0}
++
++
++def new_avc_groups(sources, previous):
++    if not previous or previous["status"] not in {"PASS", "WARN"}:
++        return None
++    old = previous.get("value", {})
++    old_groups = old.get("groups")
++    if old_groups is None:
++        return None
++    if "by_source" not in old:  # Older reports may contain only aggregate counts.
++        comparable = [groups for groups in sources.values() if groups is not None]
++    else:
++        comparable = [groups for source, groups in sources.items()
++                      if groups is not None and old["by_source"].get(source) is not None]
++    return sorted(set().union(*comparable) - old_groups.keys()) if comparable else None
+ 
+ 
+ def parse_subsystems(text):
+@@ -170,7 +177,8 @@
+     for line in text.splitlines():
+         fields = line.split()
+         if (len(fields) >= 4 and fields[1] == "/acct"
+-                and (fields[2] == "cpuacct" or "cpuacct" in fields[3].split(","))):
++                and (fields[2] == "cpuacct" or
++                     (fields[2] == "cgroup" and "cpuacct" in fields[3].split(",")))):
+             return True
+     return False
+ 
+@@ -188,16 +196,21 @@
+             if entry.strip() and len(entry) - len(entry.lstrip()) <= len(heading[1]):
+                 break
+             section.append(entry)
+-        available = not bool(re.search(r"\bNot available\b", "\n".join(section), re.I))
++        section = "\n".join(section)
++        if re.search(r"\bNot available\b", section, re.I):
++            available = False
++        elif re.search(r"\b(?:Is)?Activated:[ \t]*(?:true|false)\b", section, re.I):
++            available = True
+         break
+     return (None if calibration is None else calibration.lower() == "true"), available
+ 
+ 
+ def parse_matrix(text):
+-    numbers = re.findall(
+-        r"(?<![\w.])[-+]?(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?)(?![\w.])", text
+-    )
+-    if len(numbers) != 9:
++    numbers = re.sub(r"^[ \t]*[rgb]:", "", text, flags=re.M).split()
++    if len(numbers) != 9 or any(
++        not re.fullmatch(r"[-+]?(?:0[xX][0-9a-fA-F]{1,8}|[0-9]{1,10}(?:\.[0-9]{1,12})?)", n)
++        for n in numbers
++    ):
+         return None
+     return [
+         int(number, 16) if "x" in number.lower()
+@@ -210,13 +223,25 @@
+ 
+ 
+ def parse_timestats(text):
++    global_stats = re.split(r"^[ \t]*layerName[ \t]*=", text, maxsplit=1, flags=re.M)[0]
+     counts = {}
+-    for key in FRAME_KEYS:
+-        value = match_value(rf"^[ \t]*{key}\s*[:=]\s*(\d+)\s*$", text, re.M)
+-        if value is None:
++    for key in ("statsStart", *FRAME_KEYS):
++        values = re.findall(rf"^[ \t]*{key}[ \t]*=[ \t]*([0-9]{{1,19}})[ \t]*$",
++                            global_stats, re.M)
++        if len(values) != 1:
+             return None
+-        counts[key] = int(value)
++        counts[key] = int(values[0])
++    return counts
++
++
++def frame_delta(first, last):
++    if not first["statsStart"] or first["statsStart"] != last["statsStart"]:
++        return None
++    counts = {key: last[key] - first[key] for key in FRAME_KEYS}
+     total = counts["totalFrames"]
++    # Misses are counted during invalidate, even when no composition follows.
++    if not 0 <= counts["clientCompositionFrames"] <= total or counts["missedFrames"] < 0:
++        return None
+     return {
+         **counts,
+         "missed_pct": round(counts["missedFrames"] * 100 / total, 2) if total else None,
+@@ -225,7 +250,7 @@
+ 
+ 
+ def bluetooth_state(text):
+-    state = match_value(r"^\s*(?:state|mState)\s*[:=]\s*(ON|OFF|TURNING_ON|TURNING_OFF)\s*$",
++    state = match_value(r"^[ \t]*(?:state|mState)[ \t]*[:=][ \t]*((?:BLE_)?(?:ON|TURNING_ON|TURNING_OFF)|OFF)[ \t]*$",
+                         text, re.M | re.I)
+     if state:
+         return {"ON": "ENABLED", "OFF": "DISABLED"}.get(state.upper(), state.upper())
+@@ -233,7 +258,7 @@
+     return {"true": "ENABLED", "false": "DISABLED"}.get(enabled.lower()) if enabled else None
+ 
+ 
+-BLUETOOTH_PACKAGE = re.compile(r"(?<![\w.])com\.android\.bluetooth(?=[:\s,>/)]|$)")
++BLUETOOTH_PACKAGE = re.compile(r"(?<![\w.])com\.android\.bluetooth(?=[:\s,>)]|$)")
+ 
+ 
+ def bluetooth_crashes(entries):
+@@ -243,29 +268,33 @@
+     for entry in entries:
+         epoch, pid, _, tag, message = entry
+         logger = (pid, tag)
+-        package_here = bool(BLUETOOTH_PACKAGE.search(message))
+-        crash_logger = tag in {"DEBUG", "AndroidRuntime", "libc"}
+-        if crash_logger and re.search(r"\*\*\* \*\*\*|FATAL EXCEPTION|Cmdline:|Process:|>>>\s", message):
+-            target.pop(logger, None)
+-        if crash_logger and package_here:
+-            target[logger] = epoch
+-        if re.search(r"\bCheck failed\b", message, re.I):
+-            if package_here or (logger in target and 0 <= epoch - target[logger] <= 10):
++        identity = re.search(r"(?:^|\s)(?:Cmdline:|Process:|>>>)[ \t]*(\S+)", message)
++        if tag in {"DEBUG", "AndroidRuntime", "libc"}:
++            if identity or re.search(r"^\*\*\* \*\*\*|^FATAL EXCEPTION", message):
++                target.pop(logger, None)
++            if identity and BLUETOOTH_PACKAGE.match(identity[1]):
++                target[logger] = epoch
++        if entry[2] in {"E", "F", "A"} and re.search(r"\bCheck failed\b", message, re.I):
++            direct = BLUETOOTH_PACKAGE.match(message) and tag in {"DEBUG", "AndroidRuntime", "libc"}
++            if direct or (logger in target and 0 <= epoch - target[logger] <= 10):
+                 crashes.append(entry)
+     return crashes
+ 
+ 
+ def nfc_states(text):
+-    return sorted(set(re.findall(
+-        r"\bmState\s*[:=]\s*(\d+|ON|OFF|TURNING_ON|TURNING_OFF)\b", text, re.I)))
++    matches = re.findall(r"^[ \t]*mState[ \t]*[:=][ \t]*"
++                         r"([1-4]|ON|OFF|TURNING[ _]+(?:ON|OFF))[ \t]*$", text, re.I | re.M)
++    return sorted({re.sub(r"[ _]+", "_", state.upper()) for state in matches})
+ 
+ 
+ def wifi_metrics(text):
+-    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
++    info = match_value(r"^[ \t]*mWifiInfo\b([^\r\n]*)", text, re.M) or ""
++    # WifiInfo prints SSIDs with unescaped quotes. Find the delimiter after the SSID.
++    _, _, text = info.rpartition(", BSSID:")
+     fields = {
+-        "rssi_dbm": r"\bRSSI\s*[:=]\s*(-?\d+)",
+-        "link_mbps": r"(?<!Tx )(?<!Rx )(?<!supported )\bLink speed\s*[:=]\s*(-?\d+)\s*Mbps\b",
+-        "frequency_mhz": r"\bFrequency\s*[:=]\s*(\d+)\s*MHz\b",
++        "rssi_dbm": r"\bRSSI\s*[:=]\s*(-?[0-9]{1,3})(?=\s*(?:,|$))",
++        "link_mbps": r"(?<!Tx )(?<!Rx )(?<!supported )\bLink speed\s*[:=]\s*(-?[0-9]{1,5})\s*Mbps\b",
++        "frequency_mhz": r"\bFrequency\s*[:=]\s*([0-9]{1,5})\s*MHz\b",
+     }
+     return {
+         key: int(value) for key, pattern in fields.items()
+@@ -274,8 +303,8 @@
+ 
+ 
+ def ra_filter(text):
+-    value = match_value(r"^gRAFilterEnable[ \t]*=[ \t]*(\d+)\b", text, re.M)
+-    return int(value) if value is not None else None
++    values = re.findall(r"^[ \t]*gRAFilterEnable[ \t]*=([^\r\n]*)", text, re.M)
++    return int(values[0].strip()) if len(values) == 1 and values[0].strip() in {"0", "1"} else None
+ 
+ 
+ DRM_EXPECTED = {
+@@ -300,7 +329,7 @@
+ def thermal_zones(text):
+     return {
+         name: int(temp)
+-        for name, temp in re.findall(r"^(msm_therm|tsens[\w-]*)[ \t]+(-?\d+)[ \t]*$", text, re.M)
++        for name, temp in re.findall(r"^(msm_therm|tsens[\w-]*)[ \t]+(-?[0-9]{1,7})[ \t]*$", text, re.M)
+     }
+ 
+ 
+@@ -308,43 +337,95 @@
+     fields = {"level": "level", "temperature": "temperature_tenths_c"}
+     return {
+         fields[key]: int(value)
+-        for key, value in re.findall(r"^\s*(level|temperature):\s*(-?\d+)\s*$", text, re.M)
++        for key, value in re.findall(r"^\s*(level|temperature):[ \t]*(-?[0-9]{1,4})[ \t]*$", text, re.M)
+     }
+ 
+ 
++STORAGE_PATHS = ("/data", "/system", "/vendor")
++STORAGE = """
++for path in /data /system /vendor; do
++    printf '%s\\n' "$path"
++    df -h "$path" || exit 1
++done
++"""
++
++
+ def storage_rows(text):
+     rows = []
++    mount = None
+     for line in text.splitlines():
++        if line in STORAGE_PATHS:
++            mount = line
++            continue
+         fields = line.split()
+-        if len(fields) != 6:
++        if mount is None or len(fields) != 6:
+             continue
+-        _, size, used, available, pct, mount = fields
+-        if mount in {"/", "/data", "/system", "/system_root", "/vendor"} and re.fullmatch(r"\d+%", pct):
++        _, size, used, available, pct, _ = fields
++        if (all(re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?[KMGTPE]?", n)
++                for n in (size, used, available)) and re.fullmatch(r"[0-9]{1,3}%", pct)):
+             rows.append({"mount": mount, "size": size, "used": used,
+                          "available": available, "used_pct": int(pct[:-1])})
++            mount = None
+     return rows
+ 
+ 
++INIT_STATES = {"running", "stopped", "restarting", "stopping"}
++SIM_STATES = {"ABSENT", "UNKNOWN", "READY", "PIN_REQUIRED", "PUK_REQUIRED", "NETWORK_LOCKED",
++              "NOT_READY", "PERM_DISABLED", "CARD_IO_ERROR", "CARD_RESTRICTED", "LOADED", "PRESENT"}
++
++
++def init_state(value):
++    return value if value in INIT_STATES else None
++
++
++def camera_setting(value):
++    return value if re.fullmatch(r"[+-]?[0-9]{1,6}|true|false|on|off|yes|no|y|n|", value, re.I) else None
++
++
+ STATUSES = {"PASS", "WARN", "FAIL", "SKIP"}
+ 
+ 
+ def index_baseline(document, serial=""):
+     if not isinstance(document, dict) or not isinstance(document.get("checks"), list):
+         raise ValueError("Nieprawidłowy format pliku bazowego.")
+-    return {
+-        row["name"]: {"status": row["status"], "value": scrub_value(row.get("value"), serial)}
+-        for row in document["checks"]
+-        if isinstance(row, dict) and isinstance(row.get("name"), str)
+-        and isinstance(row.get("status"), str) and row["status"] in STATUSES
+-    }
++    indexed = {}
++    seen = set()
++    for row in document["checks"]:
++        if (not isinstance(row, dict) or not isinstance(row.get("name"), str)
++                or not isinstance(row.get("status"), str) or row["status"] not in STATUSES
++                or row["name"] in seen):
++            raise ValueError("Nieprawidłowy wiersz raportu bazowego.")
++        name = row["name"]
++        seen.add(name)
++        if name not in CHECKS:
++            continue
++        old = {"status": row["status"]}
++        value = row.get("value")
++        if name == "selinux" and isinstance(value, dict) and isinstance(value.get("groups"), dict):
++            groups = safe_avc_groups(value["groups"], serial)
++            # If sanitization removed entries we cannot treat their absence as evidence.
++            if len(groups) == len(value["groups"]):
++                old["value"] = {"groups": groups}
++                sources = value.get("by_source")
++                if isinstance(sources, dict):
++                    old["value"]["by_source"] = {
++                        source: safe_avc_groups(sources[source], serial)
++                        if isinstance(sources.get(source), dict) else None
++                        for source in ("dmesg", "logcat")
++                    }
++        indexed[name] = old
++    if not indexed:
++        raise ValueError("Raport bazowy nie zawiera rozpoznanych kontroli.")
++    return indexed
+ 
+ 
+ def compare_baseline(rows, previous):
+     compared = []
+     for row in rows:
+         old = previous.get(row["name"])
+-        regression = bool(old and old["status"] == "PASS" and row["status"] in {"WARN", "FAIL"})
+-        compared.append({**row, "baseline": old, "regression": regression})
++        regression = bool(old and (old["status"], row["status"]) in
++                          {("PASS", "WARN"), ("PASS", "FAIL"), ("WARN", "FAIL")})
++        compared.append({**row, "baseline": {"status": old["status"]} if old else None, "regression": regression})
+     return compared
+ 
+ 
+@@ -366,7 +447,7 @@
+         fields = [cell(row[key]) for key in ("name", "status", "value", "expected", "evidence")]
+         if has_baseline:
+             old = row["baseline"]
+-            comparison = f'{old["status"]} {cell(old["value"])} → {row["status"]}' if old else "—"
++            comparison = f'{old["status"]} → {row["status"]}' if old else "—"
+             fields.append(comparison + (" **REGRESJA**" if row["regression"] else ""))
+         table.append("| " + " | ".join(fields) + " |")
+     return "\n".join(table) + "\n"
+@@ -429,38 +510,42 @@
+ 
+ 
+ def camera_count(text):
+-    count = match_value(r"^[ \t]*Number of camera devices:[ \t]*(\d+)[ \t]*$", text, re.M)
++    count = match_value(r"^[ \t]*Number of camera devices:[ \t]*([0-9]{1,3})[ \t]*$", text, re.M)
+     return int(count) if count is not None else None
+ 
+ 
+ def camera_package(dump, paths):
+-    version = match_value(r"^[ \t]*versionCode=(\d+)\b", dump, re.M)
+-    apk = match_value(r"^package:(/[^\r\n]+\.apk)$", paths, re.M)
++    active = re.split(r"^[ \t]*(?:Hidden|Disabled) system packages:", dump,
++                      maxsplit=1, flags=re.M)[0]
++    version = match_value(r"^[ \t]*versionCode=([0-9]{1,10})(?=[ \t]|$)", active, re.M)
++    apk = match_value(
++        r"^package:(/(?:data/app|system(?:_ext)?/(?:priv-)?app|product/(?:priv-)?app"
++        r"|vendor/(?:priv-)?app))/[^\r\n]+\.apk$", paths, re.M)
+     return {"versionCode": int(version) if version is not None else None, "apk": apk}
+ 
+ 
+ CHECKS = {
+     "build": "informacja",
+-    "boot_time": "sys.boot_completed=1 oraz odczyt uptime",
++    "boot_time": "sys.boot_completed=1 oraz czas telefonu i uptime",
+     "tombstones": "0 nowych plików",
+     "crash_loops": "brak restarting i nieoczekiwanych usług vendor.* w stopped",
+     "selinux": "brak nowych grup AVC względem wyniku bazowego",
+     "modem": "modem, adsp i AR6320 (Wi-Fi) ONLINE",
+     "ril": "baseband ustawiony i vendor.ril-daemon running",
+     "surfaceflinger_fifo": "co najmniej 1 wątek SCHED_FIFO",
+-    "acct": "cpuacct na /acct i co najmniej jeden wpis uid_*",
++    "acct": "cpuacct na /acct i co najmniej jeden katalog uid_<numer>",
+     "colour": "calibration: true, niezerowa macierz PCC, format twos jeśli dostępny",
+     "composition": "client composition ≤ 50%",
+     "bluetooth": "brak awarii Check failed w com.android.bluetooth",
+     "nfc": "informacja",
+     "wifi": "gRAFilterEnable=1",
+-    "drm": "ClearKey 1.4 i default 1.0 obecne, usługa ClearKey bez restarting",
++    "drm": "ClearKey 1.4 i default 1.0 obecne, usługa ClearKey running",
+     "thermal": "thermal-engine running i mniej niż 2 wpisy lockup",
+     "cpuidle_power": "sleep_disabled=N",
+     "reduce_bright_colors": "funkcja dostępna",
+     "storage": "informacja",
+     "camera_count": "2 urządzenia w CameraService",
+-    "camera_package": f"Aparat Lumia {CAMERA_VERSION} i ścieżka APK",
++    "camera_package": f"Aparat Lumia {CAMERA_VERSION} i katalog instalacji APK",
+     "camera_services": "usługi ARC, AWB, AF i LSC w stanie running",
+     "camera_props": "wartości właściwości aparatu zgodne z migawką 18.1",
+     "camera_ab": "przełączniki v16 wyłączone lub dozwolone przez --expect-ab",
+@@ -485,9 +570,22 @@
+     except OSError:
+         raise DeviceUnavailable("Nie można uruchomić adb.") from None
+     if result.returncode:
+-        if re.search(r"(?im)^\s*(?:adb:|error:)", result.stderr + "\n" + result.stdout):
++        if re.search(
++            r"(?im)^\s*(?:adb(?:\.exe)?:\s*(?:error:\s*)?|error:\s*)"
++            r"(?:device (?:['\x22][^\r\n]*?['\x22] )?(?:not found|offline|unauthorized)"
++            r"|no devices/emulators found|more than one device|no permissions"
++            r"|(?:connection )?closed|protocol fault|failed to (?:get feature set|connect)"
++            r"|cannot connect to daemon|cannot connect to adb server|could not install \*smartsocket\*)"
++            r"(?:\b|$)",
++            result.stderr,
++        ):
+             raise DeviceUnavailable("ADB nie ma dostępu do wybranego telefonu.")
+         raise AdbError("Polecenie adb shell zakończyło się błędem.")
++    if command.startswith("dumpsys ") and re.search(
++        r"(?m)^[ \t]*(?:\*{3} SERVICE .*? DUMP TIMEOUT|Error dumping service"
++        r"|Can't find service:|Permission Denial:)", result.stdout + "\n" + result.stderr
++    ):
++        raise AdbError("Nie udało się odczytać danych usługi przez dumpsys.")
+     return result.stdout
+ 
+ 
+@@ -497,7 +595,7 @@
+ 
+ 
+ TOMBSTONES = """
+-if [ -d /data/tombstones ] && [ ! -r /data/tombstones ]; then exit 1; fi
++[ -d /data/tombstones ] && [ -r /data/tombstones ] && [ -x /data/tombstones ] || exit 1
+ for f in /data/tombstones/tombstone_*; do
+     [ -f "$f" ] || continue
+     case "$f" in *.pb) continue ;; esac
+@@ -525,6 +623,19 @@
+     done
+ done
+ """
++ACCT_DIRS = """
++[ -d /acct ] && [ -r /acct ] && [ -x /acct ] || exit 1
++count=0
++for path in /acct/uid_*; do
++    case "${path#/acct/uid_}" in
++        ''|*[!0-9]*) continue ;;
++    esac
++    [ -d "$path" ] && count=$((count + 1))
++done
++printf '%s\\n' "$count"
++"""
++
++
+ THERMAL_ZONES = """
+ for d in /sys/class/thermal/thermal_zone*; do
+     [ -r "$d/type" ] || continue
+@@ -544,35 +655,24 @@
+         self.serial = serial
+         self.previous = previous or {}
+         self.expect_ab = expect_ab
+-        self.raw = defaultdict(list)
+         self.root = False
+         self.boot_epoch = None
+         self.wait_seconds = None
+         self.boot_probe_timeout = False
+ 
+-    def note(self, name, text):
+-        safe = scrub_lines(text, self.serial)
+-        if safe:
+-            self.raw[name].append(safe)
+-
+-    def record(self, name, value):
+-        self.note(name, json.dumps(scrub_value(value, self.serial), ensure_ascii=False, indent=2))
+-
+-    def read(self, name, command, timeout=30, save=True):
+-        output = adb(self.serial, command, timeout)
+-        if save:
+-            self.note(name, output)
+-        return output
++    def read(self, command, timeout=30):
++        return adb(self.serial, command, timeout)
+ 
+-    def prop(self, name, key, timeout=30):
+-        return self.read(name, "getprop " + key, timeout).strip()
++    def prop(self, key, timeout=30):
++        return self.read("getprop " + key, timeout).strip()
+ 
+     def wait_for_boot(self, seconds):
+         start = time.monotonic()
+         deadline = start + seconds
+         while (remaining := deadline - time.monotonic()) > 0:
+             try:
+-                if self.prop("boot_time", "sys.boot_completed", min(30, remaining)) == "1":
++                if (self.prop("sys.boot_completed", min(30, remaining)) == "1"
++                        and time.monotonic() <= deadline):
+                     self.wait_seconds = round(time.monotonic() - start, 2)
+                     return True
+             except subprocess.TimeoutExpired:
+@@ -589,44 +689,53 @@
+             raise
+         except AdbError as exc:
+             status, value, evidence = "FAIL", None, str(exc)
+-        self.note(name, evidence)
+         return check_row(name, status, scrub_value(value, self.serial), evidence)
+ 
+     @cached_property
+     def current_logs(self):
+-        return log_entries(adb(self.serial, "logcat -d -b all -v epoch"), self.boot_epoch)
++        output = self.read("logcat -d -b all -v threadtime -v epoch")
++        entries = log_entries(output, -math.inf)
++        if not entries:
++            raise AdbError("Brak rozpoznanych wpisów logcat.")
++        return [entry for entry in entries if entry[0] >= self.boot_epoch]
+ 
+     @cached_property
+     def colour_display(self):
+-        return parse_colour(adb(self.serial, "dumpsys color_display"))
++        return parse_colour(self.read("dumpsys color_display"))
+ 
+     def build(self):
+-        value = {key: self.prop("build", key) for key in (
++        value = {key: self.prop(key) for key in (
+             "ro.build.fingerprint", "ro.build.date", "ro.lineage.version")}
+-        return "PASS", value, "Właściwości kompilacji"
++        formats = {
++            "ro.build.fingerprint": r"[\w.-]+/[\w.-]+/[\w.-]+:[\w.]+/[\w.-]+/[\w.-]+:[\w.-]+/[\w.-]+",
++            "ro.build.date": r"[A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [A-Z]{2,5} [0-9]{4}",
++            "ro.lineage.version": r"[0-9]+\.[0-9]+-[\w.-]+",
++        }
++        value = {key: item if re.fullmatch(formats[key], item, re.ASCII) else None
++                 for key, item in value.items()}
++        return ("PASS" if all(value.values()) else "WARN"), value, "Właściwości kompilacji"
+ 
+     def boot_time(self):
+-        name = "boot_time"
++        identity_timeout = False
+         try:
+-            self.root = is_root(self.read(name, "id", save=False))
++            self.root = is_root(self.read("id"))
+         except subprocess.TimeoutExpired:
+-            self.boot_probe_timeout = True
++            identity_timeout = True
+         except DeviceUnavailable:
+             raise
+         except AdbError:
+             pass
+-        before = time.time()
+-        uptime = parse_uptime(self.read(name, "cat /proc/uptime"))
+-        if uptime is not None:
+-            self.boot_epoch = (before + time.time()) / 2 - uptime
+-        init = init_seconds(self.read(name, "getprop ro.boottime.init", save=False))
++        clock, _, uptime_line = self.read("date +%s.%N && cat /proc/uptime").partition("\n")
++        uptime = parse_uptime(uptime_line)
++        if uptime is not None and re.fullmatch(r"[0-9]{9,11}\.[0-9]{1,9}", clock):
++            self.boot_epoch = float(clock) - uptime
++        init = init_seconds(self.prop("ro.boottime.init"))
+         value = {"uptime_s": uptime, "init_s_since_boot": init,
+                  "wait_for_boot_completed_s": self.wait_seconds, "root": self.root}
+-        self.record(name, value)
+-        if self.boot_probe_timeout:
++        if identity_timeout:
+             return "FAIL", value, "timeout"
+-        if uptime is None:
+-            return "FAIL", value, "Brak prawidłowego uptime"
++        if self.boot_epoch is None:
++            return "FAIL", value, "Brak prawidłowego czasu telefonu lub uptime"
+         return "PASS", value, "Czas od startu i czas oczekiwania hosta"
+ 
+     def tombstones(self):
+@@ -634,175 +743,150 @@
+             return "SKIP", None, "Wymaga uid 0"
+         if self.boot_epoch is None:
+             return "SKIP", None, "Brak czasu startu"
+-        name = "tombstones"
+-        groups, unknown = parse_tombstones(self.read(name, TOMBSTONES, save=False), self.boot_epoch)
++        groups, unknown = parse_tombstones(self.read(TOMBSTONES), self.boot_epoch)
+         total = sum(groups.values()) + unknown
+         status = "FAIL" if max(groups.values(), default=0) >= 3 else "WARN" if total else "PASS"
+-        for cmd, count in sorted(groups.items()):
+-            self.note(name, f"Cmdline: {cmd} ({count})")
++        groups = {cmd: count for cmd, count in groups.items()
++                  if not private_text(cmd, self.serial) and re.fullmatch(r"(?:/(?:system|vendor)/bin/(?:hw/)?[\w.-]+|"
++                                  r"(?:com\.android|org\.lineageos)\.[\w.:]+)", cmd)}
++        unknown = total - sum(groups.values())
+         return status, {"total": total, "by_process": groups, "unattributed": unknown}, "Pliki od startu"
+ 
+     def crash_loops(self):
+-        name = "crash_loops"
+-        output = self.read(name, "getprop | grep '^\\[init\\.svc\\.' || [ $? -eq 1 ]")
+-        restarting, stopped, unexpected = parse_services(output)
++        services = {key[len("init.svc."):]: value for key, value in self.properties.items()
++                    if key.startswith("init.svc.") and value in INIT_STATES}
++        if not services:
++            return "FAIL", None, "Brak stanów usług init"
++        restarting, stopped, unexpected = parse_services(services)
+         status = "FAIL" if restarting else "WARN" if unexpected else "PASS"
+         value = {"restarting": restarting, "stopped_vendor": stopped, "unexpected_stopped": unexpected}
+         return status, value, "Stany usług init"
+ 
+     def selinux(self):
+         name = "selinux"
+-        mode = self.read(name, "getenforce").strip()
+-        kernel = self.read(name, "dmesg", save=False).splitlines() if self.root else []
+-        logs = [entry[4] for entry in self.current_logs] if self.boot_epoch is not None else []
+-        for source, lines in (("dmesg", kernel), ("logcat", logs)):
+-            for group in avc_keys(lines):
+-                self.note(name, f"{source}: avc: denied {group}")
+-        by_source = {"dmesg": avc_groups(kernel) if self.root else None,
+-                     "logcat": avc_groups(logs) if self.boot_epoch is not None else None}
++        mode = self.read("getenforce").strip()
++        kernel = self.read("dmesg").splitlines() if self.root else None
++        logs = [entry[4] for entry in self.current_logs] if self.boot_epoch is not None else None
++        by_source = {
++            source: safe_avc_groups(avc_groups(lines), self.serial) if lines is not None else None
++            for source, lines in (("dmesg", kernel), ("logcat", logs))
++        }
+         groups = Counter(by_source["dmesg"] or {})
+         groups.update(by_source["logcat"] or {})
+-        new = new_avc_groups(groups, self.previous.get(name))
+-        value = {"mode": mode, "groups": dict(groups), "total": sum(groups.values()),
++        previous = self.previous.get(name)
++        new = new_avc_groups(by_source, previous)
++        value = {"mode": mode if mode in {"Enforcing", "Permissive", "Disabled"} else None,
++                 "groups": dict(groups), "total": sum(groups.values()),
+                  "by_source": by_source, "new_groups": new}
++        if value["mode"] is None:
++            return "FAIL", value, "Brak poprawnego trybu SELinux"
+         if self.boot_epoch is None:
+             return "SKIP", value, "Bez czasu startu pominięto logcat"
+-        evidence = "Grupy AVC" if self.root else "Grupy AVC z logcat, dmesg wymaga uid 0"
+-        return "WARN" if new else "PASS", value, evidence
++        if previous is not None and new is None:
++            return "SKIP", value, "Brak porównywalnych danych AVC w bazie"
++        if new:
++            return "WARN", value, "Nowe grupy AVC we wspólnych źródłach"
++        old_sources = previous.get("value", {}).get("by_source", {}) if previous else {}
++        if any(groups is not None and by_source[source] is None for source, groups in old_sources.items()):
++            return "SKIP", value, "Część źródeł AVC z bazy jest niedostępna"
++        return "PASS", value, "Grupy AVC" if new is not None else "Grupy AVC bez wyniku bazowego"
+ 
+     def modem(self):
+-        states = parse_subsystems(self.read("modem", SUBSYSTEMS))
++        states = parse_subsystems(self.read(SUBSYSTEMS))
+         ok = all(states.get(key) == "ONLINE" for key in ("modem", "adsp", "AR6320"))
+         return "PASS" if ok else "FAIL", states, "Stany podsystemów w sysfs"
+ 
+     def ril(self):
+-        name = "ril"
+-        baseband = self.prop(name, "gsm.version.baseband")
+-        service = self.prop(name, "init.svc.vendor.ril-daemon")
+-        sim = self.prop(name, "gsm.sim.state")
+-        value = {"baseband": baseband, "service": service, "sim_state": sim}
+-        return "PASS" if baseband and service == "running" else "FAIL", value, "Status RIL i SIM"
++        baseband = self.prop("gsm.version.baseband")
++        service = self.prop("init.svc.vendor.ril-daemon")
++        sim = self.prop("gsm.sim.state")
++        available = bool(baseband) and baseband.lower() not in {"unknown", "none", "n/a", "null"}
++        value = {"baseband": available, "service": init_state(service),
++                 "sim_state": [state for state in sim.split(",") if state in SIM_STATES]}
++        return "PASS" if available and service == "running" else "FAIL", value, "Status RIL i SIM"
+ 
+     def surfaceflinger_fifo(self):
+         if not self.root:
+             return "SKIP", None, "Odczyt harmonogramu SurfaceFlingera wymaga uid 0"
+-        count = fifo_count(self.read("surfaceflinger_fifo", SCHEDULERS))
++        count = fifo_count(self.read(SCHEDULERS))
+         return "PASS" if count else "FAIL", count, "Wątki z policy=1"
+ 
+     def acct(self):
+-        name = "acct"
+-        mounts = self.read(name, "cat /proc/mounts", save=False)
+-        for line in mounts.splitlines():
+-            if re.match(r"^\S+\s+/acct\s", line):
+-                self.note(name, line)
+-        count = self.read(name, 'listing=$(ls /acct) || exit 1\n'
+-                          'printf "%s\\n" "$listing" | grep -c "^uid_" || [ $? -eq 1 ]').strip()
+-        value = {"cpuacct": has_cpuacct(mounts), "uid_dirs": int(count) if count.isdigit() else 0}
++        mounts = self.read("cat /proc/mounts")
++        count = self.read(ACCT_DIRS).strip()
++        value = {"cpuacct": has_cpuacct(mounts), "uid_dirs": int(count) if re.fullmatch(r"[0-9]{1,7}", count) else 0}
+         return "PASS" if value["cpuacct"] and value["uid_dirs"] else "FAIL", value, "Montowanie i liczba wpisów"
+ 
+     def colour(self):
+-        name = "colour"
+         calibration, _ = self.colour_display
+-        self.note(name, f"calibration: {calibration}")
+-        matrix = parse_matrix(self.read(name, "cat /sys/class/graphics/fb0/pcc_matrix"))
++        matrix = parse_matrix(self.read("cat /sys/class/graphics/fb0/pcc_matrix"))
+         fmt = self.read(
+-            name, "if [ -e /sys/class/graphics/fb0/pcc_format ]; then "
++            "if [ -e /sys/class/graphics/fb0/pcc_format ]; then "
+             "cat /sys/class/graphics/fb0/pcc_format; else printf 'ABSENT\\n'; fi",
+         ).strip()
+         value = {"calibration": calibration, "pcc_matrix": matrix,
+-                 "pcc_format": None if fmt == "ABSENT" else fmt}
++                 "pcc_format": fmt if fmt == "twos" else None}
+         ok = calibration is True and matrix is not None and any(matrix) and fmt in {"twos", "ABSENT"}
+         return "PASS" if ok else "FAIL", value, "Kalibracja i odczyt PCC"
+ 
+     def composition(self):
+-        name = "composition"
+-        command = "dumpsys SurfaceFlinger --timestats "
+-        problem = None
+-        try:
+-            self.read(name, command + "-clear -enable", 40, save=False)
+-            time.sleep(10)
+-            dump = self.read(name, command + "-dump -maxlayers 5", 40, save=False)
+-        except (AdbError, subprocess.TimeoutExpired) as exc:
+-            problem = exc
+-        finally:
+-            try:
+-                self.read(name, command + "-disable", 40, save=False)
+-            except (AdbError, subprocess.TimeoutExpired) as exc:
+-                if (problem is None or isinstance(exc, DeviceUnavailable)
+-                        or (isinstance(exc, subprocess.TimeoutExpired)
+-                            and not isinstance(problem, DeviceUnavailable))):
+-                    problem = exc
+-        if problem is not None:
+-            raise problem
+-        value = parse_timestats(dump)
+-        if value is None:
++        command = "dumpsys SurfaceFlinger --timestats -dump -maxlayers 0"
++        first_dump = self.read(command, 40)
++        if not first_dump.strip():
++            return "SKIP", None, "TimeStats nie udostępnia liczników"
++        first = parse_timestats(first_dump)
++        if first is None:
+             return "FAIL", None, "Brak globalnych liczników TimeStats"
+-        for key in FRAME_KEYS:
+-            self.note(name, f"{key} = {value[key]}")
++        time.sleep(10)
++        last = parse_timestats(self.read(command, 40))
++        value = frame_delta(first, last) if last is not None else None
++        if value is None:
++            return "FAIL", None, "Niespójne liczniki TimeStats w próbie 10 s"
+         if not value["totalFrames"]:
+             return "WARN", value, "Brak klatek w próbie 10 s"
+         warn = value["clientCompositionFrames"] * 2 > value["totalFrames"]
+         return "WARN" if warn else "PASS", value, "Próba 10 s"
+ 
+     def bluetooth(self):
+-        name = "bluetooth"
+-        state = bluetooth_state(self.read(name, "dumpsys bluetooth_manager | head -40", save=False))
+-        self.note(name, f"state: {state}")
++        state = bluetooth_state(self.read("dumpsys bluetooth_manager"))
+         if self.boot_epoch is None:
+             return "SKIP", {"state": state, "crashes": None}, "Brak czasu startu do sprawdzenia logcat"
+         crashes = bluetooth_crashes(self.current_logs)
+-        for epoch, *_ in crashes:
+-            self.note(name, f"{epoch:.3f} logcat: com.android.bluetooth Check failed")
+         value = {"state": state, "crashes": len(crashes)}
+-        return "FAIL" if crashes else "PASS", value, "Stan Bluetooth i sygnatury awarii"
++        return "FAIL" if crashes else "WARN" if state is None else "PASS", value, "Stan Bluetooth i sygnatury awarii"
+ 
+     def nfc(self):
+-        output = self.read("nfc", "dumpsys nfc | grep -i mState || [ $? -eq 1 ]", save=False)
+-        states = nfc_states(output)
+-        for state in states:
+-            self.note("nfc", f"mState={state}")
+-        return "PASS", states, "Stan NFC"
++        states = nfc_states(self.read("dumpsys nfc"))
++        return ("PASS" if states else "WARN"), states, "Stan NFC"
+ 
+     def wifi(self):
+-        name = "wifi"
+-        info = self.read(
+-            name, "dumpsys wifi | grep -m3 -E 'mWifiInfo|Wi-Fi is' || [ $? -eq 1 ]", save=False
+-        )
+-        metrics = wifi_metrics(info)
+-        self.record(name, metrics)
+-        ini = self.read(
+-            name, "cat /vendor/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini | "
+-            "grep -E '^gRAFilterEnable' || [ $? -eq 1 ]", save=False
+-        )
++        metrics = wifi_metrics(self.read("dumpsys wifi"))
++        ini = self.read("cat /vendor/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini")
+         flag = ra_filter(ini)
+-        self.note(name, f"gRAFilterEnable={flag}")
+-        return "PASS" if flag == 1 else "FAIL", {**metrics, "gRAFilterEnable": flag}, "Parametry łącza i filtr RA"
++        return ("PASS" if flag == 1 else "FAIL",
++                {**metrics, "gRAFilterEnable": flag}, "Parametry łącza i filtr RA")
+ 
+     def drm(self):
+-        name = "drm"
+-        output = self.read(name, "lshal | grep -i drm || [ $? -eq 1 ]", save=False)
++        output = self.read("lshal")
+         factories = drm_factories(output)
+-        self.note(name, "\n".join(factories))
+-        service = self.prop(name, "init.svc.vendor.drm-clearkey-hal-1-4")
+-        wvcheck = self.read(name, "if [ -f /data/local/tmp/wvcheck.dex ]; then printf '1\\n'; fi").strip() == "1"
+-        value = {"factories": factories, "clearkey_service": service, "wvcheck_manual": wvcheck}
++        service = self.prop("init.svc.vendor.drm-clearkey-hal-1-4")
++        wvcheck = self.read("if [ -f /data/local/tmp/wvcheck.dex ]; then printf '1\\n'; fi").strip() == "1"
++        value = {"factories": factories, "clearkey_service": init_state(service), "wvcheck_manual": wvcheck}
+         evidence = "Uruchom WvCheck ręcznie jako użytkownik shell" if wvcheck else "Fabryki DRM i stan usługi"
+-        ok = DRM_EXPECTED.issubset(factories) and service != "restarting"
++        ok = DRM_EXPECTED.issubset(factories) and service == "running"
+         return "PASS" if ok else "FAIL", value, evidence
+ 
+     def thermal(self):
+-        name = "thermal"
+-        service = self.prop(name, "init.svc.thermal-engine")
++        service = self.prop("init.svc.thermal-engine")
+         enabled = self.read(
+-            name, "if [ -e /sys/module/msm_thermal/parameters/enabled ]; then "
++            "if [ -e /sys/module/msm_thermal/parameters/enabled ]; then "
+             "cat /sys/module/msm_thermal/parameters/enabled; fi",
+         ).strip() or None
+-        zones = thermal_zones(self.read(name, THERMAL_ZONES))
++        zones = thermal_zones(self.read(THERMAL_ZONES))
+         lockups = thermal_lockups(self.current_logs) if self.boot_epoch is not None else None
+-        for epoch, *_ in lockups or []:
+-            self.note(name, f"{epoch:.3f} logcat: thermal-engine lockup")
+         count = len(lockups) if lockups is not None else None
+-        value = {"service": service, "lockup_lines": count, "msm_thermal_enabled": enabled,
++        value = {"service": init_state(service), "lockup_lines": count,
++                 "msm_thermal_enabled": enabled if enabled in {"Y", "N"} else None,
+                  "zone_temperatures": zones}
+         if service != "running" or (count is not None and count >= 2):
+             return "FAIL", value, "Stan thermal-engine lub powtarzający się lockup"
+@@ -811,11 +895,10 @@
+         return "PASS", value, "Status usługi i temperatury w jednostkach sysfs"
+ 
+     def cpuidle_power(self):
+-        name = "cpuidle_power"
+-        disabled = self.read(name, "cat /sys/module/lpm_levels/parameters/sleep_disabled").strip()
+-        battery = battery_metrics(self.read(name, "dumpsys battery", save=False))
+-        self.record(name, battery)
+-        return "PASS" if disabled == "N" else "FAIL", {"sleep_disabled": disabled, **battery}, "Tryb uśpienia i bateria"
++        disabled = self.read("cat /sys/module/lpm_levels/parameters/sleep_disabled").strip()
++        battery = battery_metrics(self.read("dumpsys battery"))
++        value = {"sleep_disabled": disabled if disabled in {"Y", "N"} else None, **battery}
++        return "PASS" if disabled == "N" else "FAIL", value, "Tryb uśpienia i bateria"
+ 
+     def reduce_bright_colors(self):
+         _, available = self.colour_display
+@@ -824,47 +907,49 @@
+         return "PASS" if available else "FAIL", available, note
+ 
+     def storage(self):
+-        name = "storage"
+-        output = self.read(name, "df -h /data /system /vendor")
+-        rows = storage_rows(output)
+-        return "PASS" if rows else "FAIL", rows, "Wykorzystanie miejsca według df -h"
+-
++        rows = storage_rows(self.read(STORAGE))
++        complete = sorted(row["mount"] for row in rows) == sorted(STORAGE_PATHS)
++        return "PASS" if complete else "FAIL", rows, "Wykorzystanie miejsca według df -h"
+ 
+     @cached_property
+-    def camera_properties(self):
+-        # Keep only the explicitly selected properties in reports.
+-        return parse_properties(self.read("camera_props", "getprop", save=False))
++    def properties(self):
++        props = parse_properties(self.read("getprop"))
++        if not props:
++            raise AdbError("Brak właściwości w getprop.")
++        return props
+ 
+     def camera_count(self):
+-        count = camera_count(self.read("camera_count", "dumpsys media.camera", save=False))
++        count = camera_count(self.read("dumpsys media.camera"))
+         return "PASS" if count == 2 else "FAIL", count, "Liczba urządzeń według CameraService"
+ 
+     def camera_package(self):
+-        name = "camera_package"
+-        dump = self.read(name, "dumpsys package " + CAMERA_PACKAGE, save=False)
+-        paths = self.read(name, "pm path " + CAMERA_PACKAGE, save=False)
++        dump = self.read("dumpsys package " + CAMERA_PACKAGE)
++        paths = self.read("pm path " + CAMERA_PACKAGE)
+         package = camera_package(dump, paths)
+         ok = package["versionCode"] == CAMERA_VERSION and package["apk"] is not None
+         return "PASS" if ok else "FAIL", package, "Aktywny pakiet Aparatu Lumia"
+ 
+     def camera_services(self):
+-        states = {name: self.camera_properties.get("init.svc." + name) for name in CAMERA_SERVICES}
++        states = {name: init_state(self.properties.get("init.svc." + name)) for name in CAMERA_SERVICES}
+         ok = all(state == "running" for state in states.values())
+         return "PASS" if ok else "FAIL", states, "Stany usług init aparatu"
+ 
+     def camera_props(self):
+-        actual = {key: self.camera_properties.get(key, "") for key in CAMERA_18_1}
+-        differences = {key: {"oczekiwano": expected, "odczytano": actual[key]}
++        actual = {key: self.properties.get(key, "") for key in CAMERA_18_1}
++        differences = {key: {"oczekiwano": expected, "odczytano": camera_setting(actual[key])}
+                        for key, expected in CAMERA_18_1.items() if actual[key] != expected}
++        actual = {key: camera_setting(value) for key, value in actual.items()}
+         return ("FAIL" if differences else "PASS",
+                 {"wartości": actual, "różnice": differences}, "Porównanie z trwałymi właściwościami 18.1")
+ 
+     def camera_ab(self):
+-        switches = {key: self.camera_properties.get(key, "") for key in CAMERA_AB}
++        switches = {key: self.properties.get(key, "") for key in CAMERA_AB}
+         active = {key: value for key, value in switches.items()
+                   if value.strip().lower() not in ("", "0", "false", "off", "no", "n")}
+         return ("FAIL" if active and not self.expect_ab else "PASS",
+-                {"wartości": switches, "aktywne": active, "expect_ab": self.expect_ab},
++                {"wartości": {key: camera_setting(value) for key, value in switches.items()},
++                 "aktywne": {key: camera_setting(value) for key, value in active.items()},
++                 "expect_ab": self.expect_ab},
+                 "Stan przełączników A/B v16")
+ 
+ 
+@@ -889,18 +974,22 @@
+     except DeviceUnavailable as exc:
+         code, message = 2, str(exc)
+         pending = "Brak połączenia z telefonem"
++    except AdbError as exc:
++        message = str(exc)
++        rows["boot_time"] = check_row("boot_time", "FAIL", None, message)
++        pending = "Błąd odczytu stanu rozruchu"
+     ordered = [rows.get(name) or check_row(name, "SKIP", None, pending) for name in CHECKS]
+     code = code or int(any(row["status"] == "FAIL" for row in ordered))
+     return ordered, code, message
+ 
+ 
+-def write_reports(out, rows, host, has_baseline):
++def write_reports(out, rows, has_baseline):
+     raw = out / "raw"
+     raw.mkdir(parents=True, exist_ok=True)
+     for row in rows:
+         name = row["name"]
+-        text = "\n".join(host.raw.get(name, [])) or row["evidence"]
+-        (raw / (name + ".txt")).write_text(scrub_lines(text, host.serial) + "\n", encoding="utf-8")
++        value = json.dumps(row["value"], ensure_ascii=False, indent=2, allow_nan=False)
++        (raw / (name + ".txt")).write_text(row["evidence"] + "\n" + value + "\n", encoding="utf-8")
+     (out / "result.json").write_text(
+         json.dumps({"checks": rows}, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+     )
+@@ -921,12 +1010,13 @@
+     parser.add_argument("--baseline", type=Path, help="wcześniejszy plik result.json")
+     parser.add_argument("--expect-ab", action="store_true", help="dopuść aktywne przełączniki aparatu A/B v16")
+     args = parser.parse_args(argv)
+-    if not args.serial.strip() or args.wait_boot <= 0 or args.soak < 0:
++    if (not args.serial.strip() or not 0 < args.wait_boot <= sys.maxsize // 10**9
++            or not 0 <= args.soak <= sys.maxsize // 10**9):
+         parser.error("invalid arguments")
+     try:
+         previous = (index_baseline(json.loads(args.baseline.read_text(encoding="utf-8")), args.serial)
+                     if args.baseline else None)
+-    except (OSError, ValueError):
++    except (OSError, ValueError, RecursionError):
+         print("Nie można odczytać poprawnego raportu bazowego.", file=sys.stderr)
+         return 2
+     host = Host(args.serial, previous, expect_ab=args.expect_ab)
+@@ -936,7 +1026,7 @@
+     if previous is not None:
+         rows = compare_baseline(rows, previous)
+     try:
+-        write_reports(args.out, rows, host, previous is not None)
++        write_reports(args.out, rows, previous is not None)
+     except (OSError, ValueError):
+         print("Nie można zapisać raportów w katalogu wyjściowym.", file=sys.stderr)
+         return 2
+--- a/android-19-port/regress/tests/test_parsers.py
++++ b/android-19-port/regress/tests/test_parsers.py
+@@ -1,5 +1,6 @@
+ import json
+ import subprocess
++import tempfile
+ import unittest
+ from unittest.mock import patch
+ 
+@@ -26,7 +27,8 @@
+                   "[init.svc.vendor.cnd]: [stopped]\n[init.svc.cnd]: [stopped]\n"
+                   "[init.svc.vendor.camera-provider]: [stopped]\n"
+                   "[init.svc.zygote]: [restarting]\n[init.svc.adbd]: [running]\n")
+-        self.assertEqual(r.parse_services(sample), (
++        self.assertEqual(r.parse_services({key[len("init.svc."):]: value
++                                          for key, value in r.parse_properties(sample).items()}), (
+             ["zygote"], ["cnd", "vendor.camera-provider", "vendor.cnd", "vendor.configstore-hal"],
+             ["vendor.camera-provider"],
+         ))
+@@ -41,9 +43,10 @@
+         groups = r.avc_groups(dmesg.splitlines() + current)
+         key = "u:r:hal_nfc:s0 u:object_r:vendor_file:s0 file"
+         self.assertEqual(groups, {key: 2})
+-        self.assertEqual(r.new_avc_groups(groups, {"value": {"groups": {}}}), [key])
+-        self.assertEqual(r.new_avc_groups(groups, {"value": {"groups": {key: 1}}}), [])
+-        self.assertEqual(r.new_avc_groups(groups, None), [])
++        sources = {"dmesg": groups, "logcat": groups}
++        self.assertEqual(r.new_avc_groups(sources, {"status": "PASS", "value": {"groups": {}}}), [key])
++        self.assertEqual(r.new_avc_groups(sources, {"status": "PASS", "value": {"groups": {key: 1}}}), [])
++        self.assertIsNone(r.new_avc_groups(sources, None))
+ 
+     def test_subsystems(self):
+         self.assertEqual(r.parse_subsystems("modem\tONLINE\nadsp\tONLINE\nAR6320\tOFFLINE\n"),
+@@ -74,13 +77,18 @@
+         self.assertIsNone(r.parse_matrix("0 0 0"))
+ 
+     def test_composition(self):
+-        sample = ("totalFrames = 200\nmissedFrames = 10\nclientCompositionFrames = 102\n"
++        prefix = "statsStart = 1700000000\n"
++        sample = (prefix + "totalFrames = 200\nmissedFrames = 10\nclientCompositionFrames = 102\n"
+                   "layerName = com.example\n totalFrames = 100\n")
+-        self.assertEqual(r.parse_timestats(sample),
++        first = dict(statsStart=1700000000, totalFrames=0, missedFrames=0, clientCompositionFrames=0)
++        self.assertEqual(r.frame_delta(first, r.parse_timestats(sample)),
+                          {"totalFrames": 200, "missedFrames": 10, "clientCompositionFrames": 102,
+                           "missed_pct": 5.0, "client_pct": 51.0})
+-        self.assertIsNone(r.parse_timestats("totalFrames = 200\n"))
+-        self.assertIsNone(r.parse_timestats(sample.replace("200", "0"))["client_pct"])
++        self.assertIsNone(r.parse_timestats(sample.replace("totalFrames = 200\n", "")))
++        self.assertIsNone(r.parse_timestats(sample.replace(prefix, prefix * 2)))
++        self.assertIsNone(r.frame_delta(first, {**first, "missedFrames": 2})["missed_pct"])
++        self.assertIsNone(r.frame_delta(first, {**first, "statsStart": 1700000001}))
++        self.assertIsNone(r.frame_delta(first, {**first, "clientCompositionFrames": 1}))
+ 
+     def test_bluetooth_state(self):
+         sample = "Bluetooth Status\n  enabled: true\n  state: ON\n  address: 00:11:22:33:44:55"
+@@ -113,7 +121,7 @@
+         self.assertEqual(r.ra_filter("#gRAFilterEnable=0\ngRAFilterEnable = 1\n"), 1)
+ 
+     def test_wifi_ignores_metrics_embedded_in_quoted_ssid(self):
+-        sample = ('mWifiInfo SSID: "guest RSSI: 99, Link speed: 999Mbps", '
++        sample = ('mWifiInfo SSID: "guest RSSI: 99, Link speed: 999Mbps", BSSID: <none>, '
+                   'RSSI: -50, Link speed: 52Mbps, Frequency: 2462MHz')
+         self.assertEqual(r.wifi_metrics(sample),
+                          {"rssi_dbm": -50, "link_mbps": 52, "frequency_mhz": 2462})
+@@ -137,26 +145,32 @@
+                          {"level": 80, "temperature_tenths_c": 321})
+ 
+     def test_storage(self):
+-        sample = ("Filesystem Size Used Avail Use% Mounted on\n"
+-                  "/dev/block/dm-0 2.5G 2.0G 0.5G 80% /\n"
+-                  "/dev/block/sda10 21G 10G 11G 48% /data\n")
++        sample = ("/system\nFilesystem Size Used Avail Use% Mounted on\n"
++                  "/dev/block/dm-0 2.5G 2.0G 0.5G 80% /system/apex/config\n"
++                  "/data\n/dev/block/sda10 21G 10G 11G 48% /data_mirror/ref_profiles\n")
+         self.assertEqual(r.storage_rows(sample)[1],
+                          {"mount": "/data", "size": "21G", "used": "10G",
+                           "available": "11G", "used_pct": 48})
++        self.assertEqual(r.storage_rows(sample)[0]["mount"], "/system")
+ 
+-    def test_privacy_scrubs_entire_lines(self):
+-        sample = "\n".join([
+-            "safe line", "email contact@example.invalid", "00:11:22:33:44:55",
++    def test_privacy_recognizes_sensitive_text(self):
++        secrets = [
++            "email contact@example.invalid", "00:11:22:33:44:55",
+             "AA-BB-CC-DD-EE-FF", "IPv4 192.0.2.1", "IPv6 [2001:db8::1]",
+             "::ffff:192.0.2.1", "link-local fe80::1%wlan0", "raw 12345678901234",
+             "raw 123456789012345", "caller +48 501 234 567", "caller 501234567",
+             "IMEI: hidden", "MEID: C2000000000000", "[ro.boot.serialno]: [hidden]",
+             "transport fakeSerial", "SSID: Home", "BSSID=some-value",
+             "Account {name=Alice, type=example}", "latitude=52.123", "GPS 52.123, 21.123",
+-            "another safe line", "u:r:thermal-engine:s0",
+-        ])
+-        self.assertEqual(r.scrub_lines(sample, "fakeSerial"),
+-                         "safe line\nanother safe line\nu:r:thermal-engine:s0")
++            "AA11BB22CC33", "A1122233344455", "501 22 33 44",
++            "contact%40example.invalid", "52.12;21.34", "ip [::1]",
++        ]
++        for item in secrets:
++            with self.subTest(item=item):
++                self.assertIsNone(r.scrub_value(item, "fakeSerial"))
++        self.assertEqual(r.scrub_value({"key": "u:r:thermal-engine:s0"}, "fakeSerial"),
++                         {"key": "u:r:thermal-engine:s0"})
++        self.assertIsNone(r.scrub_value(1234567890123456789, "fakeSerial"))
+ 
+     def test_baseline_comparison_and_privacy(self):
+         old = {"checks": [
+@@ -168,8 +182,8 @@
+         rows = [{"name": "bluetooth", "status": "WARN"}, {"name": "ril", "status": "SKIP"},
+                 {"name": "colour", "status": "FAIL"}, {"name": "composition", "status": "FAIL"}]
+         result = r.compare_baseline(rows, r.index_baseline(old, "fakeSerial"))
+-        self.assertEqual([row["regression"] for row in result], [True, False, False, False])
+-        self.assertEqual(result[0]["baseline"], {"status": "PASS", "value": {"state": "DISABLED"}})
++        self.assertEqual([row["regression"] for row in result], [True, False, True, False])
++        self.assertEqual(result[0]["baseline"], {"status": "PASS"})
+         self.assertNotIn("baseline", rows[0])
+         self.assertIn("REGRESJA", r.render_markdown([{
+             **result[0], "value": {}, "expected": "a | b", "evidence": "timing"
+@@ -193,23 +207,24 @@
+                 r.adb("fakeSerial", "id")
+         self.assertNotIn("fakeSerial", str(error.exception))
+ 
+-    def test_composition_disables_after_timeout(self):
+-        host = r.Host("fakeSerial")
+-        with patch.object(r, "adb", side_effect=["", subprocess.TimeoutExpired("adb", 40), ""]) as adb:
++    def test_composition_uses_only_read_commands_and_handles_timeout(self):
++        sample = ("statsStart = 1700000000\ntotalFrames = 200\nmissedFrames = 10\n"
++                  "clientCompositionFrames = 20\n")
++        with patch.object(r, "adb", side_effect=[sample, subprocess.TimeoutExpired("adb", 40)]) as adb:
+             with patch.object(r.time, "sleep"):
+-                row = host.run("composition")
++                row = r.Host("fakeSerial").run("composition")
+         self.assertEqual((row["status"], row["evidence"]), ("FAIL", "timeout"))
+-        commands = [call.args[1:] for call in adb.call_args_list]
+-        self.assertEqual(commands, [
+-            ("dumpsys SurfaceFlinger --timestats -clear -enable", 40),
+-            ("dumpsys SurfaceFlinger --timestats -dump -maxlayers 5", 40),
+-            ("dumpsys SurfaceFlinger --timestats -disable", 40),
+-        ])
++        self.assertEqual([call.args[1:] for call in adb.call_args_list],
++                         [("dumpsys SurfaceFlinger --timestats -dump -maxlayers 0", 40)] * 2)
++        with patch.object(r, "adb", return_value=""), patch.object(r.time, "sleep") as sleep:
++            self.assertEqual(r.Host("fakeSerial").run("composition")["status"], "SKIP")
++            sleep.assert_not_called()
+ 
+     def test_nonroot_and_timeout_continue(self):
+         host = r.Host("fakeSerial")
+         with patch.object(r, "adb", side_effect=[subprocess.TimeoutExpired("adb", 30),
+-                                                "test-fingerprint", "build-date", "19.1"]) as adb:
++                                                "example/lineage_talkman/talkman:12/ID/build:userdebug/test-keys",
++                                                "Mon Nov 2 14:00:00 UTC 2026", "19.1-TEST"]) as adb:
+             self.assertEqual(host.run("tombstones")["status"], "SKIP")
+             self.assertEqual(host.run("surfaceflinger_fifo")["status"], "SKIP")
+             self.assertEqual(host.run("nfc")["evidence"], "timeout")
+@@ -219,33 +234,33 @@
+     def test_wifi_raw_uses_only_metrics(self):
+         host = r.Host("fakeSerial")
+         with patch.object(r, "adb", side_effect=[
+-            'mWifiInfo SSID: "secret", RSSI: -44, Link speed: 433Mbps, Frequency: 5180MHz',
++            'mWifiInfo SSID: "secret", BSSID: <none>, RSSI: -44, Link speed: 433Mbps, Frequency: 5180MHz',
+             "gRAFilterEnable=1",
+         ]):
+-            self.assertEqual(host.run("wifi")["status"], "PASS")
+-        self.assertNotIn("secret", "\n".join(host.raw["wifi"]))
++            row = host.run("wifi")
++        self.assertEqual(row["status"], "PASS")
++        self.assertNotIn("secret", json.dumps(row))
+ 
+     def test_main_completes_all_checks_and_writes_private_reports(self):
+         responses = {
+             "getprop sys.boot_completed": "1\n",
+             "id": "uid=0(root) gid=0(root)\n",
+-            "cat /proc/uptime": "50.00 100.00\n",
++            "date +%s.%N && cat /proc/uptime": "1700000050.000000000\n50.00 100.00\n",
+             "getprop ro.boottime.init": "1000000000\n",
+-            "getprop ro.build.fingerprint": "example/talkman:12/BUILD/userdebug\n",
++            "getprop ro.build.fingerprint": "example/lineage_talkman/talkman:12/ID/build:userdebug/test-keys\n",
+             "getprop ro.build.date": "Mon Nov 2 14:00:00 UTC 2026\n",
+             "getprop ro.lineage.version": "19.1-TEST\n",
+             r.TOMBSTONES: "",
+             "getprop": "\n".join(f"[{key}]: [{value}]" for key, value in {
+-                **r.CAMERA_18_1, **{"init.svc." + name: "running" for name in r.CAMERA_SERVICES},
++                **r.CAMERA_18_1, "init.svc.vendor.cnd": "stopped", **{"init.svc." + name: "running" for name in r.CAMERA_SERVICES},
+                 "private": "private@example.invalid",
+             }.items()),
+             "dumpsys media.camera": "Number of camera devices: 2\n",
+             "dumpsys package " + r.CAMERA_PACKAGE: "    versionCode=9652 minSdk=21",
+             "pm path " + r.CAMERA_PACKAGE: "package:/system/app/AparatLumia/AparatLumia.apk\n",
+-            "getprop | grep": "[init.svc.vendor.cnd]: [stopped]\n",
+             "getenforce": "Permissive\n",
+             "dmesg": "",
+-            "logcat -d -b all -v epoch": (
++            "logcat -d -b all -v threadtime -v epoch": (
+                 "1700000010.101 4 4 W audit: avc: denied { read } name=private@example.invalid "
+                 "scontext=u:r:a:s0 tcontext=u:object_r:b:s0 tclass=file\n"
+                 "1700000011.101 5 5 W unrelated: definitely not for raw logcat\n"
+@@ -256,20 +271,19 @@
+             "getprop gsm.sim.state": "ABSENT\n",
+             r.SCHEDULERS: "policy : 1\n",
+             "cat /proc/mounts": "none /acct cgroup rw,cpuacct 0 0\n",
+-            "listing=$(ls /acct)": "4\n",
++            r.ACCT_DIRS: "4\n",
+             "dumpsys color_display": "  calibration: true\n  Reduce bright colors:\n    IsActivated: false\n",
+             "cat /sys/class/graphics/fb0/pcc_matrix": "1 0 0\n0 1 0\n0 0 1\n",
+             "if [ -e /sys/class/graphics/fb0/pcc_format": "twos\n",
+-            "dumpsys SurfaceFlinger --timestats -clear -enable": "",
+-            "dumpsys SurfaceFlinger --timestats -dump -maxlayers 5": (
+-                "totalFrames = 200\nmissedFrames = 10\nclientCompositionFrames = 20\n"
+-            ),
+-            "dumpsys SurfaceFlinger --timestats -disable": "",
+-            "dumpsys bluetooth_manager | head -40": "  enabled: false\n  address: 00:11:22:33:44:55",
+-            "dumpsys nfc | grep": "  mState=3\n",
+-            "dumpsys wifi | grep": 'mWifiInfo SSID: "secret", RSSI: -44, Link speed: 433Mbps, Frequency: 5180MHz',
++            "dumpsys SurfaceFlinger --timestats -dump -maxlayers 0": iter([
++                "statsStart = 1700000000\ntotalFrames = 200\nmissedFrames = 10\nclientCompositionFrames = 20\n",
++                "statsStart = 1700000000\ntotalFrames = 220\nmissedFrames = 11\nclientCompositionFrames = 24\n",
++            ]),
++            "dumpsys bluetooth_manager": "  enabled: false\n  address: 00:11:22:33:44:55",
++            "dumpsys nfc": "  mState=3\n",
++            "dumpsys wifi": 'mWifiInfo SSID: "secret", BSSID: <none>, RSSI: -44, Link speed: 433Mbps, Frequency: 5180MHz',
+             "cat /vendor/firmware/wlan/qca_cld/WCNSS_qcom_cfg.ini": "gRAFilterEnable=1\n",
+-            "lshal | grep": "\n".join(r.DRM_EXPECTED),
++            "lshal": "\n".join(r.DRM_EXPECTED),
+             "getprop init.svc.vendor.drm-clearkey-hal-1-4": "running\n",
+             "if [ -f /data/local/tmp/wvcheck.dex": "1\n",
+             "getprop init.svc.thermal-engine": "running\n",
+@@ -277,7 +291,8 @@
+             r.THERMAL_ZONES: "msm_therm\t32\n",
+             "cat /sys/module/lpm_levels/parameters/sleep_disabled": "N\n",
+             "dumpsys battery": "  level: 80\n  temperature: 321\n",
+-            "df -h /data /system /vendor": "/dev/block/dm-0 2G 1G 1G 50% /\n",
++            r.STORAGE: "".join(f"{mount}\n/dev/block/dm-0 2G 1G 1G 50% /\n"
++                               for mount in r.STORAGE_PATHS),
+         }
+         outputs = {}
+ 
+@@ -285,7 +300,7 @@
+             self.assertEqual(serial, "fakeSerial")
+             for prefix, response in responses.items():
+                 if command == prefix or (prefix != "getprop" and command.startswith(prefix)):
+-                    return response
++                    return response if isinstance(response, str) else next(response)
+             self.fail("Unexpected adb command: " + command)
+ 
+         def save(path, text, **_):
+@@ -299,7 +314,9 @@
+         self.assertEqual(len(result), 24)
+         self.assertEqual({item["status"] for item in result}, {"PASS"})
+         self.assertEqual(len(outputs), 26)
+-        self.assertIn("avc: denied", outputs["selinux.txt"])
++        self.assertIn("u:r:a:s0 u:object_r:b:s0 file", outputs["selinux.txt"])
++        self.assertEqual(next(row["value"]["totalFrames"] for row in result
++                              if row["name"] == "composition"), 20)
+         persisted = "\n".join(outputs.values())
+         for secret in ("fakeSerial", "private@example.invalid", "whole logcat",
+                        "definitely not for raw logcat", "00:11:22:33:44:55", "secret"):
+@@ -323,7 +340,7 @@
+         self.assertIsNone(r.camera_count("Number of normal camera devices: 2"))
+         self.assertEqual(r.camera_package("    versionCode=9652 minSdk=21 targetSdk=33",
+                                          "package:/system/app/AparatLumia/AparatLumia.apk\n"),
+-                         {"versionCode": 9652, "apk": "/system/app/AparatLumia/AparatLumia.apk"})
++                         {"versionCode": 9652, "apk": "/system/app"})
+ 
+     def test_baseline_and_ab(self):
+         expected = r.CAMERA_18_1
+@@ -362,3 +379,178 @@
+             row = host.run("camera_ab")
+             self.assertEqual(row["status"], "FAIL")
+             self.assertEqual(row["value"]["aktywne"], switches)
++
++
++class ReviewRegressions(unittest.TestCase):
++    def test_boot_probe_timeout_can_recover(self):
++        host = r.Host("fakeSerial")
++        with patch.object(r, "adb", side_effect=[
++            subprocess.TimeoutExpired("adb", 1), "1", "uid=0(root)",
++            "1700000050.500000000\n50.25 90.00", "1000000000",
++        ]), patch.object(r.time, "sleep"):
++            self.assertTrue(host.wait_for_boot(180))
++            self.assertEqual(host.run("boot_time")["status"], "PASS")
++        self.assertEqual(host.boot_epoch, 1700000000.25)
++
++    def test_boot_timeout_or_remote_error_returns_one_with_rows(self):
++        for error in (subprocess.TimeoutExpired("adb", 1), r.AdbError("błąd odczytu")):
++            with self.subTest(error=type(error)), patch.object(r, "adb", side_effect=error), \
++                    patch.object(r.time, "sleep"), \
++                    patch.object(r.time, "monotonic", side_effect=[0, 0, 1, 1]):
++                rows, code, _ = r.collect(r.Host("fakeSerial"), 1, 0)
++                self.assertEqual(code, 1)
++                self.assertEqual({row["name"] for row in rows if row["status"] == "FAIL"},
++                                 {"boot_time"})
++
++    def test_boot_rejects_malformed_clock_and_id_timeout_is_a_failure(self):
++        for replies in (
++            ["uid=0(root)", "broken clock\n10.00 11.00", "10"],
++            [subprocess.TimeoutExpired("adb", 30), "1700000000.0\n10.00 11.00", "10"],
++        ):
++            with self.subTest(replies=replies), patch.object(r, "adb", side_effect=replies):
++                self.assertEqual(r.Host("fakeSerial").run("boot_time")["status"], "FAIL")
++
++    def test_transport_and_shell_failures_differ(self):
++        for message, cls in (
++            ("error: device offline", r.DeviceUnavailable),
++            ("adb: error: failed to get feature set: device offline", r.DeviceUnavailable),
++            ("error: invalid shell option", r.AdbError),
++        ):
++            with self.subTest(message=message), patch.object(
++                    r.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", message)):
++                with self.assertRaises(cls) as failure:
++                    r.adb("fakeSerial", "id")
++                self.assertIs(type(failure.exception), cls)
++        with patch.object(r.subprocess, "run", return_value=subprocess.CompletedProcess(
++                [], 0, "*** SERVICE 'nfc' DUMP TIMEOUT (10000ms) EXPIRED ***", "")):
++            with self.assertRaises(r.AdbError):
++                r.adb("fakeSerial", "dumpsys nfc")
++
++    def test_invalid_baseline_fails_before_device_access(self):
++        row = {"name": "ril", "status": "PASS"}
++        for rows in ([row, row], [], [{"name": "ril", "status": "PSS"}]):
++            with self.subTest(rows=rows), patch.object(r.Path, "read_text", return_value=json.dumps(
++                    {"checks": rows})), patch.object(r, "adb") as adb, patch.object(r.sys, "stderr"):
++                code = r.main(["--serial", "fakeSerial", "--out", "unused", "--baseline", "base.json"])
++                self.assertEqual(code, 2)
++                adb.assert_not_called()
++
++    def test_avc_baseline_coverage_and_invalid_group_data(self):
++        first = "u:r:a:s0 u:object_r:b:s0 file"
++        second = "u:r:c:s0 u:object_r:d:s0 file"
++        base = {"checks": [{"name": "selinux", "status": "PASS", "value": {
++            "groups": {}, "by_source": {"logcat": {}, "dmesg": None},
++        }}]}
++        old = r.index_baseline(base)["selinux"]
++        self.assertEqual(r.new_avc_groups({"dmesg": {first: 1}, "logcat": {second: 1}}, old), [second])
++        self.assertIsNone(r.new_avc_groups({"dmesg": {first: 1}, "logcat": None}, old))
++        base["checks"][0]["value"]["groups"] = {"private data": 1}
++        self.assertIsNone(r.new_avc_groups({"logcat": {second: 1}}, r.index_baseline(base)["selinux"]))
++
++    def test_missing_avc_source_in_current_capture_does_not_pass(self):
++        old = {"selinux": {"status": "PASS", "value": {
++            "groups": {}, "by_source": {"dmesg": {}, "logcat": {}},
++        }}}
++        host = r.Host("fakeSerial", old)
++        host.boot_epoch = 1700000000
++        host.current_logs = []
++        with patch.object(r, "adb", return_value="Permissive"):
++            self.assertEqual(host.run("selinux")["status"], "SKIP")
++
++    def test_read_only_storage_requires_all_three_paths(self):
++        with patch.object(r, "adb", return_value="/vendor\n/sda 1G 1G 0 100% /vendor\n"):
++            self.assertEqual(r.Host("fakeSerial").run("storage")["status"], "FAIL")
++
++    def test_pcc_cpuacct_and_empty_reduce_bright_colors(self):
++        self.assertIsNone(r.parse_matrix("ERROR 1 0 0 0 1 0 0 0 1"))
++        self.assertIsNone(r.parse_matrix("1 0 0 0 1 0 0 0 1e-2"))
++        self.assertFalse(r.has_cpuacct("none /acct tmpfs rw,cpuacct 0 0"))
++        self.assertEqual(r.parse_colour("Reduce bright colors:\nOther control:\n"), (None, None))
++
++    def test_wifi_quoted_and_unescaped_ssid_and_duplicate_ra(self):
++        text = ('other section RSSI: -7\n'
++                'mWifiInfo SSID: "a"b, BSSID: bogus, RSSI: -13", BSSID: <none>, '
++                'RSSI: -50, Link speed: 54Mbps, Frequency: 2462MHz')
++        self.assertEqual(r.wifi_metrics(text),
++                         {"rssi_dbm": -50, "link_mbps": 54, "frequency_mhz": 2462})
++        self.assertIsNone(r.ra_filter("gRAFilterEnable=1.5"))
++        self.assertIsNone(r.ra_filter("gRAFilterEnable=1\ngRAFilterEnable=0"))
++
++    def test_empty_check_data_can_never_supply_pass(self):
++        host = r.Host("fakeSerial")
++        host.boot_epoch = 1700000000
++        with patch.object(r, "adb", return_value=""):
++            for name in ("crash_loops", "nfc", "bluetooth", "thermal", "storage", "camera_ab"):
++                self.assertNotEqual(host.run(name)["status"], "PASS", name)
++
++    def test_clear_key_requires_running_service_and_unknown_baseband_fails(self):
++        host = r.Host("fakeSerial")
++        with patch.object(r, "adb", side_effect=["\n".join(r.DRM_EXPECTED), "stopped", ""]):
++            self.assertEqual(host.run("drm")["status"], "FAIL")
++        with patch.object(r, "adb", side_effect=["unknown", "running", "READY"]):
++            self.assertEqual(host.run("ril")["status"], "FAIL")
++
++    def test_bluetooth_ignores_package_mentioned_inside_unrelated_crash(self):
++        log = ("1700000000.200 45 45 F DEBUG: Cmdline: com.android.notbluetooth\n"
++               "1700000000.201 45 45 F DEBUG: Abort message: 'Check failed: com.android.bluetooth'\n"
++               "1700000000.202 46 46 I Other: com.android.bluetooth Check failed")
++        self.assertEqual(r.bluetooth_crashes(r.log_entries(log, 1700000000)), [])
++        self.assertEqual(r.bluetooth_state("enabled: false\nstate: BLE_ON"), "BLE_ON")
++        self.assertEqual(r.nfc_states("mState=on\nmState=ON\nmState=9\nmState=turning off"),
++                         ["ON", "TURNING_OFF"])
++
++    def test_camera_does_not_use_hidden_system_package_and_masks_path(self):
++        paths = "package:/data/app/~~private/device-serial/base.apk"
++        dump = "Hidden system packages:\n  versionCode=9652 minSdk=21\n"
++        self.assertEqual(r.camera_package(dump, paths), {"versionCode": None, "apk": "/data/app"})
++        self.assertEqual(r.camera_package("  versionCode=9652.8\n", paths)["versionCode"], None)
++
++    def test_report_outputs_do_not_echo_opaque_device_or_baseline_data(self):
++        opaque = ["House Upstairs", "DeviceOtherSerial", "52.12,21.34", "AA11BB22CC33",
++                  "123456789012345", "12345678901234", "user@example.invalid", "192.0.2.1",
++                  "fe80::a", "501 22 33 44", "00:11:22:33:44:55"]
++        baseline = r.index_baseline({"checks": [{"name": "camera_ab", "status": "PASS",
++                                                  "value": opaque}]})
++        secret_output = "\n".join(f"[{key}]: [{secret}]" for key, secret in zip(r.CAMERA_AB, opaque))
++        host = r.Host("fakeSerial")
++        with patch.object(r, "adb", side_effect=[
++            secret_output, "mWifiInfo SSID: \"House Upstairs\", BSSID: <none>, RSSI: -60",
++            "gRAFilterEnable=1", " versionCode=9652 minSdk=21",
++            "package:/data/app/~~DeviceOtherSerial/AA11BB22CC33/base.apk",
++            "/data\nDeviceOtherSerial 2G 1G 1G 50% /House-Upstairs",
++        ]):
++            rows = r.compare_baseline([host.run(name) for name in
++                                       ("camera_ab", "wifi", "camera_package", "storage")], baseline)
++        files = {}
++
++        def save(path, text, **kwargs):
++            files[path.name] = text
++
++        with patch.object(r.Path, "mkdir"), patch.object(r.Path, "write_text", save):
++            r.write_reports(r.Path("unused"), rows, True)
++        self.assertEqual(len(files), 6)
++        for marker in opaque:
++            self.assertNotIn(marker, "\n".join(files.values()))
++        self.assertIn("REGRESJA", files["result.md"])
++
++    def test_tombstones_fail_on_unavailable_directory_or_malformed_list(self):
++        with tempfile.TemporaryDirectory() as directory:
++            folder = r.Path(directory) / "tombstones"
++            command = r.TOMBSTONES.replace("/data/tombstones", str(folder))
++            self.assertNotEqual(subprocess.run(["sh", "-c", command], capture_output=True).returncode, 0)
++            folder.mkdir()
++            empty = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True)
++            self.assertEqual(r.parse_tombstones(empty.stdout, 1700000000), ({}, 0))
++        with self.assertRaises(r.AdbError):
++            r.parse_tombstones("unrecognized report", 1700000000)
++
++    def test_acct_counts_only_numeric_uid_directories(self):
++        with tempfile.TemporaryDirectory() as directory:
++            folder = r.Path(directory)
++            (folder / "uid_1000").mkdir()
++            (folder / "uid_media").mkdir()
++            (folder / "uid_").mkdir()
++            (folder / "uid_2000").touch()
++            count = subprocess.check_output(["sh", "-c", r.ACCT_DIRS.replace("/acct", str(folder))],
++                                            text=True)
++            self.assertEqual(count, "1\n")
+--- a/android-19-port/regress/README.md
++++ b/android-19-port/regress/README.md
+@@ -1,23 +1,28 @@
+ # Kontrola Lumia 950 po flashowaniu
+ 
+-Uruchom na Linuksie z Pythonem 3.8+ i ADB. Podaj numer wybranego telefonu.
++Skrypt wymaga Linuksa, Pythona 3.8 lub nowszego i ADB. Podaj numer wybranego telefonu.
+ 
+ ```sh
+ python3 talkman_regress.py --serial NUMER_ADB --out ./wynik --wait-boot 180 --soak 30
+ python3 talkman_regress.py --serial NUMER_ADB --out ./nowy --baseline ./wynik/result.json
+ ```
+ 
+-Skrypt zapisuje `result.json`, polską tabelę w `result.md` i oczyszczone
+-odczyty w `raw/`. W raporcie z bazą zmiany `PASS → WARN` i `PASS → FAIL`
+-są oznaczone jako regresje. Kod `0` oznacza brak `FAIL`, `1` oznacza
+-co najmniej jedną kontrolę `FAIL`, a `2` oznacza problem z ADB, argumentami
+-lub plikami raportu.
+-
+-Synchronizuj zegary hosta i telefonu. Początek rozruchu jest szacowany
+-na podstawie czasu hosta i `/proc/uptime`. Bez uid 0 pomijane są tombstones,
+-harmonogram SurfaceFlingera i odczyt `dmesg`. Kontrola tombstones liczy pliki
+-tekstowe, ponieważ towarzyszące im pliki .pb opisują te same awarie.
+-Próba kompozycji włącza liczniki TimeStats na 10 s, po czym je wyłącza.
+-Brak klatek w próbie daje `WARN`.
++Skrypt zapisuje `result.json`, polską tabelę w `result.md` oraz wybrane
++pola diagnostyczne w `raw/`. Przy porównaniu z bazą oznacza zmiany
++`PASS → WARN`, `PASS → FAIL` i `WARN → FAIL` jako regresje.
++`SKIP` oznacza pominięcie kontroli lub brak porównywalnego pomiaru.
++Kod 0 oznacza brak `FAIL`, 1 oznacza co najmniej jeden `FAIL`, a 2 oznacza
++problem z dostępem przez ADB, argumentami lub plikami raportu.
+ 
+-Testy na próbkach uruchom poleceniem `python3 -m unittest discover -s tests`.
++Początek rozruchu jest szacowany według zegara telefonu i `/proc/uptime`.
++Skok zegara telefonu po starcie może wpłynąć na kwalifikację wpisów
++logcat i plików tombstones z tego okresu. Bez uid 0 skrypt pomija
++tombstones, harmonogram SurfaceFlingera oraz źródło AVC `dmesg`. Kontrola
++tombstones liczy pliki tekstowe. Towarzyszące im pliki `.pb` opisują
++te same awarie.
++
++Próba kompozycji oblicza różnicę między dwoma odczytami TimeStats
++oddzielonymi 10 s. Dostępność liczników zależy od SurfaceFlingera.
++Brak dostępnych liczników daje `SKIP`, a brak klatek w próbie daje `WARN`.
++
++Testy offline uruchom poleceniem `python3 -B -m unittest discover -s tests`.

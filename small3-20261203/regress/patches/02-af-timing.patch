@@ -1,0 +1,122 @@
+--- a/windows-ref-tools/af_timing.py
++++ b/windows-ref-tools/af_timing.py
+@@ -30,6 +30,8 @@
+     terminal_frame: int | None = None
+     duration_ms: int | None = None
+     same_frame: bool | None = None
++    status: str = "truncated"
++    abort_reason: str | None = None
+ 
+ 
+ def elapsed_ms(start, end):
+@@ -53,9 +55,14 @@
+         stream = (pid, tid)
+         fields = dict(re.findall(r'(\w+)=([^\s]+)', payload))
+         try:
++            if event in ('RESTORE_NATIVE', 'ORIGINAL_AF_BEGIN'):
++                previous = active.pop(stream, None)
++                if previous is not None:
++                    previous.status = 'aborted'
++                    previous.abort_reason = event
+             if event == 'RESTORE_NATIVE':
+-                active.pop(stream, None)
+-            elif event == 'ORIGINAL_AF_BEGIN':
++                continue
++            if event == 'ORIGINAL_AF_BEGIN':
+                 scan = Scan(stamp, fields['mode'], int(fields['generation']),
+                             int(fields['frame']), int(fields['physical']))
+                 active[stream] = scan
+@@ -65,6 +72,7 @@
+                 frame = int(fields['frame'])
+                 dac = int(fields['physical'])
+                 if event == 'ORIGINAL_LENS_ACK':
++                    # ACK carries no generation. The active stream identifies the scan.
+                     scan.moves += 1
+                     scan.last_move_frame = frame
+                     scan.final_dac = dac
+@@ -76,21 +84,22 @@
+                     scan.terminal_frame = frame
+                     scan.duration_ms = duration
+                     scan.same_frame = frame == scan.last_move_frame if scan.moves else None
++                    scan.status = 'completed'
+                     del active[stream]
+         except (KeyError, ValueError):
+-            # A truncated or malformed log line supplies no event.
++            # Incomplete payloads cannot contribute measurements.
+             continue
+     return scans
+ 
+ 
+ def table(scans):
+-    rows = ['Start                 Tryb        ACK   DAC  Stan    ms  Ta sama klatka']
++    rows = ['Start                 Tryb        ACK   DAC  Stan    ms  Ta sama klatka  Wynik']
+     for scan in scans:
+         state = scan.final_state if scan.final_state is not None else '—'
+         duration = scan.duration_ms if scan.duration_ms is not None else '—'
+         same = {True: 'tak', False: 'nie', None: '—'}[scan.same_frame]
+         rows.append(f'{scan.start:21} {scan.mode:10} {scan.moves:4} {scan.final_dac:5}'
+-                    f' {state:>5} {duration:>5}  {same}')
++                    f' {state:>5} {duration:>5}  {same:14}  {scan.status}')
+     return '\n'.join(rows)
+ 
+ 
+--- a/windows-ref-tools/tests/test_af_timing.py
++++ b/windows-ref-tools/tests/test_af_timing.py
+@@ -1,9 +1,10 @@
+ import sys
+ import unittest
++from dataclasses import asdict
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from af_timing import elapsed_ms, parse_scans
++from af_timing import elapsed_ms, parse_scans, table
+ 
+ 
+ # Wybrane wpisy z flash-exp/logcat.txt, w kolejności z pliku.
+@@ -25,6 +26,8 @@
+         self.assertEqual((first.moves, first.final_dac, first.final_state, first.duration_ms),
+                          (2, 1265, 4, 3482))
+         self.assertTrue(first.same_frame)
++        self.assertEqual(first.status, 'completed')
++        self.assertIsNone(first.abort_reason)
+         self.assertEqual((second.moves, second.final_dac, second.final_state, second.duration_ms),
+                          (1, 1371, 5, 3776))
+         self.assertFalse(second.same_frame)
+@@ -33,6 +36,8 @@
+         first, = parse_scans(EXCERPT.splitlines()[:3])
+         self.assertEqual(first.moves, 1)
+         self.assertEqual(first.final_dac, 860)
++        self.assertEqual(asdict(first)['status'], 'truncated')
++        self.assertIn('truncated', table([first]))
+         self.assertIsNone(first.final_state)
+         self.assertIsNone(first.duration_ms)
+         self.assertIsNone(first.same_frame)
+@@ -47,3 +52,27 @@
+ 
+     def test_year_rollover(self):
+         self.assertEqual(elapsed_ms('12-31 23:59:59.999', '01-01 00:00:00.002'), 3)
++
++    def test_restore_aborts_only_its_stream_and_ignores_later_ack(self):
++        lines = EXCERPT.splitlines()
++        restore = lines[2].split("ORIGINAL_AF_STATE")[0] + "RESTORE_NATIVE"
++        other = lines[0].replace("20818", "20819")
++        first, second = parse_scans([lines[0], other, lines[1], restore, lines[3], lines[4]])
++        self.assertEqual((first.status, first.abort_reason, first.moves, first.final_state),
++                         ('aborted', 'RESTORE_NATIVE', 1, None))
++        self.assertEqual(second.status, 'truncated')
++        self.assertIn('aborted', table([first]))
++
++    def test_new_begin_aborts_old_scan_ack_has_no_generation(self):
++        lines = EXCERPT.splitlines()
++        first, second = parse_scans([lines[0], lines[6], lines[4], lines[7], lines[8]])
++        self.assertEqual((first.status, first.abort_reason, first.moves),
++                         ('aborted', 'ORIGINAL_AF_BEGIN', 0))
++        self.assertEqual((second.generation, second.status, second.moves, second.final_state),
++                         (103, 'completed', 1, 5))
++
++    def test_begin_with_incomplete_payload_stops_the_previous_scan(self):
++        lines = EXCERPT.splitlines()
++        malformed = lines[6].split("mode=")[0]
++        first, = parse_scans([lines[0], malformed, lines[1], lines[4]])
++        self.assertEqual((first.status, first.moves, first.final_state), ('aborted', 0, None))

@@ -1,0 +1,251 @@
+--- a/android-19-port/regress/talkman_regress.py
++++ b/android-19-port/regress/talkman_regress.py
+@@ -372,6 +372,73 @@
+     return "\n".join(table) + "\n"
+ 
+ 
++CAMERA_PACKAGE = "org.lineageos.lumiacamera"
++CAMERA_VERSION = 9652
++CAMERA_SERVICES = (
++    "talkman-icarosd", "talkman-stock-awb-rear", "talkman-stock-awb-front",
++    "talkman-stock-af", "talkman-stock-lsc", "talkman-stock-front-lsc",
++)
++CAMERA_PROP_PREFIX = "persist.camera.talkman."
++# PersistentProperties protobuf from rom-current-20261124/phone-20261120.
++# Empty stored values and an absent live property both read as empty via getprop.
++CAMERA_18_1 = {
++    "persist.camera.talkman.ackdiag": "",
++    "persist.camera.talkman.aecdiag": "0",
++    "persist.camera.talkman.aecprobe": "0",
++    "persist.camera.talkman.afdiag": "0",
++    "persist.camera.talkman.afrgbcap": "",
++    "persist.camera.talkman.arcawb": "0",
++    "persist.camera.talkman.arcdump": "0",
++    "persist.camera.talkman.bracketing": "1",
++    "persist.camera.talkman.flash": "",
++    "persist.camera.talkman.framediag": "0",
++    "persist.camera.talkman.fullraw": "1",
++    "persist.camera.talkman.fullwbcap": "",
++    "persist.camera.talkman.gammacap": "0",
++    "persist.camera.talkman.gammadiag": "0",
++    "persist.camera.talkman.ispackdiag": "0",
++    "persist.camera.talkman.ispgaincap": "0",
++    "persist.camera.talkman.longexp": "1",
++    "persist.camera.talkman.lscdiag": "0",
++    "persist.camera.talkman.nativehal1": "1",
++    "persist.camera.talkman.ownercolor": "1",
++    "persist.camera.talkman.wincolor": "1",
++    "persist.camera.talkman.windiag": "0",
++    "persist.camera.talkman.windowsae": "2",
++    "persist.camera.talkman.windowsaf": "1",
++    "persist.camera.talkman.windowsarc": "1",
++    "persist.camera.talkman.windowsawb": "1",
++    "persist.camera.talkman.windowscaf": "",
++    "persist.camera.talkman.windowsdng": "1",
++    "persist.camera.talkman.windowsgeometry": "1",
++    "persist.camera.talkman.winfrontlsc": "1",
++    "persist.camera.talkman.wingamma": "1",
++    "persist.camera.talkman.winlinear": "1",
++    "persist.camera.talkman.winlsc": "1",
++}
++
++CAMERA_AB = (
++    *(CAMERA_PROP_PREFIX + name for name in ("afhpf", "afframe", "detail", "wingammabase", "winltm")),
++    *("persist.debug.lumia." + name for name in ("af_wait", "flash_guard", "arc_window", "arc_zoom")),
++    "debug.stagefright.talkmanavc",
++)
++
++
++def parse_properties(text):
++    return dict(re.findall(r"^\[([\w.-]+)\]:[ \t]*\[(.*)\]$", text, re.M))
++
++
++def camera_count(text):
++    count = match_value(r"^[ \t]*Number of camera devices:[ \t]*(\d+)[ \t]*$", text, re.M)
++    return int(count) if count is not None else None
++
++
++def camera_package(dump, paths):
++    version = match_value(r"^[ \t]*versionCode=(\d+)\b", dump, re.M)
++    apk = match_value(r"^package:(/[^\r\n]+\.apk)$", paths, re.M)
++    return {"versionCode": int(version) if version is not None else None, "apk": apk}
++
++
+ CHECKS = {
+     "build": "informacja",
+     "boot_time": "sys.boot_completed=1 oraz odczyt uptime",
+@@ -392,6 +459,11 @@
+     "cpuidle_power": "sleep_disabled=N",
+     "reduce_bright_colors": "funkcja dostępna",
+     "storage": "informacja",
++    "camera_count": "2 urządzenia w CameraService",
++    "camera_package": f"Aparat Lumia {CAMERA_VERSION} i ścieżka APK",
++    "camera_services": "usługi ARC, AWB, AF i LSC w stanie running",
++    "camera_props": "wartości właściwości aparatu zgodne z migawką 18.1",
++    "camera_ab": "przełączniki v16 wyłączone lub dozwolone przez --expect-ab",
+ }
+ 
+ 
+@@ -468,9 +540,10 @@
+ 
+ 
+ class Host:
+-    def __init__(self, serial, previous=None):
++    def __init__(self, serial, previous=None, expect_ab=False):
+         self.serial = serial
+         self.previous = previous or {}
++        self.expect_ab = expect_ab
+         self.raw = defaultdict(list)
+         self.root = False
+         self.boot_epoch = None
+@@ -757,6 +830,44 @@
+         return "PASS" if rows else "FAIL", rows, "Wykorzystanie miejsca według df -h"
+ 
+ 
++    @cached_property
++    def camera_properties(self):
++        # Keep only the explicitly selected properties in reports.
++        return parse_properties(self.read("camera_props", "getprop", save=False))
++
++    def camera_count(self):
++        count = camera_count(self.read("camera_count", "dumpsys media.camera", save=False))
++        return "PASS" if count == 2 else "FAIL", count, "Liczba urządzeń według CameraService"
++
++    def camera_package(self):
++        name = "camera_package"
++        dump = self.read(name, "dumpsys package " + CAMERA_PACKAGE, save=False)
++        paths = self.read(name, "pm path " + CAMERA_PACKAGE, save=False)
++        package = camera_package(dump, paths)
++        ok = package["versionCode"] == CAMERA_VERSION and package["apk"] is not None
++        return "PASS" if ok else "FAIL", package, "Aktywny pakiet Aparatu Lumia"
++
++    def camera_services(self):
++        states = {name: self.camera_properties.get("init.svc." + name) for name in CAMERA_SERVICES}
++        ok = all(state == "running" for state in states.values())
++        return "PASS" if ok else "FAIL", states, "Stany usług init aparatu"
++
++    def camera_props(self):
++        actual = {key: self.camera_properties.get(key, "") for key in CAMERA_18_1}
++        differences = {key: {"oczekiwano": expected, "odczytano": actual[key]}
++                       for key, expected in CAMERA_18_1.items() if actual[key] != expected}
++        return ("FAIL" if differences else "PASS",
++                {"wartości": actual, "różnice": differences}, "Porównanie z trwałymi właściwościami 18.1")
++
++    def camera_ab(self):
++        switches = {key: self.camera_properties.get(key, "") for key in CAMERA_AB}
++        active = {key: value for key, value in switches.items()
++                  if value.strip().lower() not in ("", "0", "false", "off", "no", "n")}
++        return ("FAIL" if active and not self.expect_ab else "PASS",
++                {"wartości": switches, "aktywne": active, "expect_ab": self.expect_ab},
++                "Stan przełączników A/B v16")
++
++
+ def collect(host, wait_boot, soak):
+     rows = {}
+     code = 0
+@@ -808,6 +919,7 @@
+     parser.add_argument("--wait-boot", type=int, default=180, help="limit czekania na start w sekundach (180)")
+     parser.add_argument("--soak", type=int, default=0, help="dodatkowe czekanie po starcie w sekundach (0)")
+     parser.add_argument("--baseline", type=Path, help="wcześniejszy plik result.json")
++    parser.add_argument("--expect-ab", action="store_true", help="dopuść aktywne przełączniki aparatu A/B v16")
+     args = parser.parse_args(argv)
+     if not args.serial.strip() or args.wait_boot <= 0 or args.soak < 0:
+         parser.error("invalid arguments")
+@@ -817,7 +929,7 @@
+     except (OSError, ValueError):
+         print("Nie można odczytać poprawnego raportu bazowego.", file=sys.stderr)
+         return 2
+-    host = Host(args.serial, previous)
++    host = Host(args.serial, previous, expect_ab=args.expect_ab)
+     rows, code, message = collect(host, args.wait_boot, args.soak)
+     if message:
+         print(message, file=sys.stderr)
+--- a/android-19-port/regress/tests/test_parsers.py
++++ b/android-19-port/regress/tests/test_parsers.py
+@@ -235,6 +235,13 @@
+             "getprop ro.build.date": "Mon Nov 2 14:00:00 UTC 2026\n",
+             "getprop ro.lineage.version": "19.1-TEST\n",
+             r.TOMBSTONES: "",
++            "getprop": "\n".join(f"[{key}]: [{value}]" for key, value in {
++                **r.CAMERA_18_1, **{"init.svc." + name: "running" for name in r.CAMERA_SERVICES},
++                "private": "private@example.invalid",
++            }.items()),
++            "dumpsys media.camera": "Number of camera devices: 2\n",
++            "dumpsys package " + r.CAMERA_PACKAGE: "    versionCode=9652 minSdk=21",
++            "pm path " + r.CAMERA_PACKAGE: "package:/system/app/AparatLumia/AparatLumia.apk\n",
+             "getprop | grep": "[init.svc.vendor.cnd]: [stopped]\n",
+             "getenforce": "Permissive\n",
+             "dmesg": "",
+@@ -277,7 +284,7 @@
+         def fake_adb(serial, command, timeout=30):
+             self.assertEqual(serial, "fakeSerial")
+             for prefix, response in responses.items():
+-                if command.startswith(prefix):
++                if command == prefix or (prefix != "getprop" and command.startswith(prefix)):
+                     return response
+             self.fail("Unexpected adb command: " + command)
+ 
+@@ -289,9 +296,9 @@
+                 patch.object(r.Path, "mkdir"), patch.object(r.Path, "write_text", save):
+             self.assertEqual(r.main(["--serial", "fakeSerial", "--out", "unused"]), 0)
+         result = json.loads(outputs["result.json"])["checks"]
+-        self.assertEqual(len(result), 19)
++        self.assertEqual(len(result), 24)
+         self.assertEqual({item["status"] for item in result}, {"PASS"})
+-        self.assertEqual(len(outputs), 21)
++        self.assertEqual(len(outputs), 26)
+         self.assertIn("avc: denied", outputs["selinux.txt"])
+         persisted = "\n".join(outputs.values())
+         for secret in ("fakeSerial", "private@example.invalid", "whole logcat",
+@@ -307,3 +314,51 @@
+         self.assertEqual(code, 2)
+         self.assertEqual({row["status"] for row in rows}, {"SKIP"})
+         self.assertIn("telefonu", message)
++
++
++class CameraChecks(unittest.TestCase):
++    def test_camera_count_and_package_parsers(self):
++        self.assertEqual(r.camera_count("  Number of camera devices: 2\n"
++                                        "Number of normal camera devices: 2"), 2)
++        self.assertIsNone(r.camera_count("Number of normal camera devices: 2"))
++        self.assertEqual(r.camera_package("    versionCode=9652 minSdk=21 targetSdk=33",
++                                         "package:/system/app/AparatLumia/AparatLumia.apk\n"),
++                         {"versionCode": 9652, "apk": "/system/app/AparatLumia/AparatLumia.apk"})
++
++    def test_baseline_and_ab(self):
++        expected = r.CAMERA_18_1
++        self.assertEqual(expected["persist.camera.talkman.windowsae"], "2")
++        self.assertEqual(expected["persist.camera.talkman.windowsarc"], "1")
++        props = {**expected, "persist.camera.talkman.afhpf": "1"}
++        dump = "\n".join(f"[{key}]: [{value}]" for key, value in props.items())
++        with patch.object(r, "adb", return_value=dump) as adb:
++            host = r.Host("fakeSerial")
++            self.assertEqual(host.run("camera_props")["status"], "PASS")
++            self.assertEqual(host.run("camera_ab")["status"], "FAIL")
++            self.assertEqual(r.Host("fakeSerial", expect_ab=True).run("camera_ab")["status"], "PASS")
++        self.assertTrue(all(call.args[1] == "getprop" for call in adb.call_args_list))
++        altered = dump.replace("[persist.camera.talkman.windowsarc]: [1]",
++                               "[persist.camera.talkman.windowsarc]: [0]")
++        with patch.object(r, "adb", return_value=altered):
++            self.assertEqual(r.Host("fakeSerial").run("camera_props")["status"], "FAIL")
++
++    def test_services_and_switches_read_from_getprop(self):
++        services = {f"init.svc.{name}": "running" for name in r.CAMERA_SERVICES}
++        switches = dict.fromkeys(r.CAMERA_AB, "0")
++
++        def dump():
++            return "\n".join(f"[{key}]: [{value}]" for key, value in {**services, **switches}.items())
++
++        with patch.object(r, "adb", return_value=dump()) as adb:
++            host = r.Host("fakeSerial")
++            self.assertEqual(host.run("camera_services")["status"], "PASS")
++            self.assertEqual(host.run("camera_ab")["status"], "PASS")
++            adb.assert_called_once_with("fakeSerial", "getprop", 30)
++        services["init.svc.talkman-icarosd"] = "stopped"
++        switches = dict.fromkeys(r.CAMERA_AB, "1")
++        with patch.object(r, "adb", return_value=dump()):
++            host = r.Host("fakeSerial")
++            self.assertEqual(host.run("camera_services")["status"], "FAIL")
++            row = host.run("camera_ab")
++            self.assertEqual(row["status"], "FAIL")
++            self.assertEqual(row["value"]["aktywne"], switches)

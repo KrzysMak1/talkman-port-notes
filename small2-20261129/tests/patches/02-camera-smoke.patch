@@ -1,0 +1,534 @@
+--- a/windows-ref-tools/android_ab_series.py
++++ b/windows-ref-tools/android_ab_series.py
+@@ -16,9 +16,10 @@
+   android_ab_series.py SESSION --series motion  # M0..M10 with the 'Cel ruchu Lumia' app on the 2nd phone (R16)
+   android_ab_series.py SESSION --series final   # photo shots of windows-sesja-koncowa-20261123.md (B, C, D, E, F, I, K)
+                                                 # films (J, V) and sound checks (S) are recorded by hand
++  android_ab_series.py SESSION --series smoke  # szybka kontrola zdjęć i wideo po flashowaniu
+   android_ab_series.py SESSION --dry-run      # print the plan only
+ """
+-import argparse, json, os, subprocess, sys, time, xml.etree.ElementTree as ET
++import argparse, json, os, re, struct, subprocess, sys, time, xml.etree.ElementTree as ET
+ from pathlib import Path
+ 
+ SERIAL = '<SERIAL>'
+@@ -76,6 +77,70 @@
+          + [('R02_S8_front-auto-noflash_try%d' % i, {'lumia_1_rich_capture': 'off', 'note': 'scene S8, FRONT camera'}) for i in (1, 2)])
+ 
+ 
++SMOKE_BASE = {
++    'is_video': False,
++    'lumia_windows_arc': True,
++    'preference_timer': '0',
++    'preference_burst_mode': '1',
++    'preference_image_format': 'preference_image_format_jpeg',
++    'preference_pause_preview': False,
++    'preference_location': False,
++    'preference_require_location': False,
++    'preference_iso': 'auto',
++    'preference_white_balance': 'auto',
++    'preference_exposure': '0',
++    'lumia_0_shutter': '0',
++    'lumia_0_zoom': '1',
++    'lumia_0_focus': 'auto',
++    'lumia_0_focus_light': 'off',
++    'lumia_0_camera_button_hold': 'off',
++    'lumia_0_timer': '0',
++    'lumia_0_location': 'false',
++    'lumia_0_review': 'false',
++    'lumia_0_aspect': '4:3',
++    'lumia_0_resolution': 'full',
++    'lumia_0_format': 'jpeg',
++    'lumia_0_dynamic_flash': 'off',
++    RICH: 'off',
++    F0: 'flash_off',
++}
++SMOKE = [(name, {**SMOKE_BASE, **overrides}) for name, overrides in (
++    ('smoke_rear_jpeg', {}),
++    ('smoke_rear_jpeg_dng', {'lumia_0_format': 'jpeg-dng'}),
++    ('smoke_rear_wide', {'lumia_0_aspect': '16:9'}),
++    ('smoke_rear_hdr', {RICH: 'on'}),
++    ('smoke_rear_flash_off', {F0: 'flash_off'}),
++    ('smoke_rear_flash_auto', {F0: 'flash_auto'}),
++    ('smoke_front_jpeg', {
++        'lumia_1_aspect': '4:3', 'lumia_1_resolution': 'full', 'lumia_1_format': 'jpeg',
++        'lumia_1_rich_capture': 'off', 'lumia_1_camera_button_hold': 'off',
++        'lumia_1_timer': '0',
++        'lumia_1_location': 'false', 'lumia_1_review': 'false',
++        'lumia_1_iso': 'auto', 'lumia_1_ev': '0', 'lumia_1_wb': 'auto', 'lumia_1_zoom': '1',
++        'lumia_1_dynamic_flash': 'off', 'flash_value_1': 'flash_off',
++    }),
++    ('smoke_rear_video', {
++        'is_video': True, 'preference_capture_rate_0': 1.0, 'lumia_0_video_fps': 'default',
++        'preference_video_fps': 'default', 'preference_video_max_duration': '0',
++        'preference_video_max_filesize': '0', 'preference_video_restart': '0',
++        'preference_video_restart_max_filesize': False,
++        'preference_video_output_format': 'preference_video_output_format_default',
++        'preference_video_subtitle': 'preference_video_subtitle_no',
++    }),
++)]
++SMOKE_MARKERS = (
++    'ARC_REQUEST', 'ARC_APPLIED', 'ARC_FALLBACK', 'FNF_APPLIED', 'HDR_APPLIED',
++    'RICH_CAPTURE_DECISION', 'ORIGINAL_AEC_ROUTE', 'ORIGINAL_AF_STATE', 'LUMIA_FLASH_STILL',
++)
++TEST_STORAGE = {
++    'preference_save_location': TEST_DIR,
++    'preference_using_saf': False,
++    # Otherwise LumiaControls.init can overwrite the test path on first launch.
++    'lumia_initialised': True,
++}
++REMOTE_PREFS = '/data/local/tmp/lumia-prefs.xml'
++
++
+ def adb(*a, check=True, timeout=60, capture=True):
+     r = subprocess.run(['adb', '-s', SERIAL] + list(a), capture_output=capture, text=True, timeout=timeout)
+     if check and r.returncode != 0:
+@@ -199,6 +264,8 @@
+         el = elements.get(key)
+         if isinstance(value, bool):
+             tag, value = 'boolean', str(value).lower()
++        elif isinstance(value, float):
++            tag, value = 'float', str(value)
+         else:
+             tag = el.tag if el is not None else 'string'
+         if el is None or el.tag != tag:
+@@ -220,18 +287,207 @@
+ 
+ 
+ def list_test_files():
+-    out = sh('ls %s 2>/dev/null' % PHONE_DIR, check=False)
+-    return set(x.strip() for x in out.split() if x.strip())
++    out = sh(f'test ! -L {PHONE_DIR} && if [ -d {PHONE_DIR} ]; then ls -1 {PHONE_DIR}; fi')
++    return set(out.splitlines())
++
++
++def smoke_camera(name):
++    return int(name == 'smoke_front_jpeg')
++
++
++def smoke_shutter(name):
++    press_shutter()
++    if name == 'smoke_rear_video':
++        time.sleep(5)
++        press_shutter()
++
++
++def media_kind(filename):
++    suffix = Path(filename).suffix.lower()
++    return 'jpg' if suffix == '.jpeg' else suffix.lstrip('.')
++
++
++def smoke_expected(name):
++    if name == 'smoke_rear_video':
++        return {'mp4'}
++    if name == 'smoke_rear_jpeg_dng':
++        return {'jpg', 'dng'}
++    return {'jpg'}
++
++
++def smoke_metadata(path):
++    from wincam_meta import meta
++
++    evidence = {'plik': path.name, 'bajty': path.stat().st_size}
++    if media_kind(path.name) == 'mp4':
++        return evidence
++    evidence.update(rozmiar=None, iso=None, ekspozycja_s=None, lampa=None)
++    try:
++        metadata = meta(path)
++        tags = metadata.get('exif') or metadata.get('tiff') or {}
++        exif = tags.get('Exif', {})
++        size = metadata.get('jpeg_size')
++        if not size:
++            sizes = [(entry.get('ImageWidth'), entry.get('ImageLength'))
++                     for key, entry in tags.items() if key == 'IFD0' or key.startswith('SubIFD')]
++            sizes.append((exif.get('PixelXDimension'), exif.get('PixelYDimension')))
++            size = max(([w, h] for w, h in sizes
++                        if type(w) is int and type(h) is int and w > 0 and h > 0),
++                       key=lambda pair: pair[0] * pair[1], default=None)
++        evidence['rozmiar'] = size
++        for key, tag in (('iso', 'ISO'), ('ekspozycja_s', 'ExposureTime'), ('lampa', 'Flash')):
++            value = exif.get(tag)
++            if isinstance(value, (int, float)):
++                evidence[key] = value
++    except (OSError, ValueError, IndexError, TypeError, struct.error):
++        evidence['błąd_exif'] = 'Błąd odczytu metadanych obrazu'
++    return evidence
++
++
++def smoke_result(name, since, files, issues=()):
++    warnings = list(issues)
++    markers = {marker: [] for marker in SMOKE_MARKERS}
++    crashes = []
++    if since:
++        for buffer in ('crash', 'all'):
++            try:
++                log = adb('logcat', '-d', '-b', buffer, '-v', 'brief', '-T', since)
++            except (RuntimeError, subprocess.TimeoutExpired):
++                warnings.append(f'Błąd odczytu logcat -b {buffer}')
++                continue
++            if buffer == 'crash':
++                crashes = [line for line in log.splitlines()
++                           if line.strip() and not line.startswith('---------')]
++            else:
++                for line in log.splitlines():
++                    for marker in re.findall(r'\b[A-Z][A-Z_]+\b', line):
++                        if marker in markers and (not markers[marker] or markers[marker][-1] != line):
++                            markers[marker].append(line)
++    usable = [file for file in files if file.get('bajty', 1) > 0]
++    if not usable:
++        warnings.append('Brak zapisanego, niepustego pliku')
++    if crashes:
++        warnings.append('Nowe wpisy w buforze awarii')
++    observed = {media_kind(file['plik']) for file in usable}
++    expected = smoke_expected(name)
++    if observed != expected:
++        warnings.append(f'Formaty oczekiwane: {", ".join(sorted(expected))}. '
++                        f'Uzyskane: {", ".join(sorted(observed)) or "brak"}')
++    if any(media_kind(file['plik']) in {'jpg', 'dng'} and
++           any(file.get(key) is None for key in ('rozmiar', 'iso', 'ekspozycja_s', 'lampa'))
++           for file in usable):
++        warnings.append('Niepełne metadane obrazu')
++    if markers['ARC_FALLBACK']:
++        warnings.append('Zarejestrowano ARC_FALLBACK')
++    if name != 'smoke_rear_video' and not any(markers.values()):
++        warnings.append('Brak znaczników aparatu w logcat')
++    if name == 'smoke_rear_hdr' and not markers['HDR_APPLIED']:
++        warnings.append('Brak znacznika HDR_APPLIED')
++    if name == 'smoke_rear_flash_off' and any(
++            isinstance(file.get('lampa'), int) and file['lampa'] & 1 for file in usable):
++        warnings.append('EXIF zgłasza błysk mimo wyłączonej lampy')
++    if name == 'smoke_rear_wide':
++        sizes = [file.get('rozmiar') for file in usable if media_kind(file['plik']) == 'jpg']
++        if not any(size and min(size) > 0 and abs(max(size) / min(size) - 16 / 9) < 0.03 for size in sizes):
++            warnings.append('Brak potwierdzenia proporcji 16:9')
++    return {'ujęcie': name, 'status': 'FAIL' if crashes or not usable else 'WARN' if warnings else 'PASS',
++            'pliki': files, 'znaczniki': markers, 'awarie': crashes, 'uwagi': warnings}
++
++
++def write_smoke_reports(session, rows):
++    directory = Path(session)
++    (directory / 'smoke.json').write_text(
++        json.dumps({'ujęcia': rows}, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
++    lines = ['# Próba aparatu po flashowaniu', '',
++             '| Ujęcie | Wynik | Pliki i metadane | Znaczniki | Uwagi |',
++             '| --- | --- | --- | --- | --- |']
++    for row in rows:
++        files = []
++        for file in row['pliki']:
++            name = file['plik']
++            if media_kind(name) == 'mp4':
++                files.append(name)
++                continue
++            size = '×'.join(map(str, file.get('rozmiar') or [])) or '—'
++            files.append(f"{name} {size}, ISO {file.get('iso')}, "
++                         f"{file.get('ekspozycja_s')} s, lampa {file.get('lampa')}")
++        markers = ', '.join(f'{key} ×{len(value)}' for key, value in row['znaczniki'].items() if value)
++        notes = '<br>'.join(' '.join(note.splitlines()).replace('|', '&#124;') for note in row['uwagi'])
++        lines.append(f"| {row['ujęcie']} | {row['status']} | {'<br>'.join(files) or '—'} | "
++                     f"{markers or '—'} | {notes or '—'} |")
++    (directory / 'smoke.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
++
++
++def install_prefs(path, xml):
++    adb('push', str(path), REMOTE_PREFS)
++    sh(f'cp {REMOTE_PREFS} {PREFS} && '
++       f'chown "$(stat -c %u:%g {os.path.dirname(PREFS)})" {PREFS} && chmod 660 {PREFS}')
++    if sh('cat ' + PREFS) != xml:
++        raise RuntimeError('Weryfikacja preferencji aparatu nie powiodła się')
++
++
++def launch_camera(facing=None):
++    options = '' if facing is None else f' --ei android.intent.extras.CAMERA_FACING {facing}'
++    result = sh(f'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; '
++                f'am start -W{options} -n {PKG}/net.sourceforge.opencamera.MainActivity')
++    if 'Error:' in result or 'Status: timeout' in result:
++        raise RuntimeError(result.strip())
++
++
++def run_smoke_shot(session, name, settle):
++    # Use the device clock and a bounded logcat view. Never clear the buffers.
++    since = None
++    files, issues = [], []
++    try:
++        stamp = sh("date '+%s.%N'").strip()
++        if not re.fullmatch(r'\d+\.\d{9}', stamp):
++            raise RuntimeError('Zegar telefonu nie zwrócił znacznika czasu logcat')
++        since = stamp
++        before = list_test_files()
++        launch_camera(smoke_camera(name))
++        time.sleep(settle)
++        smoke_shutter(name)
++        expected = smoke_expected(name)
++        new = {}
++        for _ in range(45):
++            time.sleep(1)
++            current = {}
++            for fn in sorted(list_test_files() - before):
++                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.+-]*', fn):
++                    continue
++                if media_kind(fn) in {'jpg', 'dng', 'mp4'}:
++                    remote = f'{PHONE_DIR}/{fn}'
++                    size = sh(f'if [ ! -L {remote} ] && [ -f {remote} ]; then stat -c %s {remote}; fi').strip()
++                    if size.isdecimal() and int(size) > 0:
++                        current[fn] = int(size)
++            if current == new and expected <= {media_kind(fn) for fn in current}:
++                break
++            new = current
++        shot_dir = Path(session) / 'raw' / name
++        shot_dir.mkdir(parents=True, exist_ok=True)
++        for fn in sorted(new):
++            dst = shot_dir / fn
++            try:
++                adb('pull', f'{PHONE_DIR}/{fn}', str(dst), timeout=120)
++                evidence = smoke_metadata(dst)
++                if evidence['bajty'] != new[fn]:
++                    issues.append(f'Rozmiar {fn} zmienił się podczas zapisu lub pobierania')
++                files.append(evidence)
++            except (OSError, RuntimeError, subprocess.TimeoutExpired):
++                issues.append(f'Błąd pobierania {fn}')
++    except (RuntimeError, subprocess.TimeoutExpired) as exc:
++        issues.append(f'Błąd wykonania próby ({exc})')
++    return smoke_result(name, since, files, issues)
+ 
+ 
+ def main():
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     ap.add_argument('session')
+-    ap.add_argument('--series', choices=['S1', 'zoom', 'motion', 'final'], default='S1')
++    ap.add_argument('--series', choices=['S1', 'zoom', 'motion', 'final', 'smoke'], default='S1')
+     ap.add_argument('--settle', type=float, default=6.0, help='seconds after app start before the shot')
+     ap.add_argument('--dry-run', action='store_true')
+     a = ap.parse_args()
+-    plan = {'S1': S1, 'zoom': ZOOM, 'motion': MOTION, 'final': FINAL}[a.series]
++    plan = {'S1': S1, 'zoom': ZOOM, 'motion': MOTION, 'final': FINAL, 'smoke': SMOKE}[a.series]
+     if a.dry_run:
+         for name, prefs in plan:
+             print(name, prefs)
+@@ -240,33 +496,43 @@
+     collector = tool_dir / 'wincam_collect.py'
+     if not collector.is_file():
+         collector = tool_dir / '../../../windows-ref-tools/wincam_collect.py'
+-    if not collector.is_file():
++    if a.series != 'smoke' and not collector.is_file():
+         ap.error('wincam_collect.py is required next to this tool')
+     os.makedirs(os.path.join(a.session, 'raw'), exist_ok=True)
+     if adb('get-state').strip() != 'device':
+         sys.exit('phone not in Android (adb device state)')
+     adb('root', check=False)
+     time.sleep(2)
++    sh(f'test ! -L {PHONE_DIR}')
++    sh('am force-stop ' + PKG)
++    sh(f'test ! -e {PREFS}.bak')
+     orig = sh('cat ' + PREFS)
+     if '<map' not in orig:
+         sys.exit('cannot read app preferences')
+     backup = os.path.join(a.session, 'prefs-before-%d.xml' % int(time.time()))
+-    open(backup, 'w').write(orig)
++    with open(backup, 'x', encoding='utf-8') as saved:
++        saved.write(orig)
+     print('preferences backed up to', backup)
+-    base = set_prefs(orig, {'preference_save_location': TEST_DIR})
++    base = set_prefs(orig, TEST_STORAGE)
++    smoke_rows = []
+     log = open(os.path.join(a.session, 'android-series.log'), 'a')
+     try:
+         for name, prefs in plan:
+             if 'note' in prefs:
+                 input('%s: %s, then press Enter ' % (name, prefs['note']))
+             xml = set_prefs(base, prefs)
+-            tmp = os.path.join(a.session, '.prefs.xml')
+-            open(tmp, 'w').write(xml)
++            tmp = Path(a.session) / '.prefs.xml'
++            tmp.write_text(xml, encoding='utf-8')
+             sh('am force-stop ' + PKG)
+-            adb('push', tmp, '/data/local/tmp/lumia-prefs.xml')
+-            sh('cp /data/local/tmp/lumia-prefs.xml %s && chown $(stat -c %%u:%%g %s) %s && chmod 660 %s'
+-               % (PREFS, os.path.dirname(PREFS), PREFS, PREFS))
+-            sh('input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n %s/net.sourceforge.opencamera.MainActivity' % PKG)
++            sh(f'test ! -e {PREFS}.bak')
++            install_prefs(tmp, xml)
++            if a.series == 'smoke':
++                row = run_smoke_shot(a.session, name, a.settle)
++                smoke_rows.append(row)
++                write_smoke_reports(a.session, smoke_rows)
++                print(f"{name} {row['status']}")
++                continue
++            launch_camera()
+             time.sleep(a.settle)
+             if 'zoom' in prefs and prefs['zoom'] > 1.0:
+                 print('  set zoom %.1fx on the phone now (pinch), then press Enter' % prefs['zoom'])
+@@ -291,18 +557,19 @@
+             log.write('%s\t%s\t%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), name, ','.join(sorted(new))))
+             log.flush()
+     finally:
+-        sh('am force-stop ' + PKG, check=False)
+-        open(os.path.join(a.session, '.prefs.xml'), 'w').write(orig)
+-        adb('push', os.path.join(a.session, '.prefs.xml'), '/data/local/tmp/lumia-prefs.xml', check=False)
+-        sh('cp /data/local/tmp/lumia-prefs.xml %s && chown $(stat -c %%u:%%g %s) %s && chmod 660 %s; rm /data/local/tmp/lumia-prefs.xml'
+-           % (PREFS, os.path.dirname(PREFS), PREFS, PREFS), check=False)
+-        restored = sh('cat ' + PREFS, check=False)
+-        print('preferences restored:', restored == orig)
+-        # remove the test folder and its MediaStore rows (photos are already on the computer)
+-        sh('rm -rf %s; content delete --uri content://media/external/images/media --where "relative_path LIKE \'DCIM/%s/%%\'"; '
+-           'content delete --uri content://media/external/video/media --where "relative_path LIKE \'DCIM/%s/%%\'"' % (PHONE_DIR, TEST_DIR, TEST_DIR), check=False)
+-        print('test folder removed; DCIM/LumiaCamera untouched')
++        log.close()
++        try:
++            sh('am force-stop ' + PKG)
++            install_prefs(backup, orig)
++            sh(f'rm -f {PREFS}.bak')
++            print('Przywrócono preferencje aparatu')
++        finally:
++            sh(f'rm -f {REMOTE_PREFS}; test ! -L {PHONE_DIR} && rm -rf {PHONE_DIR} && '
++               f'content delete --uri content://media/external/images/media --where "relative_path LIKE \'DCIM/{TEST_DIR}/%\'"; '
++               f'content delete --uri content://media/external/video/media --where "relative_path LIKE \'DCIM/{TEST_DIR}/%\'"',
++               check=False)
++    return int(any(row['status'] == 'FAIL' for row in smoke_rows))
+ 
+ 
+ if __name__ == '__main__':
+-    main()
++    sys.exit(main())
+--- a/windows-ref-tools/tests/test_android_ab_series.py
++++ b/windows-ref-tools/tests/test_android_ab_series.py
+@@ -1,7 +1,13 @@
++import contextlib
++import io
++import json
++import subprocess
+ import sys
++import tempfile
+ import unittest
+ import xml.etree.ElementTree as ET
+ from pathlib import Path
++from unittest.mock import patch
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from android_ab_series import S1, set_prefs
+@@ -83,3 +89,126 @@
+         self.assertTrue({'note', 'zoom', 'living'}.isdisjoint(result))
+         self.assertEqual(mapped({'lumia_0_flash': 'flash_off'})['flash_value_0'],
+                          ('string', 'flash_off'))
++
++
++class SmokeTest(unittest.TestCase):
++    def test_plan_and_launch_modes(self):
++        import android_ab_series as s
++        self.assertEqual(len(s.SMOKE), 8)
++        for name, prefs in s.SMOKE:
++            with self.subTest(name=name):
++                values = mapped(prefs)
++                self.assertEqual(values['is_video'], ('boolean', str(name.endswith('video')).lower()))
++                self.assertEqual(values['preference_raw'][1],
++                                 'preference_raw_yes' if name.endswith('dng') else 'preference_raw_no')
++        self.assertEqual(s.smoke_camera('smoke_front_jpeg'), 1)
++        self.assertEqual(s.smoke_camera('smoke_rear_video'), 0)
++
++    def test_two_camera_key_presses_in_video_mode(self):
++        import android_ab_series as s
++        with patch.object(s, 'adb') as adb, patch.object(s.time, 'sleep') as sleep:
++            s.smoke_shutter('smoke_rear_video')
++        self.assertEqual(adb.call_count, 2)
++        for call in adb.call_args_list:
++            self.assertEqual(call.args[0], 'shell')
++            self.assertIn('1 766 1', call.args[1])
++        sleep.assert_called_once_with(5)
++
++    def test_capture_evidence_and_classification(self):
++        import android_ab_series as s
++        good = {'plik': 'IMG.jpg', 'rozmiar': [5344, 3008],
++                'iso': 100, 'ekspozycja_s': 0.01, 'lampa': 0}
++        for shot, files, crash, expected in [
++            ('smoke_rear_wide', [good], '', 'PASS'),
++            ('smoke_rear_jpeg_dng', [good], '', 'WARN'),
++            ('smoke_rear_wide', [good], 'F/AndroidRuntime: FATAL EXCEPTION', 'FAIL'),
++            ('smoke_rear_wide', [], '', 'FAIL'),
++        ]:
++            with self.subTest(expected=expected), patch.object(
++                s, 'adb', side_effect=['--------- beginning of crash\n' + crash,
++                                      'I/Test: ARC_APPLIED yes\nI/Test: ignored']
++            ) as adb:
++                row = s.smoke_result(shot, '1700000000.123456789', files)
++                self.assertEqual(row['status'], expected)
++                self.assertEqual(row['znaczniki']['ARC_APPLIED'], ['I/Test: ARC_APPLIED yes'])
++                adb.assert_any_call('logcat', '-d', '-b', 'crash', '-v', 'brief',
++                                    '-T', '1700000000.123456789')
++
++    def test_reads_exif_from_jpeg(self):
++        import android_ab_series as s
++        from PIL import Image
++        exif = Image.Exif()
++        exif[0x8769] = {0x8827: 400, 0x829A: 0.025, 0x9209: 0}
++        with tempfile.TemporaryDirectory() as directory:
++            path = Path(directory) / 'capture.jpg'
++            Image.new('RGB', (160, 90)).save(path, exif=exif)
++            result = s.smoke_metadata(path)
++        self.assertEqual(result['rozmiar'], [160, 90])
++        self.assertEqual(result['iso'], 400)
++        self.assertAlmostEqual(result['ekspozycja_s'], 0.025)
++        self.assertEqual(result['lampa'], 0)
++
++    def test_smoke_cli_restores_preferences_and_scopes_cleanup_even_on_crash(self):
++        import android_ab_series as s
++        installed = XML
++        pushed = []
++        shutters = []
++        cleanup = []
++        output = 'VID_20261130_123456.mp4'
++
++        def fake_adb(command, **kwargs):
++            nonlocal installed
++            self.assertEqual(command[:3], ['adb', '-s', '<SERIAL>'])
++            args = command[3:]
++            result = ''
++            if args == ['get-state']:
++                result = 'device\n'
++            elif args == ['root']:
++                pass
++            elif args[0] == 'push':
++                self.assertEqual(args[2], s.REMOTE_PREFS)
++                pushed.append(Path(args[1]).read_text(encoding='utf-8'))
++            elif args[0] == 'pull':
++                self.assertEqual(args[1], f'/sdcard/DCIM/LumiaCameraTest/{output}')
++                Path(args[2]).write_bytes(b'mocked MP4')
++            elif args[0] == 'logcat':
++                if args[args.index('-b') + 1] == 'crash':
++                    result = '--------- beginning of crash\nF/AndroidRuntime: FATAL EXCEPTION\n'
++            else:
++                self.assertEqual(args[0], 'shell')
++                command = args[1]
++                if command == f'cat {s.PREFS}':
++                    result = installed
++                elif command.startswith(f'cp {s.REMOTE_PREFS} '):
++                    installed = pushed[-1]
++                elif command.startswith('date '):
++                    result = '1700000000.123456789\n'
++                elif 'am start' in command:
++                    self.assertIn('CAMERA_FACING 0', command)
++                    self.assertEqual(mapped({}, installed)['is_video'], ('boolean', 'true'))
++                elif command.startswith('sendevent '):
++                    shutters.append(command)
++                elif 'ls -1 ' in command and shutters:
++                    result = output + '\n'
++                elif 'stat -c %s' in command:
++                    result = '10\n'
++                elif 'rm -rf ' in command:
++                    cleanup.append(command)
++                self.assertNotRegex(command, r'DCIM/LumiaCamera(?:/|[\x27"\s;]|$)')
++            return subprocess.CompletedProcess(args, 0, result, '')
++
++        with tempfile.TemporaryDirectory() as directory, \
++             patch.object(s, 'SMOKE', s.SMOKE[-1:]), \
++             patch.object(s.sys, 'argv', ['android_ab_series.py', directory, '--series', 'smoke']), \
++             patch.object(s.subprocess, 'run', side_effect=fake_adb), \
++             patch.object(s.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
++            self.assertEqual(s.main(), 1)
++            session = Path(directory)
++            row, = json.loads((session / 'smoke.json').read_text(encoding='utf-8'))['ujęcia']
++            self.assertEqual(row['status'], 'FAIL')
++            self.assertEqual(row['pliki'][0]['plik'], output)
++            self.assertIn('FAIL', (session / 'smoke.md').read_text(encoding='utf-8'))
++        self.assertEqual(installed, XML)
++        self.assertEqual(len(shutters), 2)
++        self.assertEqual(len(cleanup), 1)
++        self.assertIn('DCIM/LumiaCameraTest/', cleanup[0])

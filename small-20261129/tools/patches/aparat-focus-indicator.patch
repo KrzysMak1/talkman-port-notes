@@ -1,0 +1,49 @@
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/FocusIndicatorState.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/FocusIndicatorState.java
+@@ -36,6 +36,10 @@
+         return OUTER_START_SIZE + (OUTER_SIZE - OUTER_START_SIZE) * eased;
+     }
+ 
++    static float innerOpacityAt(State state, long showElapsed, long searchElapsed) {
++        return outerOpacityAt(showElapsed) * (state == State.SEARCHING ? searchOpacityAt(searchElapsed) : 1f);
++    }
++
+     public static float searchOpacityAt(long elapsedMs) {
+         if (elapsedMs <= SEARCH_DELAY_MS) {
+             return 1f;
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/FocusIndicatorView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/FocusIndicatorView.java
+@@ -138,12 +138,10 @@
+         setStroke(cx, cy, outerSize, OUTER_STROKE, Color.WHITE, outerAlpha);
+         canvas.drawOval(bounds, paint);
+ 
+-        if (state == State.SEARCHING) {
+-            setStroke(cx, cy, INNER_SIZE, INNER_STROKE, Color.WHITE,
+-                    outerAlpha * searchOpacityAt(now - searchAt));
+-            float radius = (INNER_RADIUS - INNER_STROKE / 2f) * pixelsPerEpx;
+-            canvas.drawRoundRect(bounds, radius, radius, paint);
+-        }
++        // InnerCircle stays visible when focus locks. Only searching pulses its opacity.
++        setStroke(cx, cy, INNER_SIZE, INNER_STROKE, Color.WHITE, innerOpacityAt(state, showElapsed, now - searchAt));
++        float radius = (INNER_RADIUS - INNER_STROKE / 2f) * pixelsPerEpx;
++        canvas.drawRoundRect(bounds, radius, radius, paint);
+ 
+         if (showElapsed < SHOW_SIZE_MS) {
+             postInvalidateOnAnimation();
+--- a/app/src/test/java/net/sourceforge/opencamera/lumiaui/FocusIndicatorStateTest.java
++++ b/app/src/test/java/net/sourceforge/opencamera/lumiaui/FocusIndicatorStateTest.java
+@@ -41,6 +41,14 @@
+     }
+ 
+     @Test
++    public void centreMarkUsesTheShowFadeAndStopsPulsingAfterSearch() {
++        assertEquals(0.5f, innerOpacityAt(State.FOCUSED, 25, 25), 0f);
++        assertEquals(0.1f, innerOpacityAt(State.SEARCHING, 1600, 1600), 0.0001f);
++        assertEquals(1f, innerOpacityAt(State.FOCUSED, 1600, 1600), 0f);
++        assertEquals(1f, innerOpacityAt(State.FAILED, 1600, 1600), 0f);
++    }
++
++    @Test
+     public void timerShrinksLinearlyAndClamps() {
+         assertEquals(359.99f, timerAngleAt(0, 5000), 0f);
+         assertEquals(179.995f, timerAngleAt(2500, 5000), 0.0001f);

@@ -1,0 +1,691 @@
+--- a/windows-ref-tools/android_ab_series.py
++++ b/windows-ref-tools/android_ab_series.py
+@@ -18,7 +18,8 @@
+                                                 # films (J, V) and sound checks (S) are recorded by hand
+   android_ab_series.py SESSION --dry-run      # print the plan only
+ """
+-import argparse, os, re, subprocess, sys, time, xml.etree.ElementTree as ET
++import argparse, json, os, subprocess, sys, time, xml.etree.ElementTree as ET
++from pathlib import Path
+ 
+ SERIAL = '<SERIAL>'
+ PKG = 'org.lineageos.lumiacamera'
+@@ -27,8 +28,10 @@
+ PHONE_DIR = '/sdcard/DCIM/' + TEST_DIR
+ 
+ # (test name, preferences) — names identical to the Windows by-test names
+-S1 = ([('R01_S1_auto16mp_try%d' % i, {}) for i in (1, 2, 3)]
+-      + [('R19_S1_auto8mp-dng_try%d' % i, {'preference_raw': 'preference_raw_yes'}) for i in (1, 2, 3)]
++S1 = ([('R01_S1_auto16mp_try%d' % i, {'lumia_0_aspect': '16:9', 'lumia_0_resolution': 'full', 'lumia_0_format': 'jpeg'})
++       for i in (1, 2, 3)]
++      + [('R19_S1_auto8mp-dng_try%d' % i, {'lumia_0_aspect': '16:9', 'lumia_0_resolution': '8', 'lumia_0_format': 'jpeg-dng'})
++         for i in (1, 2, 3)]
+       + [('R08_S1_iso%d_try%d' % (iso, i), {'preference_iso': str(iso)}) for iso in (100, 400, 1600, 3200) for i in (1, 2)]
+       + [('R09_S1_ev%+d_try1' % ev, {'preference_exposure': str(ev * 6)}) for ev in (-2, -1, 0, 1, 2)]
+       + [('R10_S1_wb-%s_try%d' % (n, i), {'preference_white_balance': v})
+@@ -58,7 +61,7 @@
+          + [('R15_S8_flash-on-1m_try%d' % i, {F0: 'flash_on', 'note': 'scene S8, object at 1 m'}) for i in (1, 2)]
+          + [('R15_S8_flash-on-30cm_try%d' % i, {F0: 'flash_on', 'note': 'object at 30 cm'}) for i in (1, 2)]
+          + [('R15_S8_flash-auto_try%d' % i, {F0: 'flash_auto', 'note': 'scene S8'}) for i in (1, 2)]
+-         + [('R15_S8_dynamic-flash_try%d' % i, {F0: 'flash_on', 'note': 'turn Dynamic Flash ON in Lumia options'}) for i in (1, 2)]
++         + [('R15_S8_dynamic-flash_try%d' % i, {F0: 'flash_on', 'lumia_0_dynamic_flash': 'on', 'note': 'scene S8, Dynamic Flash'}) for i in (1, 2)]
+          + [('R15_S8_flash-white-card_try%d' % i, {F0: 'flash_on', 'note': 'white card 10 cm in front of the lens'}) for i in (1, 2)]
+          + [('R09_S8_flash-ev%+d_try1' % ev, {F0: 'flash_on', 'preference_exposure': str(ev * 6)}) for ev in (-1, 1)]
+          + [('R10_S8_flash-wb-%s_try1' % n, {F0: 'flash_on', 'preference_white_balance': n}) for n in ('incandescent', 'fluorescent')]
+@@ -70,7 +73,7 @@
+             for d in (8, 4) for i in (1, 2, 3)]
+          + [('R05_S1_tripod-1-4s_try1', {'preference_iso': '100', 'note': 'Pro: ISO 100, 1/4 s, on the TRIPOD'})]
+          + [('R02_S8_auto-noflash_try%d' % i, {RICH: 'off', F0: 'flash_off', 'note': 'scene S8'}) for i in (1, 2)]
+-         + [('R02_S8_front-auto-noflash_try%d' % i, {RICH: 'off', 'note': 'scene S8, FRONT camera'}) for i in (1, 2)])
++         + [('R02_S8_front-auto-noflash_try%d' % i, {'lumia_1_rich_capture': 'off', 'note': 'scene S8, FRONT camera'}) for i in (1, 2)])
+ 
+ 
+ def adb(*a, check=True, timeout=60, capture=True):
+@@ -84,34 +87,128 @@
+     return adb('shell', cmd, **k)
+ 
+ 
+-def lumia_catalog(values):
+-    """Aparat 9646+ keeps its own catalog keys (lumia_<cam>_iso/_wb) and copies them over the
+-    native OpenCamera keys at every camera open; set both, or ISO/WB silently revert to auto."""
++# JPEG sizes from the saved talkman picture-size-values, used when the XML has
++# no cached capabilities (e.g. a fresh Camera2 install).
++TALKMAN_JPEG_SIZES = {
++    0: '4992x3744,5344x3008,4160x3120,4320x2432,4160x2340,3840x2160,'
++       '3264x2448,3264x1836,2592x1944,2592x1458,1920x1080,1440x1080,1280x960,1280x720,640x480,352x288,320x240',
++    1: '2592x1944,2592x1458,1920x1080,1440x1080,1280x960,1280x720,640x480,352x288,320x240',
++}
++RAW_FORMATS = {
++    'jpeg': 'preference_raw_no',
++    'jpeg-dng': 'preference_raw_yes',
++    'dng': 'preference_raw_only',
++}
++
++
++def picture_size(camera, aspect, resolution, cached_caps, hdr=False):
++    if aspect not in ('4:3', '16:9'):
++        raise ValueError(f'Unsupported aspect ratio: {aspect}')
++    ratio = 16 / 9 if aspect == '16:9' else 4 / 3
++    cap = float('inf') if resolution == 'full' else int(resolution) * 1_100_000
++    if hdr:
++        cap = min(cap, 18_000_000)  # MyApplicationInterface.getCameraResolutionPref
++    try:
++        sizes = json.loads(cached_caps).get('picture-size-values')
++    except (ValueError, AttributeError):
++        sizes = None
++    if not isinstance(sizes, str) or not sizes:
++        sizes = TALKMAN_JPEG_SIZES[camera]
++    best = None
++    for size in sizes.split(','):
++        try:
++            w, h = map(int, size.split('x'))
++        except ValueError:
++            continue
++        if w > 0 and h > 0 and w * h <= cap and abs(w / h - ratio) < 0.03:
++            if best is None or w * h > best[0] * best[1]:
++                best = (w, h)
++    if best is None:
++        raise ValueError(f'No camera {camera} JPEG size for {aspect} / {resolution}')
++    return f'{best[0]} {best[1]}'
++
++
++def lumia_catalog(values, saved=None):
++    """Mirror WinSettingsActivity, CameraPageOverlay and LumiaControls."""
++    saved = {} if saved is None else saved
+     v = dict(values)
+     if 'preference_iso' in v:
+         iso = v['preference_iso']
+-        v['lumia_0_iso'] = iso if iso == 'auto' else 'ISO' + iso
++        v.setdefault('lumia_0_iso', iso if iso == 'auto' or iso.startswith('ISO') else 'ISO' + iso)
+     if 'preference_white_balance' in v:
+-        v['lumia_0_wb'] = v['preference_white_balance']
++        v.setdefault('lumia_0_wb', v['preference_white_balance'])
++    if 'preference_exposure' in v:
++        v.setdefault('lumia_0_ev', v['preference_exposure'])
++    hdr_cameras = set()
++    for camera in TALKMAN_JPEG_SIZES:
++        prefix = f'lumia_{camera}_'
++        flash = f'flash_value_{camera}'
++        if prefix + 'flash' in v or flash in v:
++            v[flash] = v[prefix + 'flash'] = v.get(prefix + 'flash', v.get(flash))
++        # hdr is an alias for the Windows dashboard control, not a native key.
++        hdr = v.pop(prefix + 'hdr', None)
++        if prefix + 'rich_capture' in v or hdr is not None:
++            rich = v.setdefault(prefix + 'rich_capture', hdr)
++            if rich not in ('off', 'auto', 'on'):
++                raise ValueError(f'Unsupported Rich Capture mode: {rich}')
++            v['preference_photo_mode'] = ('preference_photo_mode_hdr' if rich == 'on'
++                                          else 'preference_photo_mode_std')
++            v['lumia_rich_capture'] = rich != 'off'
++            if rich == 'on':
++                hdr_cameras.add(camera)
++            if rich != 'off':
++                v['lumia_windows_arc'] = True
++                v['preference_camera_api'] = 'preference_camera_api_camera2'
++        if prefix + 'dynamic_flash' in v:
++            v['lumia_dynamic_flash'] = v[prefix + 'dynamic_flash'] != 'off'
++
++    for camera in TALKMAN_JPEG_SIZES:
++        prefix = f'lumia_{camera}_'
++        aspect_key = prefix + 'aspect'
++        resolution_key = prefix + 'resolution'
++        format_key = prefix + 'format'
++        if format_key in v:
++            fmt = v[format_key]
++            v['preference_raw'] = RAW_FORMATS[fmt]
++            arc = v.get('lumia_windows_arc', saved.get('lumia_windows_arc', 'true'))
++            v['preference_camera_api'] = ('preference_camera_api_old' if fmt == 'jpeg' and arc in (False, 'false')
++                                          else 'preference_camera_api_camera2')
++        if camera in hdr_cameras or any(key in v for key in (aspect_key, resolution_key, format_key)):
++            native_key = f'camera_resolution_{camera}'
++            aspect = saved.get(aspect_key)
++            if aspect is None:
++                old_size = saved.get(native_key, '').split()
++                aspect = ('16:9' if len(old_size) == 2 and all(n.isdigit() and int(n) > 0 for n in old_size)
++                          and abs(int(old_size[0]) / int(old_size[1]) - 16 / 9) < 0.03 else '4:3')
++            aspect = v.setdefault(aspect_key, aspect)
++            resolution = v.get(resolution_key, saved.get(resolution_key, 'full'))
++            if native_key not in v:
++                hdr = v.get('preference_photo_mode', saved.get('preference_photo_mode')) == 'preference_photo_mode_hdr'
++                v[native_key] = picture_size(camera, aspect, resolution, saved.get(f'lumia_caps_{camera}', '{}'), hdr)
+     return v
+ 
+ 
+ def set_prefs(xml_text, values):
+-    values = lumia_catalog(values)
+     root = ET.fromstring(xml_text)
+-    for k, v in values.items():
+-        if k in ('zoom', 'living', 'note'):
++    elements = {e.get('name'): e for e in root}
++    saved = {key: (e.text or '') if e.tag == 'string' else e.get('value')
++             for key, e in elements.items()}
++    for key, value in lumia_catalog(values, saved).items():
++        if key in ('zoom', 'living', 'note'):
+             continue
+-        el = None
+-        for e in root:
+-            if e.get('name') == k:
+-                el = e
+-        if el is None:
+-            el = ET.SubElement(root, 'string', {'name': k})
+-        if el.tag == 'string':
+-            el.text = v
++        el = elements.get(key)
++        if isinstance(value, bool):
++            tag, value = 'boolean', str(value).lower()
+         else:
+-            el.set('value', v)
++            tag = el.tag if el is not None else 'string'
++        if el is None or el.tag != tag:
++            if el is not None:
++                root.remove(el)
++            el = ET.SubElement(root, tag, {'name': key})
++        if tag == 'string':
++            el.text = value
++        else:
++            el.set('value', value)
+     return "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n" + ET.tostring(root, encoding='unicode')
+ 
+ 
+@@ -139,6 +236,12 @@
+         for name, prefs in plan:
+             print(name, prefs)
+         return
++    tool_dir = Path(__file__).resolve().parent
++    collector = tool_dir / 'wincam_collect.py'
++    if not collector.is_file():
++        collector = tool_dir / '../../../windows-ref-tools/wincam_collect.py'
++    if not collector.is_file():
++        ap.error('wincam_collect.py is required next to this tool')
+     os.makedirs(os.path.join(a.session, 'raw'), exist_ok=True)
+     if adb('get-state').strip() != 'device':
+         sys.exit('phone not in Android (adb device state)')
+@@ -182,7 +285,7 @@
+                 dst = os.path.join(a.session, 'raw', fn)
+                 adb('pull', '%s/%s' % (PHONE_DIR, fn), dst, timeout=120)
+                 ext = os.path.splitext(fn)[1]
+-                subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'wincam_collect.py'),
++                subprocess.run([sys.executable, str(collector),
+                                 a.session, '--assign', fn, name], capture_output=True)
+             print('%-34s -> %s' % (name, ', '.join(sorted(new)) or 'NO FILE'))
+             log.write('%s\t%s\t%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), name, ','.join(sorted(new))))
+--- /dev/null
++++ b/windows-ref-tools/af_timing.py
+@@ -0,0 +1,113 @@
++#!/usr/bin/env python3
++"""Podsumuj skany TalkmanWindowsAF z zapisanego logcat w formacie threadtime."""
++
++import argparse
++import json
++import re
++from dataclasses import asdict, dataclass
++from datetime import datetime
++from pathlib import Path
++
++
++EVENT = re.compile(
++    r'^(?P<time>\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\s+'
++    r'(?P<pid>\d+)\s+(?P<tid>\d+)\s+[VDIWEF]\s+TalkmanWindowsAF:\s+'
++    r'(?P<event>ORIGINAL_AF_BEGIN|ORIGINAL_LENS_ACK|ORIGINAL_AF_STATE|RESTORE_NATIVE)\b'
++    r'(?P<fields>.*)'
++)
++
++
++@dataclass
++class Scan:
++    start: str
++    mode: str
++    generation: int
++    start_frame: int
++    final_dac: int
++    moves: int = 0
++    last_move_frame: int | None = None
++    final_state: int | None = None
++    terminal_frame: int | None = None
++    duration_ms: int | None = None
++    same_frame: bool | None = None
++
++
++def elapsed_ms(start, end):
++    pattern = '%Y %m-%d %H:%M:%S.%f'
++    first = datetime.strptime('2000 ' + start, pattern)
++    last = datetime.strptime('2000 ' + end, pattern)
++    if last.month == 1 and first.month == 12:
++        last = last.replace(year=2001)
++    delta = last - first
++    return delta // (datetime.resolution * 1000)
++
++
++def parse_scans(lines):
++    scans = []
++    active = {}
++    for line in lines:
++        match = EVENT.match(line)
++        if match is None:
++            continue
++        stamp, pid, tid, event, payload = match.groups()
++        stream = (pid, tid)
++        fields = dict(re.findall(r'(\w+)=([^\s]+)', payload))
++        try:
++            if event == 'RESTORE_NATIVE':
++                active.pop(stream, None)
++            elif event == 'ORIGINAL_AF_BEGIN':
++                scan = Scan(stamp, fields['mode'], int(fields['generation']),
++                            int(fields['frame']), int(fields['physical']))
++                active[stream] = scan
++                scans.append(scan)
++            elif stream in active:
++                scan = active[stream]
++                frame = int(fields['frame'])
++                dac = int(fields['physical'])
++                if event == 'ORIGINAL_LENS_ACK':
++                    scan.moves += 1
++                    scan.last_move_frame = frame
++                    scan.final_dac = dac
++                elif (int(fields['generation']) == scan.generation and fields['mode'] == scan.mode
++                      and fields['inputAccepted'] == '1' and int(fields['state']) in (4, 5)):
++                    duration = elapsed_ms(scan.start, stamp)
++                    scan.final_state = int(fields['state'])
++                    scan.final_dac = dac
++                    scan.terminal_frame = frame
++                    scan.duration_ms = duration
++                    scan.same_frame = frame == scan.last_move_frame if scan.moves else None
++                    del active[stream]
++        except (KeyError, ValueError):
++            # A truncated or malformed log line supplies no event.
++            continue
++    return scans
++
++
++def table(scans):
++    rows = ['Start                 Tryb        ACK   DAC  Stan    ms  Ta sama klatka']
++    for scan in scans:
++        state = scan.final_state if scan.final_state is not None else '—'
++        duration = scan.duration_ms if scan.duration_ms is not None else '—'
++        same = {True: 'tak', False: 'nie', None: '—'}[scan.same_frame]
++        rows.append(f'{scan.start:21} {scan.mode:10} {scan.moves:4} {scan.final_dac:5}'
++                    f' {state:>5} {duration:>5}  {same}')
++    return '\n'.join(rows)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('logcat', type=Path)
++    parser.add_argument('--json', type=Path, help='Zapisz JSON do pliku. Domyślnie wypisz go pod tabelą.')
++    args = parser.parse_args()
++    with args.logcat.open(encoding='utf-8', errors='replace') as source:
++        scans = parse_scans(source)
++    report = json.dumps([asdict(scan) for scan in scans], indent=2)
++    print(table(scans))
++    if args.json is None:
++        print('\n' + report)
++    else:
++        args.json.write_text(report + '\n', encoding='utf-8')
++
++
++if __name__ == '__main__':
++    main()
+--- a/windows-ref-tools/ui_compare.py
++++ b/windows-ref-tools/ui_compare.py
+@@ -3,24 +3,74 @@
+ 
+   ui_compare.py WINDOWS.png ANDROID.png OVERLAY.png [--tol 2]   (prints JSON)
+ 
+-Both 1440x2560 portrait. The system navigation bar (black rows at the bottom; 192 px on Windows, ~168 px on Android)
+-is detected and cut off; positions are compared relative to the top of the bar, because the camera UI is anchored
+-there. UI elements = connected bright (white) components (rings, glyphs, text) outside the live preview colours.
++Element positions are measured from the top of the system navigation area.
++Android gesture navigation is detected via its centred pill and solid background.
++Use --windows-bar or --android-bar to set the respective height in pixels (0 for none).
++UI elements = connected bright (white) components (rings, glyphs, text) outside the live preview colours.
+ Each Windows element is paired with the nearest Android element of similar size; offsets over the tolerance (px)
+ are counted. The overlay shows Windows in magenta and Android in green (white = identical).
+ """
+-import json, sys
++import argparse
++import json
+ from PIL import Image, ImageChops
+ 
+ STEP = 2
+ 
+ 
+-def bar_top(im):
+-    g = im.convert('L'); w, h = g.size; px = g.load()
++def bar_top(im, platform='windows', override=None):
++    """Return the first navigation row, or the image height for edge-to-edge content."""
++    g = im.convert('RGB')
++    w, h = g.size
++    if override is not None:
++        if not 0 <= override < h:
++            raise ValueError(f'{platform} bar must be between 0 and {h - 1} px')
++        return h - override
++
++    px = g.load()
++    if platform == 'android':
++        # A gesture navbar has a short, centred neutral pill near the bottom.
++        # Its surrounding black background must extend across both side strips.
++        pill_rows = []
++        middle = w // 2
++        for y in range(h - max(1, round(h * 0.025)), h):
++            colour = px[middle, y]
++            if min(colour) < 160 or max(colour) - min(colour) > 15:
++                continue
++            left = right = middle
++            while left > 0 and px[left - 1, y] == colour:
++                left -= 1
++            while right < w - 1 and px[right + 1, y] == colour:
++                right += 1
++            if 0.08 * w <= right - left + 1 <= 0.25 * w and abs(left + right + 1 - w) <= w * 0.02:
++                pill_rows.append(y)
++        if not pill_rows or pill_rows[-1] - pill_rows[0] + 1 != len(pill_rows):
++            return h
++        if not 1 < len(pill_rows) <= max(2, round(h * 0.009)):
++            return h
++        # Cap the search so a completely black lower preview cannot become a bar.
++        limit = h - max(1, round(h * 0.04))
++    else:
++        limit = h - max(1, round(h * 0.15))
++
++    edge = max(1, w // 16)
++    black = (0, 0, 0)
++    xs = range(0, w, max(1, w // 100))
++
++    def bar_row(y):
++        return (all(px[x, y] == black and px[w - 1 - x, y] == black for x in range(edge))
++                and sum(px[x, y] == black for x in xs) >= 0.65 * len(xs))
++
+     y = h
+-    xs = range(0, w, 20)
+-    while y > h // 2 and sum(px[x, y - 1] < 12 for x in xs) >= 0.6 * len(xs):  # bar icons (back, Start, search) cover up to ~25% of a row
++    while y > limit and bar_row(y - 1):
+         y -= 1
++    if platform == 'android':
++        if y > pill_rows[0]:
++            return h
++        if y == limit:
++            # The black app area can join the black navbar with no visible seam.
++            # Use the measured Talkman gesture inset, scaled with screenshot width.
++            nominal_top = h - max(1, round(w * 56 / 1440))
++            return nominal_top if limit < nominal_top <= pill_rows[0] else h
+     return y
+ 
+ 
+@@ -47,9 +97,12 @@
+     return out
+ 
+ 
+-def compare(win_path, and_path, overlay_path, tol=2):
++def compare(win_path, and_path, overlay_path, tol=2, *, windows_bar=None, android_bar=None):
+     a, b = Image.open(win_path).convert('RGB'), Image.open(and_path).convert('RGB')
+-    ta, tb = bar_top(a), bar_top(b)
++    if a.width != b.width:
++        raise ValueError('Screenshots must have the same width')
++    ta = bar_top(a, 'windows', windows_bar)
++    tb = bar_top(b, 'android', android_bar)
+     ea, eb = elements(a, ta), elements(b, tb)
+     pairs, used = [], set()
+     for e in sorted(ea, key=lambda e: -(e['w'] * e['h'])):
+@@ -66,15 +119,31 @@
+                           'dx': round(f['cx'] - e['cx']), 'dy': round(e['cy_bottom'] - f['cy_bottom']),
+                           'dw': f['w'] - e['w'], 'dh': f['h'] - e['h']})
+     # overlay: content areas aligned at the bar top
+-    h = max(ta, tb)
+-    ca = Image.new('L', (1440, h)); ca.paste(a.convert('L').crop((0, 0, 1440, ta)), (0, h - ta))
+-    cb = Image.new('L', (1440, h)); cb.paste(b.convert('L').crop((0, 0, 1440, tb)), (0, h - tb))
++    w, h = a.width, max(ta, tb)
++    ca = Image.new('L', (w, h)); ca.paste(a.convert('L').crop((0, 0, w, ta)), (0, h - ta))
++    cb = Image.new('L', (w, h)); cb.paste(b.convert('L').crop((0, 0, w, tb)), (0, h - tb))
+     Image.merge('RGB', (ca, cb, ca)).save(overlay_path)
+     over = sum(1 for p in pairs if max(abs(p['dx']), abs(p['dy']), abs(p['dw']), abs(p['dh'])) > tol)
+-    return {'bar_windows': 2560 - ta, 'bar_android': b.size[1] - tb, 'pairs': pairs, 'unmatched_windows': len(ea) - len(pairs),
+-            'over_tolerance': over, 'diff_mean': sum(i * n for i, n in enumerate(ImageChops.difference(ca, cb).histogram())) / (1440 * h)}
++    return {'bar_windows': a.height - ta, 'bar_android': b.size[1] - tb, 'pairs': pairs, 'unmatched_windows': len(ea) - len(pairs),
++            'over_tolerance': over, 'diff_mean': sum(i * n for i, n in enumerate(ImageChops.difference(ca, cb).histogram())) / (w * h)}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('windows')
++    parser.add_argument('android')
++    parser.add_argument('overlay')
++    parser.add_argument('--tol', type=int, default=2)
++    parser.add_argument('--android-bar', type=int, metavar='PX')
++    parser.add_argument('--windows-bar', type=int, metavar='PX')
++    args = parser.parse_args()
++    try:
++        result = compare(args.windows, args.android, args.overlay, args.tol,
++                         windows_bar=args.windows_bar, android_bar=args.android_bar)
++    except ValueError as error:
++        parser.error(str(error))
++    print(json.dumps(result, indent=1))
+ 
+ 
+ if __name__ == '__main__':
+-    tol = int(sys.argv[sys.argv.index('--tol') + 1]) if '--tol' in sys.argv else 2
+-    print(json.dumps(compare(sys.argv[1], sys.argv[2], sys.argv[3], tol), indent=1))
++    main()
+--- /dev/null
++++ b/windows-ref-tools/tests/test_android_ab_series.py
+@@ -0,0 +1,85 @@
++import sys
++import unittest
++import xml.etree.ElementTree as ET
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from android_ab_series import S1, set_prefs
++
++
++XML = """<map>
++    <string name="preference_photo_mode">preference_photo_mode_hdr</string>
++    <string name="camera_resolution_0">4992 3744</string>
++    <string name="lumia_0_resolution">full</string>
++    <string name="lumia_0_flash">flash_on</string>
++    <int name="lumia_last_camera" value="0"/>
++    <boolean name="lumia_windows_arc" value="false"/>
++    <boolean name="lumia_rich_capture" value="false"/>
++</map>"""
++
++
++def mapped(values, xml=XML):
++    return {e.attrib['name']: (e.tag, e.text if e.tag == 'string' else e.get('value'))
++            for e in ET.fromstring(set_prefs(xml, values))}
++
++
++class SetPrefsTest(unittest.TestCase):
++    def test_hdr_alias_writes_native_photo_mode_and_catalog(self):
++        result = mapped({'lumia_0_hdr': 'on'}, '<map/>')
++        self.assertEqual(result['preference_photo_mode'], ('string', 'preference_photo_mode_hdr'))
++        self.assertEqual(result['lumia_0_rich_capture'], ('string', 'on'))
++        self.assertEqual(result['lumia_windows_arc'], ('boolean', 'true'))
++        self.assertEqual(result['preference_camera_api'], ('string', 'preference_camera_api_camera2'))
++        self.assertNotIn('lumia_0_hdr', result)
++        self.assertEqual(result['camera_resolution_0'], ('string', '4160 3120'))
++        wide = mapped({'lumia_0_hdr': 'on', 'lumia_0_aspect': '16:9'}, '<map/>')
++        self.assertEqual(wide['camera_resolution_0'], ('string', '5344 3008'))
++
++    def test_rich_auto_and_off_restore_standard(self):
++        for mode, enabled in [('auto', 'true'), ('off', 'false')]:
++            with self.subTest(mode=mode):
++                result = mapped({'lumia_0_rich_capture': mode})
++                self.assertEqual(result['preference_photo_mode'], ('string', 'preference_photo_mode_std'))
++                self.assertEqual(result['lumia_rich_capture'], ('boolean', enabled))
++
++    def test_aspect_updates_camera2_native_key(self):
++        result = mapped({'lumia_0_aspect': '16:9', 'lumia_1_aspect': '16:9'})
++        self.assertEqual(result['camera_resolution_0'], ('string', '5344 3008'))
++        self.assertEqual(result['camera_resolution_1'], ('string', '2592 1458'))
++
++    def test_windows_size_and_format_choices(self):
++        full = mapped(S1[0][1], '<map/>')
++        self.assertEqual(full['camera_resolution_0'], ('string', '5344 3008'))
++        self.assertEqual(full['preference_raw'], ('string', 'preference_raw_no'))
++        pair = mapped(S1[3][1], '<map/>')
++        self.assertEqual(pair['camera_resolution_0'], ('string', '3840 2160'))
++        self.assertEqual(pair['lumia_0_format'], ('string', 'jpeg-dng'))
++        self.assertEqual(pair['preference_raw'], ('string', 'preference_raw_yes'))
++        self.assertEqual(pair['preference_camera_api'], ('string', 'preference_camera_api_camera2'))
++        dng = mapped({'lumia_0_format': 'dng'})
++        self.assertEqual(dng['preference_raw'], ('string', 'preference_raw_only'))
++        jpeg = mapped({'lumia_0_format': 'jpeg'})
++        self.assertEqual(jpeg['preference_camera_api'], ('string', 'preference_camera_api_old'))
++
++    def test_capability_cache_and_existing_ratio(self):
++        xml = """<map>
++          <string name="camera_resolution_0">4320 2432</string>
++          <string name="lumia_caps_0">{"picture-size-values":"4992x3744,3264x1836,1920x1080"}</string>
++        </map>"""
++        result = mapped({'lumia_0_resolution': '8'}, xml)
++        self.assertEqual(result['lumia_0_aspect'], ('string', '16:9'))
++        self.assertEqual(result['camera_resolution_0'], ('string', '3264 1836'))
++
++    def test_stale_flash_catalog_and_typed_preferences(self):
++        result = mapped({'flash_value_0': 'flash_auto', 'lumia_0_dynamic_flash': 'off',
++                         'preference_iso': '100', 'preference_white_balance': 'daylight',
++                         'note': 'scene', 'zoom': 1.5, 'living': True})
++        self.assertEqual(result['lumia_0_flash'], ('string', 'flash_auto'))
++        self.assertEqual(result['flash_value_0'], ('string', 'flash_auto'))
++        self.assertEqual(result['lumia_dynamic_flash'], ('boolean', 'false'))
++        self.assertEqual(result['lumia_0_iso'], ('string', 'ISO100'))
++        self.assertEqual(result['lumia_0_wb'], ('string', 'daylight'))
++        self.assertEqual(result['lumia_last_camera'], ('int', '0'))
++        self.assertTrue({'note', 'zoom', 'living'}.isdisjoint(result))
++        self.assertEqual(mapped({'lumia_0_flash': 'flash_off'})['flash_value_0'],
++                         ('string', 'flash_off'))
+--- /dev/null
++++ b/windows-ref-tools/tests/test_af_timing.py
+@@ -0,0 +1,49 @@
++import sys
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from af_timing import elapsed_ms, parse_scans
++
++
++# Wybrane wpisy z flash-exp/logcat.txt, w kolejności z pliku.
++EXCERPT = """11-29 15:49:01.703   660 20818 I TalkmanWindowsAF: ORIGINAL_AF_BEGIN mode=single controls=1 frame=11 physical=901 ROI=1122/842/2745/2059 grid=14x14 pixels=28616 generation=11 touch=0 requested=0/0/0/0 aux=measured-global-histogram-when-matched
++11-29 15:49:02.123   660 20818 I TalkmanWindowsAF: ORIGINAL_LENS_ACK frame=17 physical=860 settling_ms=20 native_index=721
++11-29 15:49:02.123   660 20818 I TalkmanWindowsAF: ORIGINAL_AF_STATE mode=single frame=17 state=2 physical=860 inputAccepted=1 generation=11
++11-29 15:49:05.184   660 20818 I TalkmanWindowsAF: ORIGINAL_LENS_ACK frame=63 physical=1265 settling_ms=20 native_index=250
++11-29 15:49:05.185   660 20818 I TalkmanWindowsAF: ORIGINAL_AF_STATE mode=single frame=63 state=4 physical=1265 inputAccepted=1 generation=11
++11-29 15:49:07.884   660 20818 I TalkmanWindowsAF: ORIGINAL_LENS_ACK frame=103 physical=901 settling_ms=20 native_index=673
++11-29 15:49:07.884   660 20818 I TalkmanWindowsAF: ORIGINAL_AF_BEGIN mode=single controls=1 frame=103 physical=901 ROI=1122/842/2745/2059 grid=14x14 pixels=28616 generation=103 touch=0 requested=0/0/0/0 aux=measured-global-histogram-when-matched
++11-29 15:49:11.582   660 20818 I TalkmanWindowsAF: ORIGINAL_LENS_ACK frame=186 physical=1371 settling_ms=20 native_index=127
++11-29 15:49:11.660   660 20818 I TalkmanWindowsAF: ORIGINAL_AF_STATE mode=single frame=189 state=5 physical=1371 inputAccepted=1 generation=103"""
++
++
++class AfTimingTest(unittest.TestCase):
++    def test_same_and_later_terminal_frame(self):
++        first, second = parse_scans(EXCERPT.splitlines())
++        self.assertEqual(first.start, '11-29 15:49:01.703')
++        self.assertEqual((first.moves, first.final_dac, first.final_state, first.duration_ms),
++                         (2, 1265, 4, 3482))
++        self.assertTrue(first.same_frame)
++        self.assertEqual((second.moves, second.final_dac, second.final_state, second.duration_ms),
++                         (1, 1371, 5, 3776))
++        self.assertFalse(second.same_frame)
++
++    def test_truncated_log_without_terminal(self):
++        first, = parse_scans(EXCERPT.splitlines()[:3])
++        self.assertEqual(first.moves, 1)
++        self.assertEqual(first.final_dac, 860)
++        self.assertIsNone(first.final_state)
++        self.assertIsNone(first.duration_ms)
++        self.assertIsNone(first.same_frame)
++
++    def test_other_thread_and_stale_generation_ignored(self):
++        lines = EXCERPT.splitlines()
++        first, = parse_scans([lines[0], lines[1].replace('20818', '20819'),
++                              lines[4].replace('generation=11', 'generation=9'), lines[4]])
++        self.assertEqual(first.moves, 0)
++        self.assertEqual(first.final_dac, 1265)
++        self.assertIsNone(first.same_frame)
++
++    def test_year_rollover(self):
++        self.assertEqual(elapsed_ms('12-31 23:59:59.999', '01-01 00:00:00.002'), 3)
+--- a/windows-ref-tools/tests/test_ui_compare.py
++++ b/windows-ref-tools/tests/test_ui_compare.py
+@@ -19,7 +19,7 @@
+             a, b = os.path.join(t, 'w.png'), os.path.join(t, 'a.png')
+             shot(a, [(720, 2143, 144), (476, 2225, 64)])
+             shot(b, [(720, 2143, 144), (476, 2225, 64)])
+-            r = ui_compare.compare(a, b, os.path.join(t, 'o.png'))
++            r = ui_compare.compare(a, b, os.path.join(t, 'o.png'), android_bar=192)
+             self.assertEqual(len(r['pairs']), 2)
+             self.assertTrue(all(p['dx'] == 0 and p['dy'] == 0 for p in r['pairs']))
+             self.assertEqual(r['over_tolerance'], 0)
+@@ -30,7 +30,7 @@
+             a, b = os.path.join(t, 'w.png'), os.path.join(t, 'a.png')
+             shot(a, [(720, 2143, 144)], bar=192)
+             shot(b, [(720, 2143 + 24, 144)], bar=168)
+-            r = ui_compare.compare(a, b, os.path.join(t, 'o.png'))
++            r = ui_compare.compare(a, b, os.path.join(t, 'o.png'), android_bar=168)
+             self.assertEqual(r['pairs'][0]['dy'], 0)
+ 
+     def test_shift_reported(self):
+@@ -38,14 +38,10 @@
+             a, b = os.path.join(t, 'w.png'), os.path.join(t, 'a.png')
+             shot(a, [(720, 2143, 144)])
+             shot(b, [(726, 2143, 144)])
+-            r = ui_compare.compare(a, b, os.path.join(t, 'o.png'))
++            r = ui_compare.compare(a, b, os.path.join(t, 'o.png'), android_bar=192)
+             self.assertEqual(r['pairs'][0]['dx'], 6)
+             self.assertEqual(r['over_tolerance'], 1)
+             self.assertTrue(os.path.exists(os.path.join(t, 'o.png')))
+-
+-
+-if __name__ == '__main__':
+-    unittest.main()
+ 
+ 
+ class UiCompareRings(unittest.TestCase):
+@@ -53,7 +49,7 @@
+         with tempfile.TemporaryDirectory() as t:
+             a = os.path.join(t, 'w.png')
+             shot(a, [(720, 2143, 144), (720, 2143, 128)])
+-            r = ui_compare.compare(a, a, os.path.join(t, 'o.png'))
++            r = ui_compare.compare(a, a, os.path.join(t, 'o.png'), android_bar=192)
+             self.assertEqual(r['over_tolerance'], 0)
+ 
+     def test_bar_with_icons(self):
+@@ -61,5 +57,38 @@
+             a = os.path.join(t, 'w.png')
+             shot(a, [(720, 2143, 144)])
+             im = Image.open(a); ImageDraw.Draw(im).ellipse((700, 2440, 740, 2480), fill=(255, 255, 255)); im.save(a)
+-            r = ui_compare.compare(a, a, os.path.join(t, 'o.png'))
++            r = ui_compare.compare(a, a, os.path.join(t, 'o.png'), android_bar=192)
+             self.assertEqual(r['bar_windows'], 192)
++
++
++class AndroidGestureBar(unittest.TestCase):
++    def test_gesture_bar_below_dark_preview(self):
++        im = Image.new('RGB', (1440, 2560), (5, 5, 6))
++        draw = ImageDraw.Draw(im)
++        draw.rectangle((0, 2504, 1439, 2559), fill='black')
++        draw.rounded_rectangle((593, 2531, 846, 2538), radius=4, fill='white')
++        self.assertEqual(ui_compare.bar_top(im, 'android'), 2504)
++
++    def test_black_area_merging_with_gesture_bar_uses_nominal_inset(self):
++        im = Image.new('RGB', (1440, 2560), (60, 80, 100))
++        draw = ImageDraw.Draw(im)
++        draw.rectangle((0, 2212, 1439, 2559), fill='black')
++        draw.rounded_rectangle((593, 2531, 846, 2538), radius=4, fill='white')
++        self.assertEqual(ui_compare.bar_top(im, 'android'), 2504)
++
++    def test_dark_preview_without_pill_is_not_cropped(self):
++        im = Image.new('RGB', (1440, 2560), 'black')
++        self.assertEqual(ui_compare.bar_top(im, 'android'), 2560)
++        self.assertEqual(ui_compare.bar_top(im, 'android', 56), 2504)
++        self.assertEqual(ui_compare.bar_top(im, 'windows', 0), 2560)
++        with self.assertRaises(ValueError):
++            ui_compare.bar_top(im, 'windows', 2560)
++
++    def test_pill_over_transparent_background_keeps_preview(self):
++        im = Image.new('RGB', (1440, 2560), (15, 30, 40))
++        ImageDraw.Draw(im).rounded_rectangle((593, 2531, 846, 2538), radius=4, fill='white')
++        self.assertEqual(ui_compare.bar_top(im, 'android'), 2560)
++
++
++if __name__ == '__main__':
++    unittest.main()
