@@ -5,7 +5,7 @@ work=pathlib.Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('fdt',work/'camera-bringup/make-camera-dtb.py');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 ap=argparse.ArgumentParser();ap.add_argument('--base',default=str(work/'camera-feature-restore/torch-dtb/old-dtb-camera-duke.dtb'));ap.add_argument('--outdir',default=str(work/'camera-feature-restore/audio-dtb'));args=ap.parse_args()
 out=pathlib.Path(args.outdir);out.mkdir(parents=True,exist_ok=True)
-raw=pathlib.Path(args.base).read_bytes();sraw=(work/'boot-diagnostics/new-dtb-8392087.dtb').read_bytes();assert hashlib.sha256(sraw).hexdigest()=='e9824eb3dc89404375fe3f26b6964964675c3d4e2fb6c82f9294dc0ca6398f4f'
+raw=pathlib.Path(args.base).read_bytes();sraw=(work/'boot-diagnostics/new-dtb-8392087.dtb').read_bytes();assert hashlib.sha256(sraw).hexdigest()=='<SHA>'
 t,src=m.FDT(raw),m.FDT(sraw);before=m.state(t);oldhandles=t.handles();sh=src.handles();sn=src.nodes();allowed=set();imports=[];maps=[];next_handle=max(oldhandles)+1
 def handle(path):
  global next_handle

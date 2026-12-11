@@ -29,7 +29,7 @@ paths=['/vendor/lib/libmmcamera2_q3a_core.so','/vendor/lib/libtalkman_windows_co
 hashes={path:sh('sha256sum '+path).split()[0] for path in paths}
 assert hashes[paths[0]]=='e81ac4f8703566250936e819b2810b4fb015115aaae53b21799f4ea07e221b6f'
 boot_hash=sh('sha256sum /dev/block/mmcblk0p37').split()[0]
-assert boot_hash=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+assert boot_hash=='<SHA>'
 pid=sh('pidof mm-qcamera-daemon');assert pid=='10646'
 assert 'TracerPid:\t0' in sh('cat /proc/'+pid+'/status')
 state=dict(boot_id=sh('cat /proc/sys/kernel/random/boot_id'),camera_daemon=pid,boot_sha256=boot_hash,production_hashes=hashes,services={key:sh('getprop init.svc.'+key) for key in ['talkman-stock-lsc','talkman-stock-front-lsc']},new_production_payload_installed=False,photographs_saved=False,production_base_checkpoint=str(R/'$PROJECT/archiwum/aparat/wyniki/camera-af-live-20261106'),acquisition_incidents='Two camera daemon crashes during initial ARM/Thumb debugger acquisition; phone did not reboot. Acquisition corrected; final captures and subsequent preview/AF/Camera2 tests stable with daemon10646.')

@@ -68,7 +68,7 @@ for row in image['owner_calibration']:
  assert sh('sha256sum /data/vendor/camera/'+row['file']).split()[0]==row['sha256'];cp(BASE/'live/data-vendor-camera'/row['file'],'live/data-vendor-camera/'+row['file'])
 cp(OUT/'vendor.img','images/vendor.img')
 for name in ['system.img','unchanged-live-boot-partition.img']:os.link(BASE/'images'/name,D/'images'/name)
-boot_hash=sh('sha256sum /dev/block/mmcblk0p37').split()[0];assert boot_hash==digest(D/'images/unchanged-live-boot-partition.img')=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+boot_hash=sh('sha256sum /dev/block/mmcblk0p37').split()[0];assert boot_hash==digest(D/'images/unchanged-live-boot-partition.img')=='<SHA>'
 shutil.copytree(P/'private/rollback',D/'rollback')
 state=dict(**now,payloads=payload,boot_sha256=boot_hash,base_checkpoint=str(BASE),AWB_protocol=2,AWB_snapshot_version=1,AWB_history_entries=32,AWB_history_freshness_us=250000,AF_protocol=4,original_AWB_cases_in_base=528,full_original_color_cases=40,full_LSC_cases=52,actual_public_LSC_floats_per_camera=884,public_LSC_verified_before_and_after_reboot=True,real_final_preboot_cases=21,real_postboot_cases=11,planned_normal_reboots=1,monitors=monitors,diagnostic_version=21,images_flashed=False,owner_NVM_changed=False,photographs_saved=False,complete_Windows_parity=False,optical_parity_tested=False,exact_applied_frame_association=False,unbound_AWB_state_byte='Original source+0x70 becomes CResults WB+0x44; not read by48fef8. Constructor default retained and differences explicitly recorded in gain fixtures.')
 (D/'phone-state.json').write_text(json.dumps(state,indent=2)+'\n')

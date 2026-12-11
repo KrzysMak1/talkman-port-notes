@@ -54,7 +54,7 @@ boot = DEST / 'images/boot-live-known-good.img'
 with boot.open('wb') as f:
     subprocess.run(ADB + ['exec-out', 'cat /dev/block/mmcblk0p37'], stdout=f,
                    stderr=subprocess.PIPE, check=True, timeout=60)
-assert digest(boot) == '568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+assert digest(boot) == '<SHA>'
 
 state = dict(host=datetime.datetime.now(datetime.timezone.utc).isoformat(),
              boot_id=sh('cat /proc/sys/kernel/random/boot_id'),

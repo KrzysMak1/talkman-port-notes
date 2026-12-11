@@ -21,7 +21,7 @@ state={'host_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'boot
  'init_services':{key:sh('getprop init.svc.'+key) for key in ['talkman-stock-lsc','talkman-stock-front-lsc']},
  'scope':'owner rear/front CCM, original dynamic LSC with original gain fallback, original AG/DG BLC, real geometry; complete Windows 3A and image parity remain unverified',
  'complete_windows_parity':False,'images_flashed':False,'phone_payloads':[]}
-assert state['boot_sha256']=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+assert state['boot_sha256']=='<SHA>'
 assert all(v=='1' for v in state['properties'].values());assert all(v=='running' for v in state['init_services'].values())
 phone_paths=[r['target'] for r in json.loads((P/'live-installation.json').read_text())['files']]
 phone_paths+=['/vendor/bin/talkman-stock-lscd','/vendor/etc/init/talkman-stock-lsc.rc','/vendor/etc/camera/windows-iq-mapped.bin','/vendor/etc/camera/windows-rear.dcc','/vendor/etc/camera/windows-front.dcc',

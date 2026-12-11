@@ -8,6 +8,10 @@
 | Other patches (AOSP, LineageOS, device tree) | [Apache-2.0](LICENSES/Apache-2.0.txt), same as the projects they change |
 | Short disassembly excerpts (`*.asm`) | Not licensed by this project. Quoted in small snippets for interoperability research; the code belongs to its original rights holders. |
 
+Files copied from the Linux kernel (for example
+`android-19-port/livedisplay/orig/mdss_mdp_overlay.c` and `mdss_mdp.h`, which carry GPL-2.0
+headers) stay under GPL-2.0-only; the Apache-2.0 row above does not apply to them.
+
 Files copied or derived from other projects keep their original licence. Some community
 sources have no licence file; see `CREDITS.md` in the device repository
 (github.com/KrzysMak1/android_device_msft_talkman, branch `lineage-19.1`).

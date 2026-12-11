@@ -40,7 +40,7 @@ with tarfile.open(D/'sources/autofocus-work.tar.gz','w:gz') as archive:
  archive.add(P,arcname='camera-autofocus-20261106',filter=clean)
 for name in ['vendor.img','system.img']:
  cp(OUT/name,'images/'+name)
-expected_boot='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+expected_boot='<SHA>'
 assert sh('sha256sum /dev/block/mmcblk0p37').split()[0]==expected_boot
 payloads=[]
 for row in image['verified_files']:

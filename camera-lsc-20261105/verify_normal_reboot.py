@@ -5,7 +5,7 @@ P=Path(__file__).resolve().parent;A=['adb','-s','<SERIAL>']
 def sh(s):return subprocess.run(A+['shell',s],check=True,capture_output=True,text=True,timeout=20).stdout.strip()
 assert sh('getprop sys.boot_completed')=='1'
 assert 'Active Camera Clients:\n[]' in sh('dumpsys media.camera')
-boot_hash='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+boot_hash='<SHA>'
 assert sh('sha256sum /dev/block/mmcblk0p37').split()[0]==boot_hash
 before=sh('cat /proc/sys/kernel/random/boot_id');p=P/'private/normal-reboot-verification.json'
 journal=dict(before=before,command='adb reboot (normal Android)',boot_partition_sha256_before=boot_hash)

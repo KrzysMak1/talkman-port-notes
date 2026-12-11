@@ -30,7 +30,7 @@ assert sha(A/'vendor/msft/talkman/proprietary/vendor/lib/libmmcamera2_q3a_core.s
 owners=[]
 for row in old['owner_calibration']:
  name=row['file'];live=sh('sha256sum /data/vendor/camera/'+name).split()[0];assert live==row['sha256'];owners.append(dict(file=name,sha256=live))
-boot=sh('sha256sum /dev/block/mmcblk0p37').split()[0];assert boot=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+boot=sh('sha256sum /dev/block/mmcblk0p37').split()[0];assert boot=='<SHA>'
 for path in ['/bin/test_original_awb','/bin/test_ais_forward','/bin/test_physical_AF','/bin/test_physical_timing']:
  assert b'File not found'in subprocess.run(['debugfs','-R','stat '+path,str(raw)],capture_output=True).stderr
 result=dict(status='PASS',image_sha256=sha(OUT/'vendor.img'),system_image_sha256=sha(OUT/'system.img'),boot_sha256=boot,fsck_exit=check.returncode,verified_files=rows,owner_calibration=owners,changed_payloads=sorted(changed),unmodified_file_live_build_differences='Exactly those already verified in preceding checkpoint: AF/AWB worker GNU build IDs/debug data and actuator build metadata.',flashed=False,owner_NVM_changed=False)

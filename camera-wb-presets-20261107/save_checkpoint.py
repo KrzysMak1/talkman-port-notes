@@ -51,7 +51,7 @@ for row in image['owner_calibration']:
 cp(OUT/'vendor.img','images/vendor.img')
 for name in ['system.img','unchanged-live-boot-partition.img']:
  dest=D/'images'/name;os.link(BASE/'images'/name,dest)
-boot=sh('sha256sum /dev/block/mmcblk0p37').split()[0];assert boot==digest(D/'images/unchanged-live-boot-partition.img')=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+boot=sh('sha256sum /dev/block/mmcblk0p37').split()[0];assert boot==digest(D/'images/unchanged-live-boot-partition.img')=='<SHA>'
 shutil.copytree(P/'private/rollback',D/'rollback')
 state=dict(**phone,AWB_workers=workers,AWB_protocol=2,AF_protocol=4,payloads=payload,boot_sha256=boot,base_checkpoint=str(BASE),original_AWB_cases=528,original_AWB_reply_bytes=69696,original_AEC_test_cases=8,AEC_production=False,diagnostic_version=19,real_integration_cases=19,final_monitor_samples=len(samples),final_monitor_seconds=samples[-1]['elapsed'],unplanned_phone_reboots_observed=False,unplanned_camera_daemon_restarts_observed=False,planned_camera_service_restarts=True,images_flashed=False,owner_NVM_changed=False,photographs_saved=False,complete_Windows_parity=False,optical_parity_tested=False)
 (D/'phone-state.json').write_text(json.dumps(state,indent=2)+'\n')

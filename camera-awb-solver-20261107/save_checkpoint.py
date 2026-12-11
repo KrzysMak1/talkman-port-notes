@@ -59,7 +59,7 @@ for row in image['owner_calibration']:
 for name in ['vendor.img','system.img']:cp(OUT/name,'images/'+name)
 boot=D/'images/unchanged-live-boot-partition.img'
 with boot.open('wb')as f:subprocess.run(A+['exec-out','cat','/dev/block/mmcblk0p37'],stdout=f,stderr=subprocess.PIPE,check=True,timeout=50)
-assert digest(boot)=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+assert digest(boot)=='<SHA>'
 initial=json.loads((P/'shadow-installation.json').read_text());rollback=[]
 for row in initial['files']:
  target=row['target'];installed=sh('sha256sum '+target).split()[0]

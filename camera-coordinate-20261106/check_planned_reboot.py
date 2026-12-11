@@ -3,7 +3,7 @@ import datetime,json,pathlib,subprocess,time
 from zoneinfo import ZoneInfo
 P=pathlib.Path(__file__).resolve().parent;A=['adb','-s','<SERIAL>']
 def sh(s):return subprocess.run(A+['shell',s],check=True,capture_output=True,text=True,timeout=20).stdout.strip()
-boot_hash='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+boot_hash='<SHA>'
 assert 'Active Camera Clients:\n[]' in sh('dumpsys media.camera')
 assert sh('sha256sum /dev/block/mmcblk0p37').split()[0]==boot_hash
 paths=['/vendor/lib/liboemcamera.so','/vendor/lib/libmmcamera_interface.so','/vendor/lib/hw/camera.msm8992.so','/vendor/lib/libtalkman_windows_af.so','/vendor/bin/talkman-stock-afd']

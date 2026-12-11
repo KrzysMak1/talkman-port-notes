@@ -70,7 +70,7 @@ for row in image['owner_calibration']:
 for name in ['vendor.img','system.img']:cp(OUT/name,'images/'+name)
 boot_image=D/'images/unchanged-live-boot-partition.img'
 with boot_image.open('wb')as f:subprocess.run(A+['exec-out','cat','/dev/block/mmcblk0p37'],stdout=f,stderr=subprocess.PIPE,check=True,timeout=50)
-assert digest(boot_image)=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+assert digest(boot_image)=='<SHA>'
 for name in ['af-before.so','sensor-before.so']:cp(P/'private'/name,'rollback/private/'+name)
 for name in ['rollback_pair.py','gain-pair-installation.json']:cp(P/name,'rollback/'+name)
 state=dict(**phone,payloads=payloads,boot_sha256=digest(boot_image),protocol=3,diagnostic_version=13,real_camera_cases=len(live['cases'])+len(extended['cases']),final_monitor_samples=len(samples),final_monitor_elapsed_seconds=round(samples[-1]['elapsed']-samples[0]['elapsed'],2),unplanned_reboot_observed_this_work=False,prior_unplanned_reboot_root_cause_proven=False,images_flashed=False,new_photos_saved=False,complete_Windows_parity=False,optical_parity_tested=False,base_checkpoint=str(R/'$PROJECT/archiwum/aparat/wyniki/camera-af-brightness-20261107'))

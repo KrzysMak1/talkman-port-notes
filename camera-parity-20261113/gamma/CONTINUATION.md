@@ -4,7 +4,7 @@ LATEST independent checkpoint VERIFIED5903files: outputs/camera-native-startup-2
 
 Userrequests execution ofENTIRE27-row1:1plan; no stoppingaftera fewtasks. RootsoleUSB<SERIAL>/RM1104. No kernel/boot/partition/NVM/user-photo writes, no gitreset/commits/push. Posedopticaltestsatend.
 
-LIVE AFhelper /vendor/lib/libtalkman_windows_af.so SHA3ee93be29e5d3aa456eca752fd763526d52a0ac070a1f53d2910af2fed3061cc. Ducatif027fecf skip3/pipeline2retained, helper91b6b024/IFACE6c623902/ISP09866/HAL898a3c81 andDNG32/64runtimeunchanged. Source/outAFexactprivate-final-v2; sourceDucati/outf027reverted. MainAPK9608/diagnostic38unchanged. Boot0dba6cf0same; service resetsplanned. Allcaptureprops/native.sensor.debugOFF/restored, SYSTEM/VENDORRO, pstoreempty.
+LIVE AFhelper /vendor/lib/libtalkman_windows_af.so SHA<SHA>. Ducatif027fecf skip3/pipeline2retained, helper91b6b024/IFACE6c623902/ISP09866/HAL898a3c81 andDNG32/64runtimeunchanged. Source/outAFexactprivate-final-v2; sourceDucati/outf027reverted. MainAPK9608/diagnostic38unchanged. Boot0dba6cf0same; service resetsplanned. Allcaptureprops/native.sensor.debugOFF/restored, SYSTEM/VENDORRO, pstoreempty.
 
 Actual coldstartupzeroAecsource found: nativeget command10valid1/gain0/lines0 -> nativeSENSOR35rejects it -> zeroFIFOmetadatabeforefirstSOF-derivedAEC. Actualcontexts/originalELFproducer+consumerABIverified. Rejected prior3→5skiptrialrestoredexactly; doNOTbumpagain. Source restoremtimebugfixed(copy2OLDmtimecausedNinjano-work;touchthenactual6stepsrestoredhash), allfailed/correctionevidence preserved.
 
@@ -314,7 +314,7 @@ After5903checkpoint: nonpersistent frontphysical2/8ms ISO50 measurement captured
 
 # Current18Nov — front RAW DPCM fixed globally; R13 manual applied-frame measured
 
-LIVE HAL /vendor/lib/hw/camera.msm8992.so f5cd7fada4d22351b365666296231ce3d10acf542759b4053dc04a3c37416884 (was 898a3c81). AF 3ee93be2, Ducati f027fecf unchanged. Boot 32bcdff3 (clean user-level reboot 17Nov18:13 before this work, reason=reboot, pstore empty). Diag APK 38 restored exactly; probe/ untouched; persist.camera.ducati.dpcm and ackdiag restored empty.
+LIVE HAL /vendor/lib/hw/camera.msm8992.so <SHA> (was 898a3c81). AF 3ee93be2, Ducati f027fecf unchanged. Boot 32bcdff3 (clean user-level reboot 17Nov18:13 before this work, reason=reboot, pstore empty). Diag APK 38 restored exactly; probe/ untouched; persist.camera.ducati.dpcm and ackdiag restored empty.
 Front DPCM modes delivered undecoded MIPI 10-8-10 codes (stride2600) which HAL treated as RAW10: all earlier front DPCM RAW/DNG content invalid; 17Nov inconclusive explained. Fix + tests: full-plan/front-raw-dpcm-20261118 (verification.json). After fix front+rear manual exposure lag0 on real RAW content. Rollback this HAL FIRST. Next: R13 AE/AWB/ISP-gain applied frame (now measurable on front too), then remaining rows; full 27 remain open except R12 scope.
 - 18Nov cont.: checkpoint outputs/camera-front-dpcm-20261118; R13 AE rear lag0, AWB lag0 both; open: one-frame foreign WB gains at preset switch (R10). Next: fix that, then R08/R09.
 - 18Nov: R10/R12 switch foreign WB frame FIXED (libtalkman_windows_awb.so 11176e7b, rollback full-plan/awb-switch-hold-20261118/install.py FIRST). Foreign frames 3/3->0/0.

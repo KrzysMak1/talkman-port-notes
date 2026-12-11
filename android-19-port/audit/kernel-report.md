@@ -1,6 +1,6 @@
 # Talkman · audyt kernela i startu LineageOS 19.1
 
-Audyt dotyczy gotowego obrazu 12L sprzed zmian. Konfiguracja wydobyta przez `scripts/extract-ikconfig` z `built12/boot/kernel` jest identyczna z `phone.config` i `out/target/product/talkman/obj/KERNEL_OBJ/.config`. SHA-256 konfiguracji to `e1d67e402eee387558939b07262a8cd154fc3e669af5064d317ac5f85ca6c0c2`. W obrazie `vendor/build.prop:87` ustawia API startowe 23, a `system/system/build.prop:246` ustawia `ro.treble.enabled=false`. Init wczytuje oba pliki w `system/core/init/property_service.cpp:1075–1084`.
+Audyt dotyczy gotowego obrazu 12L sprzed zmian. Konfiguracja wydobyta przez `scripts/extract-ikconfig` z `built12/boot/kernel` jest identyczna z `phone.config` i `out/target/product/talkman/obj/KERNEL_OBJ/.config`. SHA-256 konfiguracji to `<SHA>`. W obrazie `vendor/build.prop:87` ustawia API startowe 23, a `system/system/build.prop:246` ustawia `ro.treble.enabled=false`. Init wczytuje oba pliki w `system/core/init/property_service.cpp:1075–1084`.
 
 Ścieżki źródeł w tabeli są względne wobec `android-19`. Status opisuje stan w obrazie. **BLOCKER** oznacza konkretną niedziałającą ścieżkę, z zakresem skutków w osobnej kolumnie.
 

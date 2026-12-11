@@ -99,7 +99,7 @@ crash in this continuation. The ROM-built /vendor/bin/talkman-stock-afd is
 running as UID1006, PID22967, via explicit background launch (no reboot).
 persist.camera.talkman.windowsaf=1. The init file is installed and packaged,
 service talkman-stock-af; boot autostart has NOT been physically tested.
-Original boot partition SHA still568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe.
+Original boot partition SHA still<SHA>.
 No images flashed; no user photos created, deleted or app photos uninstalled.
 Only diagnostic org.lineageos.lumiacameracheck updated toversion7; main camera
 APK and org.lineageos.talkmancameraprobe/photos untouched.

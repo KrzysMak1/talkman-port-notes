@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install only boot on the identified talkman; preserve and verify readback."""
 import argparse,hashlib,json,pathlib,subprocess,time
-ap=argparse.ArgumentParser();ap.add_argument('--image');ap.add_argument('--expected-sha256',default='3955fab5f27ee17278d78a2ab0cd3fdf628d4600e4408d1ba99a1b6a427ed6be');ap.add_argument('--outdir');ap.add_argument('--before-image',default='$PROJECT/archiwum/aparat/wyniki/camera-fix-20261027/boot.img');args=ap.parse_args()
+ap=argparse.ArgumentParser();ap.add_argument('--image');ap.add_argument('--expected-sha256',default='<SHA>');ap.add_argument('--outdir');ap.add_argument('--before-image',default='$PROJECT/archiwum/aparat/wyniki/camera-fix-20261027/boot.img');args=ap.parse_args()
 p=pathlib.Path(args.outdir) if args.outdir else pathlib.Path(__file__).resolve().parent/'torch-manual-candidate';p.mkdir(exist_ok=True,parents=True);adb=['adb','-s','<SERIAL>'];fb=['fastboot','-s','<SERIAL>'];events=[]
 image=pathlib.Path(args.image) if args.image else p/'boot.img';expected=args.expected_sha256
 assert hashlib.sha256(image.read_bytes()).hexdigest()==expected

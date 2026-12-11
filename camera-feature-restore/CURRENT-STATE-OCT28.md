@@ -29,7 +29,7 @@ AlsoHALCCTguardimplemented: no longeradvertisesKelvinmanualmode and rejectsCCT b
 
 Latest deliverable: $PROJECT/archiwum/aparat/wyniki/camera-features-20261028-v2/README.md.
 ROM740367383B SHA47f9ed6e498527f1bec73435132492fcc5f74dc75e22fc2789504c5f7ceb50e5;
-boot9805824B SHA1cae3b6777660d91bf27b0c9cd2fcb205356fd505a6639bf971df8b465cd6685.
+boot9805824B SHA<SHA>.
 All four image/FS/OTA transfer checks PASS, fullfilecryptographicsignature PASS,
 module/link/private-original/frontprofiles integration PASS. Source866repos7patches,
 complete512filevendor archive readbackverified. All40artifactchecksums generated.

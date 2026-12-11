@@ -28,13 +28,17 @@ started; `camera-re*` are the numbered camera reverse-engineering rounds,
   kernel or frameworks trees;
 - `tests/`, `tools/`, top-level `*.py` `*.sh` `*.c`: offline tests and
   analysis tools (decoders, replays, model checks);
-- `*.asm`: short disassembly excerpts used as evidence (each below 20 KB,
-  instructions only).
+- `*.asm`: short disassembly excerpts used as evidence (each about 20 KB or
+  less, instructions only). There are about 950 such short excerpts of Windows
+  driver disassembly (~3.9 MB in total), quoted for interoperability research.
 
 Other folders: `android-19-port/` (port notes, patches, tools, flash-day
 scripts), `flash-route/` and `flash-12l-*/` (flashing and TWRP-zip
 preparation tools), `tools/` (loose flashing / verification scripts),
-`research/`, `vendor-audit/`, `reproducibility/` (provenance and audit notes).
+`research/`, `vendor-audit/` (provenance and audit notes).
+
+Paths like `work/<round>/...` in the notes refer to the folders of this
+repository (some rounds were not published).
 
 ## Round index
 
@@ -94,7 +98,7 @@ EEPROM / calibration dumps, modem EFS/NV, partition images, serial numbers,
 IMEI/IMSI/ICCID, phone numbers, MAC addresses, Wi-Fi names, coordinates,
 local paths and user names), proprietary binaries and firmware (Windows
 drivers, Qualcomm / Motorola / Google blobs, APKs, extracted Windows files),
-bulk disassembly, build outputs and copies of third-party trees. Paths in
+build outputs and copies of third-party trees. Paths in
 the notes use `$WORK`, `$PROJECT` and `$HOME` placeholders and some scripts
 refer to input files (for example a private NVM dump or an extracted Windows
 driver) that you must supply yourself; they will not run as-is.

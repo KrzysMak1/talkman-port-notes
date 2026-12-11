@@ -71,10 +71,10 @@ for row in image['owner_calibration']:
 for name in ['vendor.img','system.img']:cp(OUT/name,'images/'+name)
 boot_image=D/'images/unchanged-live-boot-partition.img'
 with boot_image.open('wb')as f:subprocess.run(A+['exec-out','cat','/dev/block/mmcblk0p37'],stdout=f,stderr=subprocess.PIPE,check=True,timeout=50)
-assert digest(boot_image)=='568229f527d2ca23d0f0c3ccd2d7542f6f1076c70515c2a696ddd4aed5ad27fe'
+assert digest(boot_image)=='<SHA>'
 for name in ['af-before.so','worker-before']:cp(P/'private'/name,'rollback/private/'+name)
 for name in ['rollback_pair.py','pair-installation.json','helper-installs.json']:cp(P/name,'rollback/'+name)
-state=dict(**phone,helper_sha256=final['sha256'],worker_sha256='d027347a70bd650c4381aac31a6980fcfefc7c04fff9349e30318b09842c3d71',protocol=3,boot_sha256=digest(boot_image),payloads=payloads,diagnostic_version=13,real_camera_cases=len(live['cases'])+len(extended['cases']),final_helper_monitor_samples=len(stable),final_helper_monitor_elapsed_seconds=round(stable[-1]['elapsed']-stable[0]['elapsed'],2),unplanned_reboot_observed_before_lock_refactor=True,unplanned_reboot_user_confirmed=True,reboot_root_cause_proven=False,post_refactor_cases_without_reboot=True,images_flashed=False,new_photos_saved=False,complete_Windows_parity=False,base_checkpoint=str(R/'outputs/camera-coordinate-20261106'))
+state=dict(**phone,helper_sha256=final['sha256'],worker_sha256='<SHA>',protocol=3,boot_sha256=digest(boot_image),payloads=payloads,diagnostic_version=13,real_camera_cases=len(live['cases'])+len(extended['cases']),final_helper_monitor_samples=len(stable),final_helper_monitor_elapsed_seconds=round(stable[-1]['elapsed']-stable[0]['elapsed'],2),unplanned_reboot_observed_before_lock_refactor=True,unplanned_reboot_user_confirmed=True,reboot_root_cause_proven=False,post_refactor_cases_without_reboot=True,images_flashed=False,new_photos_saved=False,complete_Windows_parity=False,base_checkpoint=str(R/'outputs/camera-coordinate-20261106'))
 (D/'phone-state.json').write_text(json.dumps(state,indent=2)+'\n')
 (D/'README.txt').write_text('''Lumia 950: oryginalny autofocus z rzeczywistą analizą jasności klatki.
 Szczegóły i ograniczenia: CURRENT.md. Źródła i techniczna kontynuacja: sources/ i CONTINUATION.md.

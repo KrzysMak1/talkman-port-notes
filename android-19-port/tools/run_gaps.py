@@ -5,7 +5,7 @@ import getpass, importlib.util, os, subprocess, sys
 W = '$WORK'
 spec = importlib.util.spec_from_file_location('tp', W + '/tel2-20261206/gaps/tests/test-phones.py')
 tp = importlib.util.module_from_spec(spec); sys.argv = ['test-phones.py'] + sys.argv[1:]; spec.loader.exec_module(tp)
-LF = os.path.expanduser('~/Lumia950/projekt/work/android-19-port/telephony-20261206/.lumia_num')
+LF = os.environ.get('LUMIA_NUMBER_FILE', '')
 nums = {'Lumii': open(LF).read().strip() if os.path.exists(LF) else '', 'Infinixa': '<PHONE>'}
 getpass.getpass = lambda prompt='': next(v for k, v in nums.items() if k in prompt)
 sys.stdin.isatty = lambda: True
