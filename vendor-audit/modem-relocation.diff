@@ -1,0 +1,305 @@
+--- work/vendor-audit/vendor-overflow-before/prepare_vendor.py
++++ work/prepare_vendor.py
+@@ -20,6 +20,19 @@
+ BANNED = re.compile(r'imx377|ov5693|nanohub|activity\.napp|double_twist\.napp|pickup_gesture\.napp|sig_motion\.napp|napp_list\.cfg|fpctzappfingerprint|fingerprint\.bullhead|lib_fpc_tac_shared|context_hub\.default|omadm|DCMO|DMConfigUpdate|entitlement|LifeTimer|libsensor_lge_cal|sensors\.qcom|sensors\.ssc|libactuator_lc898212xd|brcb032gwz|m24c64s|experimental2016|tof\.vl6180|activity_recognition|privapp-permissions-bullhead', re.I)
+ EXCLUDED = {'vendor/lib64/libmmcamera2_q3a_core.so', 'vendor/lib64/libmmcamera2_stats_algorithm.so','vendor/lib/libgoog_rownr.so','vendor/lib/libgoog_eis_armeabi-v7a.so'}
+ XML_DESTS = {f'{p}/etc/camera/{f}' for p in ['system','vendor'] for f in ['msm8992_camera.xml','mot_imx230_chromatix.xml']}
++# Exactly these existing modem payloads move storage to system after a proven
++# vendor-image overflow. Their logical vendor paths and source bytes stay fixed.
++MODEM_FIRMWARE_FILES = (
++    'modem.mdt', 'modem.b00', 'modem.b01', 'modem.b03', 'modem.b04',
++    'modem.b05', 'modem.b06', 'modem.b07', 'modem.b08', 'modem.b09',
++    'modem.b10', 'modem.b11', 'modem.b12', 'modem.b13', 'modem.b14',
++    'modem.b18', 'modem.b19', 'modem.b20', 'modem.b22',
++)
++assert len(MODEM_FIRMWARE_FILES) == len(set(MODEM_FIRMWARE_FILES)) == 19
++MODEM_STORAGE = {
++    'vendor/firmware/' + name: 'system/etc/firmware/talkman/' + name
++    for name in MODEM_FIRMWARE_FILES
++}
+ DAEMONS = set('ATFWD-daemon btnvtool cnd cnss-daemon ims_rtp_daemon imsdatadaemon imsqmidaemon irsc_util loc_launcher location-mq lowi-server msm_irqbalance thermal-engine netmgrd nl_listener pm-proxy pm-service qmakernote-xtract qmuxd rmt_storage subsystem_ramdump'.split())
+ SOURCE_BUILT = set('libtime_genoff.so libaudioroute.so libgps.utils.so libloc_core.so libloc_eng.so librmnetctl.so librilutils.so libcld80211.so libwpa_client.so libsensor.so libstagefright.so libstagefright_foundation.so libart.so libart-compiler.so libRS_internal.so libbcinfo.so libcompiler_rt.so libchrome.so libprotobuf-cpp-lite.so libtinyxml2.so libc.so libm.so libdl.so liblog.so libutils.so libcutils.so libc++.so libstdc++.so libz.so libbase.so libbinder.so libhwbinder.so libhidlbase.so libhidltransport.so libhardware.so libhardware_legacy.so libsync.so libui.so libgui.so libcamera_client.so libcamera_metadata.so libmmcamera_interface.so libmmjpeg_interface.so libqomx_core.so libqdMetaData.so libstagefrighthw.so libmedia.so libaudioclient.so libandroid.so libnativewindow.so libion.so libicuuc.so libicui18n.so libssl.so libcrypto.so libexpat.so libjpeg.so libpng.so libsqlite.so libprocessgroup.so libselinux.so libvndksupport.so libbacktrace.so libunwind.so libvorbisidec.so libfmq.so libhidlmemory.so libhidlallocatorutils.so libmemtrack.so libRS.so libRSCpuRef.so libspeexresampler.so libtinyalsa.so libtinyxml.so libaudio-resampler.so libqcomvoiceprocessing.so libqcomvisualizer.so libqcompostprocbundle.so libeffects.so libnbaio.so libsoundtrigger.so libandroid_runtime.so libnativehelper.so libEGL.so libGLESv1_CM.so libGLESv2.so libril.so libnetutils.so libnl.so'.split())
+ CACHE={}
+@@ -77,6 +90,8 @@
+     if re.fullmatch(r'vendor/lib(?:64)?/libEGL_adreno\.so',dest):return [LOCAL_VENDOR/dest.removeprefix('vendor/').replace('/libEGL_adreno.so','/egl/libEGL_adreno.so')]
+     if dest.startswith('system/etc/acdbdata/'):
+         return [FIRMWARE/'acdb'/pathlib.Path(dest).name]
++    if dest in MODEM_STORAGE:
++        paths.extend([LOCAL_SYSTEM/MODEM_STORAGE[dest], LOCAL_SYSTEM/('system/' + MODEM_STORAGE[dest])])
+     if donor_priority:paths.append(CLARK/dest)
+     if dest.startswith('vendor/'):
+         paths.append(LOCAL_VENDOR/dest.removeprefix('vendor/'))
+@@ -223,6 +238,9 @@
+     source=selected[dest]
+     reason='Clark matched camera/thermal stack and dependency closure' if source and CLARK.resolve() in source.resolve().parents else 'upstream extraction manifest or required ELF dependency'
+     row=install(dest,source,reason)
++    if dest in MODEM_STORAGE:
++        row['storage_destination'] = MODEM_STORAGE[dest]
++        row['runtime_symlink'] = '/' + MODEM_STORAGE[dest]
+     if dest=='vendor/firmware/mba.mbn' and source:
+         # pil-msa.c requests mba.mbn then unwraps ELF32 PT_LOAD when present.
+         raw=source.read_bytes();assert raw[:5]==b'\x7fELF\x01'
+@@ -258,7 +276,16 @@
+         module_records.append(row)
+     if okay:module_blocks.append((name,block))
+ modules=sorted(x[0] for x in module_blocks)
+-(VENDOR/'Android.mk').write_text('# Reconstructed from public community module definitions; source files and hashes in vendor-provenance.json.\nLOCAL_PATH := $(call my-dir)\nifeq ($(TARGET_DEVICE),talkman)\n\n'+'\n'.join(x[1] for x in module_blocks)+'\nendif\n')
++(VENDOR/'modem-firmware-files.txt').write_text('\n'.join(MODEM_FIRMWARE_FILES) + '\n')
++modem_symlinks = r'''
++# Payload storage is system; the kernel keeps the same vendor firmware names.
++# Keep the path saved above: BUILD_PREBUILT includes may change LOCAL_PATH.
++TALKMAN_MODEM_FIRMWARE_FILES := $(strip $(shell cat $(TALKMAN_VENDOR_PATH)/modem-firmware-files.txt))
++$(foreach talkman_modem_name,$(TALKMAN_MODEM_FIRMWARE_FILES),\
++    $(call symlink-file,$(TARGET_OUT)/etc/firmware/talkman/$(talkman_modem_name),/system/etc/firmware/talkman/$(talkman_modem_name),$(TARGET_OUT_VENDOR)/firmware/$(talkman_modem_name)))
++ALL_DEFAULT_INSTALLED_MODULES += $(addprefix $(TARGET_OUT_VENDOR)/firmware/,$(TALKMAN_MODEM_FIRMWARE_FILES))
++'''
++(VENDOR/'Android.mk').write_text('# Reconstructed from public community module definitions; source files and hashes in vendor-provenance.json.\nTALKMAN_VENDOR_PATH := $(call my-dir)\nLOCAL_PATH := $(TALKMAN_VENDOR_PATH)\nifeq ($(TARGET_DEVICE),talkman)\n\n'+'\n'.join(x[1] for x in module_blocks)+modem_symlinks+'\nendif\n')
+ (VENDOR/'Android.bp').write_text('soong_namespace {\n}\n')
+ (VENDOR/'BoardConfigVendor.mk').write_text('# ELF prebuilts retain the original explicit PRODUCT_COPY_FILES layout.\n# This is the Android 11 opt-in for the existing proprietary COPY_FILES approach.\nBUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true\n')
+ groups=collections.defaultdict(list)
+@@ -281,7 +308,8 @@
+         dest=row['destination']
+         if dest in XML_DESTS:continue
+         source='vendor/msft/talkman/proprietary/'+row['vendor_source']
+-        partition,rest=dest.split('/',1)
++        storage_dest = row.get('storage_destination', dest)
++        partition,rest=storage_dest.split('/',1)
+         target={'vendor':'$(TARGET_COPY_OUT_VENDOR)','system':'$(TARGET_COPY_OUT_SYSTEM)','product':'$(TARGET_COPY_OUT_PRODUCT)'}[partition]+'/'+rest
+         if row['status']=='missing':content+='# REQUIRED SOURCE NOT AVAILABLE: '+source+' -> '+dest+'\n'
+         copies.append(source+':'+target)
+@@ -291,7 +319,7 @@
+ baseline={x.strip() for x in baseline_path.read_text().splitlines() if x.strip() and not x.strip().startswith('#')}
+ extra=sorted(active-baseline);excluded=sorted(baseline&EXCLUDED)
+ missing=[r['destination'] for r in entries if r['status']=='missing']
+-provenance={'device_revision':'e33ff2c731eacefe9f827f9bd8bc404e4c75c86e','clark_revision':CLARK_REF,'firmware_revision':FIRMWARE_REF,'manifest_entries':len(listed),'active_destinations':len(active),'xml_installed_by_modules':sorted(XML_DESTS),'excluded_unused_64bit_camera':excluded,'additional_camera_dependency_destinations':extra,'files':entries,'modules':module_records,'missing_destinations':missing,'missing_module_sources':missing_modules,'shared_provider_selection':selection_notes}
++provenance={'device_revision':'e33ff2c731eacefe9f827f9bd8bc404e4c75c86e','clark_revision':CLARK_REF,'firmware_revision':FIRMWARE_REF,'manifest_entries':len(listed),'active_destinations':len(active),'xml_installed_by_modules':sorted(XML_DESTS),'excluded_unused_64bit_camera':excluded,'additional_camera_dependency_destinations':extra,'files':entries,'modules':module_records,'missing_destinations':missing,'missing_module_sources':missing_modules,'shared_provider_selection':selection_notes,'modem_firmware_files':list(MODEM_FIRMWARE_FILES)}
+ (REPORTS/'vendor-provenance.json').write_text(json.dumps(provenance,indent=2)+'\n')
+ (REPORTS/'missing-vendor-files.txt').write_text('\n'.join(missing)+'\n')
+ (REPORTS/'additional-vendor-files.txt').write_text('\n'.join(extra)+'\n')
+--- work/vendor-audit/vendor-overflow-before/Android.mk
++++ work/android/vendor/msft/talkman/Android.mk
+@@ -1,5 +1,6 @@
+ # Reconstructed from public community module definitions; source files and hashes in vendor-provenance.json.
+-LOCAL_PATH := $(call my-dir)
++TALKMAN_VENDOR_PATH := $(call my-dir)
++LOCAL_PATH := $(TALKMAN_VENDOR_PATH)
+ ifeq ($(TARGET_DEVICE),talkman)
+ 
+ include $(CLEAR_VARS)
+@@ -103,4 +104,11 @@
+ LOCAL_VENDOR_MODULE := true
+ include $(BUILD_PREBUILT)
+ 
++# Payload storage is system; the kernel keeps the same vendor firmware names.
++# Keep the path saved above: BUILD_PREBUILT includes may change LOCAL_PATH.
++TALKMAN_MODEM_FIRMWARE_FILES := $(strip $(shell cat $(TALKMAN_VENDOR_PATH)/modem-firmware-files.txt))
++$(foreach talkman_modem_name,$(TALKMAN_MODEM_FIRMWARE_FILES),\
++    $(call symlink-file,$(TARGET_OUT)/etc/firmware/talkman/$(talkman_modem_name),/system/etc/firmware/talkman/$(talkman_modem_name),$(TARGET_OUT_VENDOR)/firmware/$(talkman_modem_name)))
++ALL_DEFAULT_INSTALLED_MODULES += $(addprefix $(TARGET_OUT_VENDOR)/firmware/,$(TALKMAN_MODEM_FIRMWARE_FILES))
++
+ endif
+--- work/vendor-audit/vendor-overflow-before/talkman-vendor.mk
++++ work/android/vendor/msft/talkman/talkman-vendor.mk
+@@ -68,25 +68,25 @@
+     vendor/msft/talkman/proprietary/vendor/firmware/leia_pm4_470.fw:$(TARGET_COPY_OUT_VENDOR)/firmware/leia_pm4_470.fw \
+     vendor/msft/talkman/proprietary/vendor/firmware/mba.b00:$(TARGET_COPY_OUT_VENDOR)/firmware/mba.b00 \
+     vendor/msft/talkman/proprietary/vendor/firmware/mba.mbn:$(TARGET_COPY_OUT_VENDOR)/firmware/mba.mbn \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b00:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b00 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b01:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b01 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b03:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b03 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b04:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b04 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b05:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b05 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b06:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b06 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b07:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b07 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b08:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b08 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b09:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b09 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b10:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b10 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b11:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b11 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b12:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b12 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b13:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b13 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b14:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b14 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b18:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b18 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b19:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b19 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b20:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b20 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.b22:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.b22 \
+-    vendor/msft/talkman/proprietary/vendor/firmware/modem.mdt:$(TARGET_COPY_OUT_VENDOR)/firmware/modem.mdt \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b00:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b00 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b01:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b01 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b03:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b03 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b04:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b04 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b05:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b05 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b06:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b06 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b07:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b07 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b08:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b08 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b09:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b09 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b10:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b10 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b11:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b11 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b12:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b12 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b13:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b13 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b14:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b14 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b18:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b18 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b19:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b19 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b20:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b20 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.b22:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.b22 \
++    vendor/msft/talkman/proprietary/vendor/firmware/modem.mdt:$(TARGET_COPY_OUT_SYSTEM)/etc/firmware/talkman/modem.mdt \
+     vendor/msft/talkman/proprietary/vendor/firmware/nvm_tlv_3.2.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/nvm_tlv_3.2.bin \
+     vendor/msft/talkman/proprietary/vendor/firmware/otp30.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/otp30.bin \
+     vendor/msft/talkman/proprietary/vendor/firmware/qcdsp1v28992.mbn:$(TARGET_COPY_OUT_VENDOR)/firmware/qcdsp1v28992.mbn \
+--- work/vendor-audit/vendor-overflow-before/extract-files.sh
++++ work/android/device/msft/talkman/extract-files.sh
+@@ -51,6 +51,59 @@
+ 
+ mkdir -p "${OUT_BASE}"
+ 
++# Runtime vendor aliases for exactly these files now point to system storage.
++# Their proprietary source paths stay vendor/firmware/<name>.
++MODEM_FIRMWARE_FILES=(
++  modem.mdt modem.b00 modem.b01 modem.b03 modem.b04 modem.b05 modem.b06
++  modem.b07 modem.b08 modem.b09 modem.b10 modem.b11 modem.b12 modem.b13
++  modem.b14 modem.b18 modem.b19 modem.b20 modem.b22
++)
++
++# Resolve every offline symlink inside the supplied dump. Absolute link targets
++# are rooted in the dump, never in the host's /system or another host path.
++resolve_dump_file() {
++  python3 - "$@" <<'PY'
++import os, pathlib, sys
++
++root = pathlib.Path(sys.argv[1]).resolve(strict=True)
++for relative in sys.argv[2:]:
++    current = root
++    pending = list(pathlib.PurePosixPath(relative).parts)
++    links = 0
++    valid = True
++    while pending:
++        part = pending.pop(0)
++        if part in ("", ".", "/"):
++            continue
++        if part == "..":
++            if current == root:
++                valid = False
++                break
++            current = current.parent
++            continue
++        candidate = current / part
++        try:
++            if candidate.is_symlink():
++                links += 1
++                if links > 40:
++                    valid = False
++                    break
++                target = os.readlink(candidate)
++                if target.startswith("/"):
++                    current = root
++                pending = list(pathlib.PurePosixPath(target).parts) + pending
++            else:
++                current = candidate
++        except OSError:
++            valid = False
++            break
++    if valid and current.is_file() and not current.is_symlink():
++        print(current)
++        sys.exit(0)
++sys.exit(1)
++PY
++}
++
+ copy_one() {
+   local dest="$1"
+   dest="${dest#/}"
+@@ -65,29 +118,37 @@
+     return 0
+   fi
+ 
+-  local src_file=""
++  local src_file="" storage="" name
++  for name in "${MODEM_FIRMWARE_FILES[@]}"; do
++    if [[ "${dest}" == "vendor/firmware/${name}" ]]; then
++      storage="system/etc/firmware/talkman/${name}"
++      break
++    fi
++  done
++  local -a source_paths=()
++  if [[ -n "${storage}" ]]; then
++    # Normal dump and system-as-root layouts; prefer the real system payload.
++    source_paths+=("${storage}" "system/${storage}")
++  fi
++  source_paths+=("${dest}" "system/${dest}")
+   if [[ -n "${SRC}" ]]; then
+-    if [[ -f "${SRC}/${dest}" ]]; then
+-      src_file="${SRC}/${dest}"
+-    elif [[ -f "${SRC}/system/${dest}" ]]; then
+-      src_file="${SRC}/system/${dest}"
+-    elif [[ "${dest}" == vendor/* && -f "${SRC}/${dest}" ]]; then
+-      src_file="${SRC}/${dest}"
+-    elif [[ "${dest}" == vendor/* && -f "${SRC}/system/${dest}" ]]; then
+-      src_file="${SRC}/system/${dest}"
+-    else
++    if ! src_file="$(resolve_dump_file "${SRC}" "${source_paths[@]}")"; then
+       echo "missing in dump: ${dest}" >&2
+       return 1
+     fi
+   else
+-    local tmp
++    local tmp relative pulled=0
+     tmp="$(mktemp)"
+-    if ! adb pull "/${dest}" "${tmp}" >/dev/null 2>&1; then
+-      if ! adb pull "/system/${dest}" "${tmp}" >/dev/null 2>&1; then
+-        rm -f "${tmp}"
+-        echo "missing on device: ${dest}" >&2
+-        return 1
++    for relative in "${source_paths[@]}"; do
++      if adb pull "/${relative}" "${tmp}" >/dev/null 2>&1; then
++        pulled=1
++        break
+       fi
++    done
++    if [[ "${pulled}" -eq 0 ]]; then
++      rm -f "${tmp}"
++      echo "missing on device: ${dest}" >&2
++      return 1
+     fi
+     src_file="${tmp}"
+   fi
+--- work/vendor-audit/vendor-overflow-before/setup-makefiles.sh
++++ work/android/device/msft/talkman/setup-makefiles.sh
+@@ -62,6 +62,39 @@
+                 pass
+             copy_dests.add(dest.rstrip("\\").strip())
+ 
++# Exactly nineteen modem payloads are stored in system with runtime vendor
++# aliases. Validate the ledger and registration before normalizing paths.
++modem_names = (
++    "modem.mdt", "modem.b00", "modem.b01", "modem.b03", "modem.b04",
++    "modem.b05", "modem.b06", "modem.b07", "modem.b08", "modem.b09",
++    "modem.b10", "modem.b11", "modem.b12", "modem.b13", "modem.b14",
++    "modem.b18", "modem.b19", "modem.b20", "modem.b22",
++)
++ledger = (mk_dir / "modem-firmware-files.txt").read_text().splitlines()
++if len(ledger) != 19 or len(set(ledger)) != 19 or set(ledger) != set(modem_names):
++    sys.exit("modem firmware ledger must contain exactly the nineteen expected basenames")
++storage_to_logical = {
++    "system/etc/firmware/talkman/" + name: "vendor/firmware/" + name
++    for name in modem_names
++}
++storage_seen = {p for p in copy_dests if p.startswith("system/etc/firmware/talkman/")}
++if storage_seen != set(storage_to_logical):
++    sys.exit("modem storage COPY_FILES do not match the nineteen-entry symlink ledger")
++if set(storage_to_logical.values()) & copy_dests:
++    sys.exit("modem runtime aliases must not also be regular vendor COPY_FILES")
++android_mk = (mk_dir / "Android.mk").read_text()
++registration = " ".join(android_mk.replace("\\\n", " ").split())
++required = [
++    "TALKMAN_VENDOR_PATH := $(call my-dir)",
++    "TALKMAN_MODEM_FIRMWARE_FILES := $(strip $(shell cat $(TALKMAN_VENDOR_PATH)/modem-firmware-files.txt))",
++    "$(foreach talkman_modem_name,$(TALKMAN_MODEM_FIRMWARE_FILES), $(call symlink-file,$(TARGET_OUT)/etc/firmware/talkman/$(talkman_modem_name),/system/etc/firmware/talkman/$(talkman_modem_name),$(TARGET_OUT_VENDOR)/firmware/$(talkman_modem_name)))",
++    "ALL_DEFAULT_INSTALLED_MODULES += $(addprefix $(TARGET_OUT_VENDOR)/firmware/,$(TALKMAN_MODEM_FIRMWARE_FILES))",
++]
++if any(needle not in registration for needle in required):
++    sys.exit("modem symlink registration or explicit system prerequisites are missing")
++copy_dests = {storage_to_logical.get(p, p) for p in copy_dests}
++print("modem storage paths / runtime aliases:", len(storage_seen), "/", len(ledger))
++
+ # camera/Android.mk builds these ETC modules from device camera/ sources.
+ # Count their installed destinations without duplicating PRODUCT_COPY_FILES.
+ copy_dests.update({
