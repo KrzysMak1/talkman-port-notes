@@ -1,0 +1,369 @@
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -13,6 +13,7 @@
+ import android.net.LocalSocketAddress;
+ import android.os.Build;
+ import android.os.Looper;
++import android.os.SystemClock;
+ import android.preference.PreferenceManager;
+ import android.system.Os;
+ import android.util.Log;
+@@ -29,7 +30,6 @@
+ import java.io.FileOutputStream;
+ import java.io.InputStream;
+ import java.io.OutputStream;
+-import java.lang.reflect.Field;
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+ import java.util.Collections;
+@@ -555,9 +555,12 @@
+         FileDescriptor out = null;
+         Packet ref = frames[0];
+         try {
++            String fast = arcFastMode();
++            long boundsStart = stageStart(fast);
+             BitmapFactory.Options o = new BitmapFactory.Options();
+             o.inJustDecodeBounds = true;
+             BitmapFactory.decodeByteArray(baseJpeg, 0, baseJpeg.length, o);
++            stage(boundsStart, s, what, "bounds");
+             boolean rotated = o.outWidth < o.outHeight;
+             int jw = rotated ? o.outHeight : o.outWidth, jh = rotated ? o.outWidth : o.outHeight;
+             Rect win = window(ref.camera, jw, jh);
+@@ -568,12 +571,14 @@
+             boolean artistic = mode == 3 && artisticWanted();
+             int status = callFrames(frames, mode, out, artistic);
+             if (status != 0) { Log.w(TAG, what + "_FALLBACK capture=" + s + " service status " + status); return null; }
+-            byte[] encoded = encodeWindow(out, ref, win, jw, jh, 0);
+-            byte[] result = copyExif(context, baseJpeg, encoded, rotated ? ref.orientation : 0);
++            ExifInterface source = exifSource(baseJpeg, fast, s, what);
++            byte[] result = encodeWindow(context, out, ref.width, ref.height, win, jw, jh, 0,
++                    baseJpeg, source, rotated ? ref.orientation : 0, fast, s, what);
+             if (artistic) {
+                 long size = Os.fstat(out).st_size;
+                 if (size == 2L * outBytes) {
+-                    byte[] art = copyExif(context, baseJpeg, encodeWindow(out, ref, win, jw, jh, outBytes), rotated ? ref.orientation : 0);
++                    byte[] art = encodeWindow(context, out, ref.width, ref.height, win, jw, jh, outBytes,
++                            baseJpeg, source, rotated ? ref.orientation : 0, fast, s, "Artistic");
+                     artisticOf.put(result, art);
+                     Log.i(TAG, "HDR_ARTISTIC capture=" + s + " bytes=" + art.length);
+                 } else Log.i(TAG, "HDR_ARTISTIC capture=" + s + " none (service returned Natural only)");
+@@ -589,8 +594,29 @@
+         }
+     }
+ 
+-    private static byte[] encodeWindow(FileDescriptor out, Packet p, Rect win, int tw, int th, long offset) throws Exception {
+-        int outBytes = p.width * p.height * 3 / 2;
++    private static byte[] encodeWindow(Context context, FileDescriptor out, int width, int height,
++                                       Rect win, int tw, int th, long offset, byte[] baseJpeg,
++                                       ExifInterface source, int rotation, String fast, long capture,
++                                       String render) throws Exception {
++        if ("verify2".equals(fast)) {
++            byte[] baseline = encodeWindow(context, out, width, height, win, tw, th, offset,
++                    baseJpeg, null, rotation, "0", capture, render);
++            byte[] candidate;
++            try {
++                candidate = encodeWindow(context, out, width, height, win, tw, th, offset,
++                        baseJpeg, source, rotation, "2", capture, render);
++            } catch (Exception e) {
++                Log.w(TAG, "ARC_APP_VERIFY capture=" + capture + " render=" + render + " failed", e);
++                return baseline;
++            }
++            boolean same = java.util.Arrays.equals(baseline, candidate);
++            Log.i(TAG, "ARC_APP_VERIFY capture=" + capture + " render=" + render
++                    + " same=" + same
++                    + " old_bytes=" + baseline.length + " new_bytes=" + candidate.length);
++            return same ? candidate : baseline;
++        }
++        long started = stageStart(fast);
++        int outBytes = width * height * 3 / 2;
+         byte[] nv = new byte[outBytes];
+         int done = 0;
+         while (done < outBytes) {
+@@ -598,13 +624,69 @@
+             if (n <= 0) throw new IllegalStateException("short NV12");
+             done += n;
+         }
+-        for (int i = p.width * p.height; i + 1 < outBytes; i += 2) { byte t = nv[i]; nv[i] = nv[i + 1]; nv[i + 1] = t; }
+-        YuvImage yuv = new YuvImage(nv, ImageFormat.NV21, p.width, p.height, null);
+-        return jpegFor(yuv, win, tw, th);
++        stage(started, capture, render, "pread");
++        started = stageStart(fast);
++        // YuvImage rounds NV21 crops to even coordinates. Share its input
++        // samples only when the requested crop is already within that ABI.
++        boolean evenCrop = ((width | height | win.left | win.top | win.width() | win.height()) & 1) == 0;
++        if ("2".equals(fast) && evenCrop && win.left >= 0 && win.top >= 0
++                && win.right <= width && win.bottom <= height) {
++            LumiaArcJpeg.swapCrop(nv, width, height, win.left, win.top, win.width(), win.height());
++        } else {
++            for (int i = width * height; i + 1 < outBytes; i += 2) { byte t = nv[i]; nv[i] = nv[i + 1]; nv[i + 1] = t; }
++        }
++        stage(started, capture, render, "uv_swap");
++        YuvImage yuv = new YuvImage(nv, ImageFormat.NV21, width, height, null);
++        byte[] encoded = jpegFor(yuv, win, tw, th, fast, capture, render);
++        started = stageStart(fast);
++        if (source != null) {
++            try {
++                byte[] result = LumiaArcJpeg.writeExif(source, encoded, rotation);
++                stage(started, capture, render, "exif_memory");
++                return result;
++            } catch (Exception e) {
++                Log.w(TAG, "ARC_APP_EXIF_FALLBACK capture=" + capture + " render=" + render, e);
++            }
++        }
++        byte[] result = copyExif(context, baseJpeg, encoded, rotation);
++        stage(started, capture, render, "exif_file");
++        return result;
++    }
++
++    private static String arcFastMode() {
++        try {
++            Class<?> sp = Class.forName("android.os.SystemProperties");
++            return (String) sp.getMethod("get", String.class, String.class)
++                    .invoke(null, "persist.camera.talkman.arcfast", "0");
++        } catch (Exception e) {
++            return "0";
++        }
++    }
++
++    private static long stageStart(String mode) {
++        return "trace".equals(mode) || "2".equals(mode) || "verify2".equals(mode) ? SystemClock.elapsedRealtimeNanos() : 0;
++    }
++
++    private static void stage(long start, long capture, String render, String stage) {
++        if (start != 0) Log.i(TAG, "ARC_APP_STAGE capture=" + capture + " render=" + render
++                + " stage=" + stage + " wall_us=" + (SystemClock.elapsedRealtimeNanos() - start) / 1000);
++    }
++
++    private static ExifInterface exifSource(byte[] base, String fast, long capture, String render) {
++        if (!"2".equals(fast) && !"verify2".equals(fast)) return null;
++        long started = stageStart(fast);
++        try {
++            return new ExifInterface(new ByteArrayInputStream(base));
++        } catch (Exception e) {
++            Log.w(TAG, "ARC_APP_EXIF_FALLBACK capture=" + capture + " render=" + render, e);
++            return null;
++        } finally {
++            stage(started, capture, render, "exif_source");
++        }
+     }
+ 
+     /** R14 Artistic rendering (Windows .nar ArtisticHDR): second original HDR run with Config[Artistic].
+-     *  Off unless persist.debug.lumia.hdr_artistic=1 (doubles the HDR processing time; not yet verified on the phone). */
++     *  Off unless persist.debug.lumia.hdr_artistic=1. */
+     static boolean artisticWanted() {
+         try {
+             Class<?> sp = Class.forName("android.os.SystemProperties");
+@@ -777,17 +859,24 @@
+     }
+ 
+     /** JPEG of the window, scaled to the target size when it differs. */
+-    private static byte[] jpegFor(YuvImage yuv, Rect win, int tw, int th) throws Exception {
++    private static byte[] jpegFor(YuvImage yuv, Rect win, int tw, int th, String fast,
++                                  long capture, String render) throws Exception {
++        long started = stageStart(fast);
+         ByteArrayOutputStream encoded = new ByteArrayOutputStream(8 << 20);
+         if (!yuv.compressToJpeg(win, 95, encoded)) throw new IllegalStateException("encode");
++        stage(started, capture, render, "yuv_jpeg");
+         if (win.width() == tw && win.height() == th) return encoded.toByteArray();
++        started = stageStart(fast);
+         byte[] full = encoded.toByteArray();
+         android.graphics.Bitmap b = BitmapFactory.decodeByteArray(full, 0, full.length);
+         android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(b, tw, th, true);
+         b.recycle();
++        stage(started, capture, render, "decode_scale");
++        started = stageStart(fast);
+         ByteArrayOutputStream out = new ByteArrayOutputStream(8 << 20);
+         scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, out);
+         scaled.recycle();
++        stage(started, capture, render, "bitmap_jpeg");
+         return out.toByteArray();
+     }
+ 
+@@ -829,9 +918,12 @@
+         FileDescriptor out = null;
+         Packet cropped = null;
+         try {
++            String fast = arcFastMode();
++            long boundsStart = stageStart(fast);
+             BitmapFactory.Options o = new BitmapFactory.Options();
+             o.inJustDecodeBounds = true;
+             BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, o);
++            stage(boundsStart, s, "ARC", "bounds");
+             boolean rotated = o.outWidth < o.outHeight;
+             int jw = rotated ? o.outHeight : o.outWidth, jh = rotated ? o.outWidth : o.outHeight;
+             Rect win = window(p.camera, jw, jh);
+@@ -853,19 +945,9 @@
+             }
+             int ow = arcZoom ? jw : src.width, oh = arcZoom ? jh : src.height;
+             win = arcZoom ? new Rect(0, 0, ow, oh) : zoomWindow(win, p.zoom);
+-            int outBytes = ow * oh * 3 / 2;
+             if (status != 0) { Log.w(TAG, "ARC_FALLBACK capture=" + s + " service status " + status + (windowIn ? " window16x9" : "") + (arcZoom ? " arczoom" : "")); return jpeg; }
+-            byte[] nv = new byte[outBytes];
+-            int done = 0;
+-            while (done < outBytes) {
+-                int n = Os.pread(out, nv, done, outBytes - done, done);
+-                if (n <= 0) throw new IllegalStateException("short NV12");
+-                done += n;
+-            }
+-            // NV12 (U,V) -> NV21 (V,U) for YuvImage
+-            for (int i = ow * oh; i + 1 < outBytes; i += 2) { byte t = nv[i]; nv[i] = nv[i + 1]; nv[i + 1] = t; }
+-            YuvImage yuv = new YuvImage(nv, ImageFormat.NV21, ow, oh, null);
+-            byte[] result = copyExif(context, jpeg, jpegFor(yuv, win, jw, jh), rotated ? p.orientation : 0);
++            byte[] result = encodeWindow(context, out, ow, oh, win, jw, jh, 0,
++                    jpeg, exifSource(jpeg, fast, s, "ARC"), rotated ? p.orientation : 0, fast, s, "ARC");
+             Log.i(TAG, "ARC_APPLIED capture=" + s + " camera=" + p.camera + " zoom=" + p.zoom + (windowIn ? " input=5344x3008" : "") + (arcZoom ? " arc_scaler=" + ow + "x" + oh : "") + " window=" + win.toShortString()
+                     + " bytes=" + result.length + " ms=" + (System.currentTimeMillis() - start));
+             return result;
+@@ -973,26 +1055,7 @@
+             try (FileOutputStream f = new FileOutputStream(tmp)) { f.write(encoded); }
+             ExifInterface src = new ExifInterface(new ByteArrayInputStream(original));
+             ExifInterface dst = new ExifInterface(tmp.getPath());
+-            for (Field field : ExifInterface.class.getFields()) {
+-                if (!field.getName().startsWith("TAG_") || field.getType() != String.class) continue;
+-                String tag = (String) field.get(null);
+-                String v = src.getAttribute(tag);
+-                if (v == null) continue;
+-                switch (tag) {
+-                    case ExifInterface.TAG_IMAGE_WIDTH: case ExifInterface.TAG_IMAGE_LENGTH:
+-                    case ExifInterface.TAG_PIXEL_X_DIMENSION: case ExifInterface.TAG_PIXEL_Y_DIMENSION:
+-                    case ExifInterface.TAG_JPEG_INTERCHANGE_FORMAT: case ExifInterface.TAG_JPEG_INTERCHANGE_FORMAT_LENGTH:
+-                    case ExifInterface.TAG_THUMBNAIL_IMAGE_WIDTH: case ExifInterface.TAG_THUMBNAIL_IMAGE_LENGTH:
+-                    case ExifInterface.TAG_ORIENTATION:
+-                        continue;
+-                }
+-                try { dst.setAttribute(tag, v); } catch (Exception ignored) {}
+-            }
+-            int o = rotation == 90 ? ExifInterface.ORIENTATION_ROTATE_90 : rotation == 180 ? ExifInterface.ORIENTATION_ROTATE_180
+-                    : rotation == 270 ? ExifInterface.ORIENTATION_ROTATE_270 : ExifInterface.ORIENTATION_NORMAL;
+-            String srcOrientation = src.getAttribute(ExifInterface.TAG_ORIENTATION);
+-            dst.setAttribute(ExifInterface.TAG_ORIENTATION, rotation != 0 || srcOrientation == null ? String.valueOf(o) : srcOrientation);
+-            dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Aparat Lumia / Windows ARC");
++            LumiaArcJpeg.copyTags(src, dst, rotation);
+             dst.saveAttributes();
+             byte[] all = new byte[(int) tmp.length()];
+             try (FileInputStream in = new FileInputStream(tmp)) {
+--- /dev/null
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaArcJpeg.java
+@@ -0,0 +1,109 @@
++package net.sourceforge.opencamera;
++
++import androidx.exifinterface.media.ExifInterface;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++
++/** Lossless preparation of a Windows ARC render for the existing JPEG writer. */
++final class LumiaArcJpeg {
++    private LumiaArcJpeg() {}
++
++    /** Only the even crop's chroma pairs reach YuvImage. Leave the luma and stride intact. */
++    static void swapCrop(byte[] data, int stride, int height, int left, int top,
++                         int width, int rows) {
++        int begin = stride * height + top / 2 * stride + left;
++        int chromaRows = rows / 2;
++        if ((long) width * chromaRows < 1024 * 1024
++                || Runtime.getRuntime().availableProcessors() < 2) {
++            swapRows(data, stride, begin, width, chromaRows);
++            return;
++        }
++
++        int halfRows = chromaRows / 2;
++        int middle = begin + halfRows * stride;
++        Thread worker;
++        try {
++            worker = new Thread(() -> swapRows(data, stride, begin, width, halfRows),
++                    "LumiaArcChroma");
++            worker.start();
++        } catch (SecurityException | OutOfMemoryError unavailable) {
++            // No thread started. Convert the complete crop on the saver thread.
++            swapRows(data, stride, begin, width, chromaRows);
++            return;
++        }
++        swapRows(data, stride, middle, width, chromaRows - halfRows);
++        boolean interrupted = false;
++        while (true) {
++            try {
++                worker.join();
++                break;
++            } catch (InterruptedException e) {
++                interrupted = true;
++            }
++        }
++        if (interrupted) Thread.currentThread().interrupt();
++    }
++
++    private static void swapRows(byte[] data, int stride, int start, int width, int rows) {
++        for (int row = 0; row < rows; row++, start += stride) {
++            for (int i = start, end = start + width; i < end; i += 2) {
++                byte u = data[i];
++                data[i] = data[i + 1];
++                data[i + 1] = u;
++            }
++        }
++    }
++
++    static void copyTags(ExifInterface src, ExifInterface dst, int rotation)
++            throws IllegalAccessException {
++        for (Field field : ExifInterface.class.getFields()) {
++            if (!field.getName().startsWith("TAG_") || field.getType() != String.class) continue;
++            String tag = (String) field.get(null);
++            String v = src.getAttribute(tag);
++            if (v == null) continue;
++            switch (tag) {
++                case ExifInterface.TAG_IMAGE_WIDTH: case ExifInterface.TAG_IMAGE_LENGTH:
++                case ExifInterface.TAG_PIXEL_X_DIMENSION: case ExifInterface.TAG_PIXEL_Y_DIMENSION:
++                case ExifInterface.TAG_JPEG_INTERCHANGE_FORMAT:
++                case ExifInterface.TAG_JPEG_INTERCHANGE_FORMAT_LENGTH:
++                case ExifInterface.TAG_THUMBNAIL_IMAGE_WIDTH:
++                case ExifInterface.TAG_THUMBNAIL_IMAGE_LENGTH:
++                case ExifInterface.TAG_ORIENTATION:
++                    continue;
++            }
++            try { dst.setAttribute(tag, v); } catch (Exception ignored) {}
++        }
++        int o = rotation == 90 ? ExifInterface.ORIENTATION_ROTATE_90
++                : rotation == 180 ? ExifInterface.ORIENTATION_ROTATE_180
++                : rotation == 270 ? ExifInterface.ORIENTATION_ROTATE_270
++                : ExifInterface.ORIENTATION_NORMAL;
++        String srcOrientation = src.getAttribute(ExifInterface.TAG_ORIENTATION);
++        dst.setAttribute(ExifInterface.TAG_ORIENTATION,
++                rotation != 0 || srcOrientation == null ? String.valueOf(o) : srcOrientation);
++        dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Aparat Lumia / Windows ARC");
++    }
++
++    /** The pinned ExifInterface 1.4.2 (unminified) uses this serializer in
++     * saveAttributes(). Fresh YuvImage/Bitmap JPEGs have no EXIF thumbnail
++     * to cache before serialization. The caller uses saveAttributes() if
++     * the dependency's private method is missing or fails. */
++    static byte[] writeExif(ExifInterface src, byte[] encoded, int rotation) throws Exception {
++        ByteArrayInputStream pixels = new ByteArrayInputStream(encoded);
++        ExifInterface dst = new ExifInterface(pixels);
++        if (dst.hasThumbnail()) throw new IOException("unexpected ARC JPEG thumbnail");
++        copyTags(src, dst, rotation);
++        pixels.reset();
++        ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length + 4096);
++        Method writer = ExifInterface.class.getDeclaredMethod(
++                "saveJpegAttributes", InputStream.class, OutputStream.class);
++        writer.setAccessible(true);
++        writer.invoke(dst, pixels, out);
++        return out.toByteArray();
++    }
++}
+--- a/lumia-camera-app/opencamera/app/src/main/AndroidManifest.xml
++++ b/lumia-camera-app/opencamera/app/src/main/AndroidManifest.xml
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:versionCode="9656"
+-    android:versionName="1.56.2-lumia.40"
++    android:versionCode="9658"
++    android:versionName="1.56.2-lumia.42"
+     android:installLocation="auto"
+     tools:ignore="GoogleAppIndexingWarning">
+     <!-- ignore GoogleAppIndexingWarning as we don't want to implement that -->

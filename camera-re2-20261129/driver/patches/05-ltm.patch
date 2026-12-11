@@ -1,0 +1,102 @@
+--- a/android-19/vendor/msft/talkman/Android.mk
++++ b/android-19/vendor/msft/talkman/Android.mk
+@@ -110,6 +110,28 @@
+ LOCAL_VENDOR_MODULE := true
+ include $(BUILD_PREBUILT)
+ 
++include $(CLEAR_VARS)
++LOCAL_PATH := $(TALKMAN_VENDOR_PATH)
++LOCAL_MODULE := libchromatix_mot_imx230_snapshot
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_SRC_FILES := talkman_ltm_chromatix.c talkman_ltm_chromatix_data.S
++LOCAL_CFLAGS := -fvisibility=hidden
++LOCAL_ASFLAGS := -DTALKMAN_CHROMATIX_FILE=\"$(abspath $(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_snapshot.so)\"
++LOCAL_ADDITIONAL_DEPENDENCIES := $(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_snapshot.so
++include $(BUILD_SHARED_LIBRARY)
++
++include $(CLEAR_VARS)
++LOCAL_PATH := $(TALKMAN_VENDOR_PATH)
++LOCAL_MODULE := libchromatix_mot_imx230_default_video
++LOCAL_VENDOR_MODULE := true
++LOCAL_MULTILIB := 32
++LOCAL_SRC_FILES := talkman_ltm_chromatix.c talkman_ltm_chromatix_data.S
++LOCAL_CFLAGS := -fvisibility=hidden
++LOCAL_ASFLAGS := -DTALKMAN_CHROMATIX_FILE=\"$(abspath $(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_default_video.so)\"
++LOCAL_ADDITIONAL_DEPENDENCIES := $(LOCAL_PATH)/proprietary/vendor/lib/libchromatix_mot_imx230_default_video.so
++include $(BUILD_SHARED_LIBRARY)
++
+ # Payload storage is system; the kernel keeps the same vendor firmware names.
+ # Keep the path saved above: BUILD_PREBUILT includes may change LOCAL_PATH.
+ TALKMAN_MODEM_FIRMWARE_FILES := $(strip $(shell cat $(TALKMAN_VENDOR_PATH)/modem-firmware-files.txt))
+--- a/android-19/vendor/msft/talkman/talkman-camera-xml.mk
++++ b/android-19/vendor/msft/talkman/talkman-camera-xml.mk
+@@ -30,10 +30,8 @@
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video_4k.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video_ihdr.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video_ihdr.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_cpp_video_ihdr_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_cpp_video_ihdr_4k.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_default_video.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_default_video.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_hfr_120.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_hfr_120.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_postproc.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_postproc.so \
+-    vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_snapshot.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_snapshot.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_snapshot_night.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_snapshot_night.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_video_4k.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_video_4k.so \
+     vendor/msft/talkman/proprietary/vendor/lib/libchromatix_mot_imx230_video_ihdr.so:$(TARGET_COPY_OUT_VENDOR)/lib/libchromatix_mot_imx230_video_ihdr.so \
+@@ -175,3 +173,5 @@
+     vendor/msft/talkman/proprietary/etc/camera/windows-icaros-mapped.bin:$(TARGET_COPY_OUT_VENDOR)/etc/camera/windows-icaros-mapped.bin \
+     vendor/msft/talkman/proprietary/etc/camera/windows-factory-front.bin:$(TARGET_COPY_OUT_VENDOR)/etc/camera/windows-factory-front.bin \
+     vendor/msft/talkman/proprietary/etc/camera/windows-factory-rear.bin:$(TARGET_COPY_OUT_VENDOR)/etc/camera/windows-factory-rear.bin
++
++PRODUCT_PACKAGES += libchromatix_mot_imx230_snapshot libchromatix_mot_imx230_default_video
+--- /dev/null
++++ b/android-19/vendor/msft/talkman/talkman_ltm_chromatix.c
+@@ -0,0 +1,37 @@
++#include <pthread.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/system_properties.h>
++
++extern unsigned char talkman_chromatix_data[0xe854];
++static pthread_once_t init = PTHREAD_ONCE_INIT;
++
++static void configure_ltm(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get("persist.camera.talkman.winltm", value);
++    if (strcmp(value, "1") != 0)
++        return;
++
++    const uint32_t enabled_b = 1;
++    const float weight_a = 1.f;
++    const uint32_t set_a[] = {
++        1, 256, 461, 4096, 5, 20, 0x3e991687, 0x3f1645a2, 0x3de978d5,
++        0, 0x3f333333, 0x42000000, 1,
++    };
++    const uint32_t set_b[] = {
++        0, 320, 461, 4096, 5, 20, 0x3e991687, 0x3f1645a2, 0x3de978d5,
++        0, 0x3f333333, 0x42000000, 1,
++    };
++    memcpy(talkman_chromatix_data + 0x114a0 - 0x3004, &enabled_b, sizeof(enabled_b));
++    memcpy(talkman_chromatix_data + 0x114cc - 0x3004, &weight_a, sizeof(weight_a));
++    memcpy(talkman_chromatix_data + 0x114d4 - 0x3004, set_b, sizeof(set_b));
++    memcpy(talkman_chromatix_data + 0x117b0 - 0x3004, set_a, sizeof(set_a));
++}
++
++__attribute__((visibility("default")))
++void *load_chromatix(void)
++{
++    pthread_once(&init, configure_ltm);
++    return talkman_chromatix_data;
++}
+--- /dev/null
++++ b/android-19/vendor/msft/talkman/talkman_ltm_chromatix_data.S
+@@ -0,0 +1,9 @@
++/* The pinned ARM32 ELF's load_chromatix returns VA 0x4004 (.data).
++ * No relocations touch the 0xe854-byte block starting at file offset 0x3004. */
++    .data
++    .balign 4
++    .global talkman_chromatix_data
++    .hidden talkman_chromatix_data
++talkman_chromatix_data:
++    .incbin TALKMAN_CHROMATIX_FILE, 0x3004, 0xe854
++    .section .note.GNU-stack,"",%progbits

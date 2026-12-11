@@ -1,0 +1,260 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
+@@ -4,7 +4,7 @@
+ ifneq ($(filter true,$(TALKMAN_PDAF_SENSOR_LAB) $(TALKMAN_WINGAINSPLIT_LAB)),)
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := libmmcamera_mot_imx230_longexp
+-LOCAL_SRC_FILES := imx230_longexp_wrapper.c windows_geometry.c
++LOCAL_SRC_FILES := imx230_longexp_wrapper.c windows_geometry.c winmodes.c
+ LOCAL_VENDOR_MODULE := true
+ LOCAL_MULTILIB := 32
+ LOCAL_CFLAGS := -Os -Wall -Wextra -Werror -fvisibility=hidden
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -25,6 +25,8 @@
+ #define EXPERIMENTAL_MAX_LINES 398407U
+ #define MAX_SHIFT 7U
+ #define MAX_CALLER_ENTRIES 700U
++
++void talkman_winmodes_install(struct ducati_sensor_lib *lib, uintptr_t base);
+ 
+ static pthread_once_t initialize_once = PTHREAD_ONCE_INIT;
+ static void *original_handle;
+@@ -367,6 +369,7 @@
+     __android_log_print(ANDROID_LOG_WARN, TAG,
+             "Enabled max_linecount=%u; validated 21MP exposures through4s",
+             EXPERIMENTAL_MAX_LINES);
++    talkman_winmodes_install(original_library, (uintptr_t)info.dli_fbase);
+ }
+ 
+ __attribute__((visibility("default"))) void *sensor_open_lib(void)
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+@@ -0,0 +1,148 @@
++#include <android/log.h>
++#include <cutils/properties.h>
++#include <string.h>
++
++#include "clark_sensor_abi.h"
++#include "winmodes_policy.h"
++
++#define TAG "TalkmanWinModes"
++
++typedef int (*clark_picker)(void *, unsigned *);
++struct clark_ops {
++    clark_picker pick;
++    uintptr_t linecount;
++    uintptr_t init;
++};
++_Static_assert(sizeof(struct clark_ops) == 12, "Clark extension prefix ABI");
++
++static clark_picker native_pick;
++static const struct ducati_sensor_lib *sensor;
++
++static int word(const struct ducati_setting *table, unsigned address)
++{
++    int hi = -1, lo = -1;
++    for (unsigned i = 0; i < table->size; ++i) {
++        const struct ducati_reg *reg = &table->regs[i];
++        if (reg->address == address) {
++            if (hi >= 0 || reg->value > 255)
++                return -1;
++            hi = reg->value;
++        } else if (reg->address == address + 1) {
++            if (lo >= 0 || reg->value > 255)
++                return -1;
++            lo = reg->value;
++        }
++    }
++    return hi >= 0 && lo >= 0 ? hi * 256 + lo : -1;
++}
++
++static int usable_still(unsigned id, unsigned width, unsigned height)
++{
++    const struct ducati_mode_info *mode = &sensor->modes.mode[id];
++    const struct ducati_setting *table = &sensor->resolutions.setting[id];
++    const struct ducati_crop *crop = &sensor->crops.mode[id];
++    const struct ducati_csid_lut *lut = &sensor->csi.mode[id].csid.lut;
++    return mode->width == width && mode->height == height && mode->mode == 1 &&
++            mode->binning == 1 && !mode->pdaf &&
++            !crop->left && !crop->right && !crop->top && !crop->bottom &&
++            lut->count == 3 && lut->vc[0].cid == 0 &&
++            lut->vc[0].dt == 0x2b && lut->vc[0].decode == 2 &&
++            word(table, 0x034c) == (int)width && word(table, 0x034e) == (int)height &&
++            word(table, 0x040c) == (int)width && word(table, 0x040e) == (int)height &&
++            word(table, 0x0342) == mode->line_length &&
++            word(table, 0x0340) == mode->frame_length;
++}
++
++static unsigned model_fll(unsigned dcc, unsigned fps100)
++{
++    /* Local DCC window height after binning and VT PLL at four lanes.
++     * Blank/min are lab assumptions in this shadow calculation. */
++    unsigned active;
++    unsigned vt;
++    switch (dcc) {
++    case 1: case 3: active = 3744; vt = 476160000; break;
++    case 2: active = 3008; vt = 476160000; break;
++    case 10: case 11: case 13: active = 1504; vt = 595200000; break;
++    case 12: active = 1872; vt = 595200000; break;
++    default: return 0;
++    }
++    return win_fll(vt, 6024, active, fps100, 86, 234);
++}
++
++static int pick_with_windows_policy(void *context, unsigned *index)
++{
++    const int rc = native_pick(context, index);
++    if (rc || !context || !index || *index >= sensor->modes.count)
++        return rc;
++    const uint8_t *state;
++    /* sensor_pick_resolution writes these fields before BLX at 0x132dc.
++     * Use copies for the vendor-owned opaque objects. */
++    memcpy(&state, (const uint8_t *)context + 4, sizeof(state));
++    if (!state)
++        return rc;
++    uint16_t width, height;
++    uint32_t mask, hfr;
++    float fps;
++    memcpy(&width, state + 0x188, sizeof(width));
++    memcpy(&height, state + 0x18a, sizeof(height));
++    memcpy(&fps, state + 0x1a4, sizeof(fps));
++    memcpy(&mask, state + 0x1b8, sizeof(mask));
++    memcpy(&hfr, state + 0x1bc, sizeof(hfr));
++    unsigned fps100 = fps >= 1.f && fps <= 240.f ? (unsigned)(fps * 100.f + .5f) : 0;
++    enum win_role role = WIN_PREVIEW;
++    if (mask & WIN_STREAM_VIDEO)
++        role = WIN_VIDEO;
++    else if (mask & WIN_STREAM_RAW)
++        role = WIN_RAW_BUNDLE;
++    else if (mask & WIN_STREAM_SNAPSHOT)
++        role = WIN_STILL;
++    unsigned dcc = win_candidate(role, width, height, fps100);
++    unsigned native = *index;
++    int still = win_exact_still(mask, width, height, dcc, hfr, fps100);
++    if (still >= 0 && (native == 0 || native == 2) &&
++            usable_still((unsigned)still, width, height))
++        *index = (unsigned)still;
++    const struct ducati_mode_info *actual = &sensor->modes.mode[*index];
++    __android_log_print(ANDROID_LOG_INFO, TAG,
++            "WINMODES_PICK req=%ux%u mask=0x%x hfr=%u fps100=%u role=%u"
++            " native=%u chosen=%u clark=%ux%u bin=%u ll=%u descriptor_fll=%u"
++            " vt=%u op=%u dcc_model=%u fll_model=%u",
++            width, height, mask, hfr, fps100, (unsigned)role, native, *index,
++            actual->width, actual->height, actual->binning, actual->line_length,
++            actual->frame_length, actual->vt_clock, actual->output_clock,
++            dcc, model_fll(dcc, fps100));
++    return rc;
++}
++
++void talkman_winmodes_install(struct ducati_sensor_lib *lib, uintptr_t base)
++{
++    if (!property_get_bool("persist.camera.talkman.winmodes", 0))
++        return;
++
++    struct clark_ops *ops;
++    memcpy(&ops, (const uint8_t *)lib + 0x1734, sizeof(ops));
++    const uint8_t picker_entry[] = {0x2d, 0xe9, 0xf0, 0x43, 0x99, 0xb0, 0x05, 0x46};
++    if ((uintptr_t)ops != base + 0x9c18 || (uintptr_t)ops->pick != base + 0x1711 ||
++            ops->linecount != base + 0xe39 || ops->init != base + 0x189d ||
++            memcmp((const void *)(base + 0x1710), picker_entry, sizeof(picker_entry)) ||
++            lib->modes.count != 7 || lib->resolutions.count != 7 ||
++            lib->csi.count != 7 || lib->crops.count != 7) {
++        __android_log_print(ANDROID_LOG_WARN, TAG, "WINMODES_REJECT picker ABI");
++        return;
++    }
++    for (unsigned i = 0; i < lib->resolutions.count; ++i) {
++        const struct ducati_setting *table = &lib->resolutions.setting[i];
++        if (!table->regs || !table->size || table->size > 256 ||
++                table->addr_type != 2 || table->data_type != 1) {
++            __android_log_print(ANDROID_LOG_WARN, TAG, "WINMODES_REJECT table=%u", i);
++            return;
++        }
++    }
++    /* Leave the native table and its mutable byte at +0xc in place. The
++     * only write is the checked callback slot, before publication by open. */
++    sensor = lib;
++    native_pick = ops->pick;
++    clark_picker replacement = pick_with_windows_policy;
++    memcpy(ops, &replacement, sizeof(replacement));
++    __android_log_print(ANDROID_LOG_INFO, TAG, "WINMODES_INIT picker=clark-1711");
++}
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_policy.h
+@@ -0,0 +1,76 @@
++#ifndef TALKMAN_WINMODES_POLICY_H
++#define TALKMAN_WINMODES_POLICY_H
++
++#include <stdint.h>
++
++enum win_role { WIN_PREVIEW, WIN_STILL, WIN_VIDEO, WIN_RAW_BUNDLE };
++
++/* The ordinary SMIA++ path in the owner's 8992 binary uses two
++ * truncating divisions. Zero fps is a request for the sensor limit. */
++static inline unsigned win_fll(unsigned vt_hz, unsigned line_length,
++                               unsigned active, unsigned fps100,
++                               unsigned min_blank, unsigned min_fll)
++{
++    if (!vt_hz || !line_length || !active)
++        return 0;
++    uint64_t lines = (uint64_t)active + min_blank;
++    if (lines < min_fll)
++        lines = min_fll;
++    if (fps100) {
++        uint64_t at_rate = (uint64_t)(vt_hz / fps100) * 100 / line_length;
++        if (lines < at_rate)
++            lines = at_rate;
++    }
++    return lines <= UINT16_MAX ? (unsigned)lines : 0;
++}
++
++/* Model of the relevant requests. HQ/HS classification is a hypothesis
++ * for Android, where the sensor receives the merged stream dimensions. */
++static inline unsigned win_candidate(enum win_role role, unsigned width,
++                                     unsigned height, unsigned fps100)
++{
++    if (!width || !height || width > 5344 || height > 3744 || role == WIN_RAW_BUNDLE)
++        return 0;
++    const unsigned aspect = width * 100 / height;
++    const int wide = aspect >= 170 && aspect <= 185;
++    const int four_three = aspect >= 127 && aspect <= 139;
++    if (role == WIN_STILL) {
++        if (four_three && width <= 4992)
++            return 3;
++        if (wide && height <= 3008)
++            return 2;
++        return aspect >= 140 && aspect <= 150 ? 1 : 0;
++    }
++    if (!fps100 || fps100 > 6200)
++        return 0;
++    if (four_three && width <= 2496 && height <= 1872 && fps100 <= 5000)
++        return 12;
++    if (!wide || width > 2672 || height > 1504)
++        return 0;
++    if (role == WIN_VIDEO && fps100 > 3200)
++        return 10;
++    if (role == WIN_VIDEO && width >= 1920 && height >= 1080)
++        return 13;
++    return 11;
++}
++
++enum {
++    WIN_STREAM_SNAPSHOT = 1u << 3,
++    WIN_STREAM_VIDEO = 1u << 4,
++    WIN_STREAM_RAW = 1u << 8,
++};
++
++static inline int win_exact_still(unsigned mask, unsigned width, unsigned height,
++                                  unsigned dcc, unsigned hfr, unsigned fps100)
++{
++    if (!(mask & WIN_STREAM_SNAPSHOT) || (mask & (WIN_STREAM_VIDEO | WIN_STREAM_RAW)) ||
++            hfr || !fps100 || fps100 > 3000)
++        return -1;
++    if (dcc == 2 && width == 5344 && height == 3008)
++        return 2;
++    if (dcc == 3 && width == 4992 && height == 3744)
++        return 0;
++    return -1;
++}
++
++#endif

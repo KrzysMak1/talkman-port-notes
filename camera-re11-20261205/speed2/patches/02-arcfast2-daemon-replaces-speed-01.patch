@@ -1,0 +1,372 @@
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -36,7 +36,7 @@
+ #define ICAROS_IMAGE "/vendor/etc/camera/windows-icaros-mapped.bin"
+ #define CRT_IMAGE "/vendor/etc/camera/windows-crt-mapped.bin"
+ #define TIMEOUT_MS 30000
+-static uint64_t now_ms(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000u+t.tv_nsec/1000000u;}
++#include "talkman_arc_wait.h"
+ /* PROGRAM component gains for a packet that carries only the frame's Android
+  * ISO (HAL path): the unchanged original sensor calculator splits the total
+  * gain (ISO/50, base ISO 50) into the sensor analog and digital components it
+@@ -128,6 +128,25 @@
+  * own AWB/CCM/gamma) with the factory FE9D settings of the matching DCC.
+  * The "Default" pipe has no WB/CCM stage (green raw colour). */
+ static int use_analyzer(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.arcpipe",v);return strcmp(v,"default")!=0;}
++static enum arcfast_mode fast_mode(void)
++{
++ char value[PROP_VALUE_MAX]={0};
++ __system_property_get("persist.camera.talkman.arcfast",value);
++ return arcfast_mode(value);
++}
++static unsigned long long cpu_us(struct timeval value)
++{
++ return (unsigned long long)value.tv_sec*1000000u+value.tv_usec;
++}
++static void log_worker(const char *exe,const char *render,pid_t pid,enum arcfast_mode mode,
++                       const struct arc_wait_stats *stats,uint32_t elapsed,uint64_t copy,int rc)
++{
++ if(mode==ARCFAST_OFF)return;
++ LOG("ARC_STAGE worker=%ld exe=%s render=%s wait=%s wait_errno=%d worker_ms=%u user_us=%llu sys_us=%llu copy_us=%llu status=%d",
++     (long)pid,exe,render,mode==ARCFAST_TRACE?"poll":stats->fast_error?"poll-fallback":"event",
++     stats->fast_error,elapsed,cpu_us(stats->usage.ru_utime),cpu_us(stats->usage.ru_stime),
++     (unsigned long long)copy,rc);
++}
+ /* expect 0 = any size up to 128 MiB (DNG, R19); the size copied is left in copied_bytes */
+ static size_t copied_bytes;
+ static int copy_out(const char *path,int output,size_t expect,size_t offset){
+@@ -141,6 +160,11 @@
+  close(in);return rc;
+ }
+ #define HDR_EXE "/vendor/bin/talkman-icaros-hdr"
++#define HDR_TEMP_EXE "/vendor/bin/talkman-icaros-temp-hdr"
++#include "talkman_arc_hdr_temperature.h"
++/* The handler serves a single request at a time. Children see this mapping
++ * only during Natural + Artistic. Parent reads it after reaping each child. */
++static struct arc_hdr_temperature *hdr_temperature;
+ /* R19: original Windows ARC DNG encoder (Analyzer_Gpu pipe + 004_DngEncoder), protocol v5 */
+ #define DNG_EXE "/vendor/bin/talkman-icaros-dng"
+ #define FNF_EXE "/vendor/bin/talkman-icaros-fnf"
+@@ -197,6 +221,7 @@
+  else{snprintf(outfile,sizeof(outfile),"%s/frame%u-output0.bin",dir,count-1);snprintf(meta,sizeof(meta),"%s/frame%u-output0-metadata.kurre",dir,count-1);}
+  if(prop_on("persist.camera.talkman.arcdump")&&count==1){struct stat st;if(!fstat(packets[0],&st))dump(camera?"/data/vendor/camera/arc-dump-front.packet":"/data/vendor/camera/arc-dump-rear.packet",packets[0],(size_t)st.st_size);}
+  mkdir(WORK_DIR,0750);if(mkdir(dir,0750))return 30;
++ enum arcfast_mode fast=fast_mode();
+  uint64_t start=now_ms();pid_t pid=fork();
+  if(pid<0){rmdir(dir);return 20;}
+  if(!pid){
+@@ -206,43 +231,61 @@
+   if(zoom)setenv("TALKMAN_ARC_ZOOM",zoom,1);
+   int dng=!strcmp(exe,DNG_EXE);
+   if(dng){setenv("TALKMAN_DNG_MAKE","Microsoft",1);setenv("TALKMAN_DNG_MODEL","Lumia 950",1);}
++  uint64_t input_start=fast!=ARCFAST_OFF?now_us():0;
+   int add_inputs=dng||!strcmp(exe,LLF_EXE)||prop_on("persist.camera.talkman.arc_inputs");
+   if(add_inputs){ /* the DNG encoder needs the Windows frame inputs */
+    char l[48];snprintf(l,sizeof l,"%u,%u,%u",isp_q8[0]?isp_q8[0]:256,isp_q8[1]?isp_q8[1]:256,isp_q8[2]?isp_q8[2]:256);
+    setenv("TALKMAN_ARC_INPUTS","1",1);setenv("TALKMAN_ISP_DG_Q8",l,1);
+   }
+-  if(camera==0&&prop_on(TALKMAN_TEMP_PROP)){
+-   unsetenv("TALKMAN_SENSOR_TEMP");
+-   /* The stock worker gates the stash setter with arc_inputs. Use the
+-    * temperature-only worker when the other Windows inputs are off. */
+-   if(!add_inputs){
+-    const char *worker=!strcmp(exe,HDR_EXE)?"/vendor/bin/talkman-icaros-temp-hdr":
+-                         !strcmp(exe,FNF_EXE)?"/vendor/bin/talkman-icaros-temp-fnf":
+-                                              "/vendor/bin/talkman-icaros-temp-analyzer";
+-    if(access(worker,X_OK))LOG("ARC_SENSOR_TEMP source=T20 reason=worker-unavailable");
+-    else if(set_sensor_temperature(packets,count))exe=worker;
+-   }else set_sensor_temperature(packets,count);
+-  }else if(add_inputs&&camera==0){
+-   /* Preserve the legacy R02 kernel input when the userspace trial is off. */
+-   int tf=open("/sys/module/msm_sensor/parameters/talkman_sensor_temperature",O_RDONLY|O_CLOEXEC);
+-   if(tf>=0){char t[16]={0};ssize_t k=read(tf,t,sizeof t-1);close(tf);int tv=k>0?atoi(t):-128;
+-    if(tv>-128&&tv<=127){char tb[8];snprintf(tb,sizeof tb,"%d",tv);setenv("TALKMAN_SENSOR_TEMP",tb,1);}}
++  struct arc_hdr_temperature *snapshot=!strcmp(exe,HDR_EXE)?hdr_temperature:NULL;
++  int reuse_temperature=snapshot&&snapshot->ready;
++  if(reuse_temperature){
++   if(arc_hdr_temperature_restore(snapshot))_exit(134);
++   if(snapshot->worker)exe=HDR_TEMP_EXE;
++  }else{
++   if(camera==0&&prop_on(TALKMAN_TEMP_PROP)){
++    unsetenv("TALKMAN_SENSOR_TEMP");
++    /* The stock worker gates the stash setter with arc_inputs. Use the
++     * temperature-only worker when the other Windows inputs are off. */
++    if(!add_inputs){
++     const char *worker=!strcmp(exe,HDR_EXE)?"/vendor/bin/talkman-icaros-temp-hdr":
++                          !strcmp(exe,FNF_EXE)?"/vendor/bin/talkman-icaros-temp-fnf":
++                                               "/vendor/bin/talkman-icaros-temp-analyzer";
++     if(access(worker,X_OK))LOG("ARC_SENSOR_TEMP source=T20 reason=worker-unavailable");
++     else if(set_sensor_temperature(packets,count))exe=worker;
++    }else set_sensor_temperature(packets,count);
++   }else if(add_inputs&&camera==0){
++    /* Preserve the legacy R02 kernel input when the userspace trial is off. */
++    int tf=open("/sys/module/msm_sensor/parameters/talkman_sensor_temperature",O_RDONLY|O_CLOEXEC);
++    if(tf>=0){char t[16]={0};ssize_t k=read(tf,t,sizeof t-1);close(tf);int tv=k>0?atoi(t):-128;
++     if(tv>-128&&tv<=127){char tb[8];snprintf(tb,sizeof tb,"%d",tv);setenv("TALKMAN_SENSOR_TEMP",tb,1);}}
++   }
++  }
++  if(fast!=ARCFAST_OFF)
++   LOG("ARC_STAGE worker=%ld exe=%s render=%s child_inputs_us=%llu",
++       (long)getpid(),exe,hdr_config?hdr_config:"default",
++       (unsigned long long)(now_us()-input_start));
++  if(snapshot){
++   if(!reuse_temperature&&arc_hdr_temperature_save(snapshot,!strcmp(exe,HDR_TEMP_EXE)))
++    LOG("ARC_HDR_TEMP_FALLBACK worker=%ld reason=temperature-env-size",(long)getpid());
++   if(snapshot->ready)
++    LOG("ARC_STAGE worker=%ld hdr_temperature=%s",(long)getpid(),
++        reuse_temperature?"reused":"selected");
+   }
+   if(count==1)execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],(char *)NULL);
+   else if(count==2)execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],(char *)NULL);
+   else execl(exe,exe,ICAROS_IMAGE,CRT_IMAGE,dcc,nvm,dir,factory,in[0],in[1],in[2],(char *)NULL);
+   _exit(127);
+  }
+- int status=0,rc=0;
+- for(;;){
+-  pid_t r=waitpid(pid,&status,WNOHANG);if(r==pid)break;
+-  if(r<0&&errno!=EINTR){rc=21;break;}
+-  if(now_ms()-start>(count>1?240000u:TIMEOUT_MS)){kill(pid,SIGKILL);waitpid(pid,&status,0);rc=22;break;}
+-  usleep(20000);
+- }
++ int status=0;
++ struct arc_wait_stats stats={0};
++ int rc=arc_wait(pid,start,count>1?240000u:TIMEOUT_MS,&status,fast,&stats);
+  *elapsed=(uint32_t)(now_ms()-start);
+  if(!rc)rc=!WIFEXITED(status)?23:(WEXITSTATUS(status)?100+WEXITSTATUS(status):0);
++ uint64_t copy_start=fast!=ARCFAST_OFF?now_us():0;
+  if(!rc)rc=copy_out(outfile,output,(size_t)w*h*3/2,out_offset)?25:0;
++ log_worker(exe,hdr_config?hdr_config:"default",pid,fast,&stats,*elapsed,
++            copy_start?now_us()-copy_start:0,rc);
+  unlink(outfile);unlink(meta);
+  if(!strcmp(exe,LLF_EXE)){
+   /* On error or a multi-output run the child can leave earlier descriptors. */
+@@ -280,6 +323,7 @@
+  LOG("ARC_3A camera=%u status=%d frame=%u cct=%u gains=%u/%u/%u gamma=%u age_ms=%llu passed=%d",camera,r3,r3?0:l.frame,r3?0:l.cct,
+   r3?0:l.gains_q8[0],r3?0:l.gains_q8[1],r3?0:l.gains_q8[2],r3?0:l.gamma_valid,r3?0ull:(unsigned long long)((now_us()-l.time_us)/1000u),awbfd>=0&&gammafd>=0);
+  if(prop_on("persist.camera.talkman.arcdump")){struct stat st;if(!fstat(packet,&st))dump(camera?"/data/vendor/camera/arc-dump-front.packet":"/data/vendor/camera/arc-dump-rear.packet",packet,(size_t)st.st_size);}
++ enum arcfast_mode fast=fast_mode();
+  uint64_t start=now_ms();pid_t pid=fork();
+  if(pid<0){if(awbfd>=0)close(awbfd);if(gammafd>=0)close(gammafd);return 20;}
+  if(!pid){
+@@ -294,15 +338,12 @@
+  }
+  if(awbfd>=0)close(awbfd);if(gammafd>=0)close(gammafd);
+  int status=0;
+- for(;;){
+-  pid_t r=waitpid(pid,&status,WNOHANG);if(r==pid)break;
+-  if(r<0&&errno!=EINTR)return 21;
+-  if(now_ms()-start>TIMEOUT_MS){kill(pid,SIGKILL);waitpid(pid,&status,0);*elapsed=(uint32_t)(now_ms()-start);return 22;}
+-  usleep(20000);
+- }
+- *elapsed=(uint32_t)(now_ms()-start);
+- if(!WIFEXITED(status))return 23;
+- return WEXITSTATUS(status)?100+WEXITSTATUS(status):0;
++ struct arc_wait_stats stats={0};
++ int rc=arc_wait(pid,start,TIMEOUT_MS,&status,fast,&stats);
++ if(rc!=21)*elapsed=(uint32_t)(now_ms()-start);
++ if(!rc)rc=!WIFEXITED(status)?23:(WEXITSTATUS(status)?100+WEXITSTATUS(status):0);
++ log_worker(ARC_EXE,"default",pid,fast,&stats,*elapsed,0,rc);
++ return rc;
+ }
+ int main(void){
+  /* With the trial disabled, use the deployed v19 service byte for byte. */
+@@ -395,12 +436,21 @@
+     else r.output_bytes=(uint32_t)got;
+     static unsigned last=0x100;if(want!=last){LOG("BRACKETING_MODE camera=%u mode=%u status=%u peer=%u",camera,want,r.status,peer.uid);if(want!=0xff)last=want;}
+    }else if(valid){
++    int trace=fast_mode()!=ARCFAST_OFF;
++    uint64_t request_start=trace?now_us():0;
+     uint32_t w=0,h=0,w2=0,h2=0;int check=0;int output=fds[count];isp_n=0;memset(isp_q8,0,sizeof isp_q8);
+     for(unsigned k=0;k<count&&!check;k++){check=check_packet(fds[k],camera,q.packet_bytes,&w2,&h2,llf);if(!check&&k&&(w2!=w||h2!=h))check=7;w=w2;h=h2;}
++    uint64_t packet_us=trace?now_us()-request_start:0;
+     if(check)r.status=10+check;
+     else if(ftruncate(output,0))r.status=19;
+     else{
+      if(count>1){
++      if(artistic&&fast_mode()==ARCFAST_SECOND){
++       void *shared=mmap(NULL,sizeof(*hdr_temperature),PROT_READ|PROT_WRITE,
++                         MAP_SHARED|MAP_ANONYMOUS,-1,0);
++       if(shared!=MAP_FAILED)hdr_temperature=shared;
++       else LOG("ARC_HDR_TEMP_FALLBACK seq=%u errno=%d",q.sequence,errno);
++      }
+       if(ftruncate(output,(off_t)w*h*3/2))r.status=19;
+       else r.status=run_pipe(mode==3?HDR_EXE:llf?LLF_EXE:FNF_EXE,camera,fds,count,output,w,h,&r.elapsed_ms,NULL,0);
+       if(!r.status&&artistic){
+@@ -410,6 +460,10 @@
+        if(a){if(ftruncate(output,(off_t)one))r.status=19;artistic=0;}
+        LOG("ARC_ARTISTIC seq=%u camera=%u status=%d elapsed_ms=%u",q.sequence,camera,a,e2);
+       }
++      if(hdr_temperature){
++       munmap(hdr_temperature,sizeof(*hdr_temperature));
++       hdr_temperature=NULL;
++      }
+      }else if(zoom[0]){
+       w=zw;h=zh; /* output = the scaler's LowRes target */
+       if(ftruncate(output,(off_t)w*h*3/2))r.status=19;
+@@ -423,6 +477,10 @@
+      if(!r.status&&(fstat(output,&st)||st.st_size!=(off_t)w*h*3/2*(artistic?2:1)))r.status=24;
+      if(!r.status){r.output_bytes=w*h*3/2*(artistic?2:1);r.width=w;r.height=h;}
+     }
++    if(trace)
++     LOG("ARC_STAGE seq=%u camera=%u frames=%u packet_us=%llu request_us=%llu",
++         q.sequence,camera,count,(unsigned long long)packet_us,
++         (unsigned long long)(now_us()-request_start));
+     LOG("ARC_REQUEST seq=%u camera=%u pipe=%s frames=%u status=%u size=%ux%u elapsed_ms=%u peer=%u",q.sequence,camera,
+      count==3?"MultiFrame_HDR":llf?"LowLightFusion":count==2?"MultiFrame_FnF":use_analyzer()?"Analyzer":"Default",count,r.status,w,h,r.elapsed_ms,peer.uid);
+    }
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_arc_wait.h
+@@ -0,0 +1,112 @@
++#ifndef TALKMAN_ARC_WAIT_H
++#define TALKMAN_ARC_WAIT_H
++
++#include <errno.h>
++#include <signal.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/resource.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++enum arcfast_mode {
++    ARCFAST_OFF,
++    ARCFAST_TRACE,
++    ARCFAST_ON,
++    ARCFAST_SECOND,
++};
++
++struct arc_wait_stats {
++    struct rusage usage;
++    int fast_error;
++};
++
++static inline enum arcfast_mode arcfast_mode(const char *value)
++{
++    if (!strcmp(value, "2")) return ARCFAST_SECOND;
++    if (!strcmp(value, "1")) return ARCFAST_ON;
++    if (!strcmp(value, "trace")) return ARCFAST_TRACE;
++    return ARCFAST_OFF;
++}
++
++static inline uint64_t now_ms(void)
++{
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (uint64_t)now.tv_sec * 1000u + now.tv_nsec / 1000000u;
++}
++
++static inline int arc_wait_timeout(pid_t pid, int *status, struct rusage *usage)
++{
++    kill(pid, SIGKILL);
++    while (wait4(pid, status, 0, usage) < 0 && errno == EINTR) {}
++    return 22;
++}
++
++/* The connection handler has SIGCHLD at SIG_DFL and one worker. Block
++ * SIGCHLD before the first wait4 to avoid missing exit between wait4 and
++ * sigtimedwait. An earlier exit is already visible to wait4. */
++static inline int arc_wait_event(pid_t pid, uint64_t start, uint32_t timeout,
++                                 int *status, struct arc_wait_stats *stats)
++{
++    sigset_t child, previous;
++    sigemptyset(&child);
++    sigaddset(&child, SIGCHLD);
++    if (sigprocmask(SIG_BLOCK, &child, &previous) < 0) {
++        stats->fast_error = errno;
++        return 21;
++    }
++
++    int rc;
++    for (;;) {
++        pid_t got = wait4(pid, status, WNOHANG, &stats->usage);
++        if (got == pid) {
++            rc = 0;
++            break;
++        }
++        if (got < 0 && errno != EINTR) {
++            stats->fast_error = errno;
++            rc = 21;
++            break;
++        }
++
++        uint64_t elapsed = now_ms() - start;
++        if (elapsed > timeout) {
++            rc = arc_wait_timeout(pid, status, &stats->usage);
++            break;
++        }
++        uint64_t left = timeout - elapsed + 1;
++        struct timespec remaining = {left / 1000u, (left % 1000u) * 1000000u};
++        if (sigtimedwait(&child, NULL, &remaining) < 0 &&
++            errno != EINTR && errno != EAGAIN) {
++            stats->fast_error = errno;
++            rc = 21;
++            break;
++        }
++    }
++
++    sigprocmask(SIG_SETMASK, &previous, NULL);
++    return rc;
++}
++
++static inline int arc_wait(pid_t pid, uint64_t start, uint32_t timeout,
++                           int *status, enum arcfast_mode mode,
++                           struct arc_wait_stats *stats)
++{
++    if (mode == ARCFAST_ON || mode == ARCFAST_SECOND) {
++        int rc = arc_wait_event(pid, start, timeout, status, stats);
++        if (!stats->fast_error) return rc;
++    }
++
++    struct rusage *usage = mode == ARCFAST_OFF ? NULL : &stats->usage;
++    for (;;) {
++        pid_t got = wait4(pid, status, WNOHANG, usage);
++        if (got == pid) return 0;
++        if (got < 0 && errno != EINTR) return 21;
++        if (now_ms() - start > timeout) return arc_wait_timeout(pid, status, usage);
++        usleep(20000);
++    }
++}
++
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_arc_hdr_temperature.h
+@@ -0,0 +1,38 @@
++#ifndef TALKMAN_ARC_HDR_TEMPERATURE_H
++#define TALKMAN_ARC_HDR_TEMPERATURE_H
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Shared only by the two sequential children of one HDR request. A ready
++ * empty record also matters: the second render must keep the first one's T20. */
++struct arc_hdr_temperature {
++ int ready;
++ int worker;
++ char scalar[8];
++ char frames[24];
++};
++
++static inline int arc_hdr_temperature_save(struct arc_hdr_temperature *sample,int worker)
++{
++ const char *scalar=getenv("TALKMAN_SENSOR_TEMP");
++ const char *frames=getenv("TALKMAN_SENSOR_TEMP_FRAMES");
++ if((scalar&&strlen(scalar)>=sizeof(sample->scalar))||
++    (frames&&strlen(frames)>=sizeof(sample->frames)))return -1;
++ snprintf(sample->scalar,sizeof(sample->scalar),"%s",scalar?scalar:"");
++ snprintf(sample->frames,sizeof(sample->frames),"%s",frames?frames:"");
++ sample->worker=worker;
++ sample->ready=1;
++ return 0;
++}
++
++static inline int arc_hdr_temperature_restore(const struct arc_hdr_temperature *sample)
++{
++ if(unsetenv("TALKMAN_SENSOR_TEMP")||unsetenv("TALKMAN_SENSOR_TEMP_FRAMES"))return -1;
++ if(sample->scalar[0]&&setenv("TALKMAN_SENSOR_TEMP",sample->scalar,1))return -1;
++ if(sample->frames[0]&&setenv("TALKMAN_SENSOR_TEMP_FRAMES",sample->frames,1))return -1;
++ return 0;
++}
++
++#endif

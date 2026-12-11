@@ -1,0 +1,17 @@
+--- a/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
++++ b/android-19/device/msft/talkman/camera/windows_aec/aec_live.c
+@@ -273,5 +273,13 @@
+  const struct talkman_aec_reply *r=s->have&&now>=s->received&&now-s->received<=max_age?&s->result:NULL;
+  if(locked&&s->applied)r=&s->held;
+- unsigned fallback=selected!=2?1:!s->active?2:s->manual?3:flash?4:!r?5:0;
++ /* Clark AIS ctx+0x1254 selects OFF (0), AUTO (1) or ON (2).
++  * out+0x90 is the current flash decision, so AUTO can change it on every frame.
++  * With the switch enabled, keep native metering from flash-mode setup through still. */
++ uint32_t led_mode=get32(ctx,0x1254);
++ char flash_native[PROP_VALUE_MAX]={0};
++ int native_metering=profile==0 && (led_mode==1||led_mode==2) &&
++     __system_property_get("persist.camera.talkman.flashnative",flash_native)==1 &&
++     flash_native[0]=='1';
++ unsigned fallback=selected!=2?1:!s->active?2:s->manual?3:native_metering?6:flash?4:!r?5:0;
+  if(fallback!=s->fallback){s->fallback=fallback;if(selected==2)LOG("ORIGINAL_AEC_ROUTE profile=%u route=%s reason=%u",profile,fallback?"native":"original",fallback);}
+  if(tone_diag_enabled())

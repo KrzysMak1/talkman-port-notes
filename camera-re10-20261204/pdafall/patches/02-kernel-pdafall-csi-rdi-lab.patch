@@ -1,0 +1,105 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/csid/msm_csid.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/csid/msm_csid.c
+@@ -54,6 +54,14 @@
+ #define MAX_CSID_DEV 4
+ static struct csid_device *csid_devs[MAX_CSID_DEV];
+ 
++static bool talkman_pdaf_csid_trace;
++module_param(talkman_pdaf_csid_trace, bool, 0644);
++MODULE_PARM_DESC(talkman_pdaf_csid_trace, "Read-only CSID0 PDAF telemetry");
++
++static bool talkman_pdaf_csid_cfg22;
++module_param(talkman_pdaf_csid_cfg22, bool, 0644);
++MODULE_PARM_DESC(talkman_pdaf_csid_cfg22, "Test cfg 0x22 for CSID0 CID1 DT36 on next configuration");
++
+ static struct camera_vreg_t csid_vreg_info[] = {
+ 	{"qcom,mipi-csi-vdd", 0, 0, 12000},
+ };
+@@ -112,9 +120,23 @@
+ 			(csid_lut_params->vc_cfg[i]->cid >> 2) * 4);
+ 
+ 		val = (csid_lut_params->vc_cfg[i]->decode_format << 4) | 0x3;
+-		msm_camera_io_w(val, csid_dev->base +
+-			csid_dev->ctrl_reg->csid_reg.csid_cid_n_cfg_addr +
+-			(csid_lut_params->vc_cfg[i]->cid * 4));
++		if (csid_dev->pdev->id == 0 &&
++		    csid_lut_params->vc_cfg[i]->cid == 1 &&
++		    csid_lut_params->vc_cfg[i]->dt == 0x36 && val == 0x23) {
++			void __iomem *cfg = csid_dev->base +
++				csid_dev->ctrl_reg->csid_reg.csid_cid_n_cfg_addr + 4;
++
++			if (ACCESS_ONCE(talkman_pdaf_csid_cfg22))
++				val = 0x22;
++			msm_camera_io_w(val, cfg);
++			if (ACCESS_ONCE(talkman_pdaf_csid_trace))
++				pr_info("PDAFALL_CSID csid=0 cid=1 dt=0x36 wanted=0x%x cfg=0x%x\n",
++					val, msm_camera_io_r(cfg));
++		} else {
++			msm_camera_io_w(val, csid_dev->base +
++				csid_dev->ctrl_reg->csid_reg.csid_cid_n_cfg_addr +
++				(csid_lut_params->vc_cfg[i]->cid * 4));
++		}
+ 	}
+ 	return rc;
+ }
+@@ -203,6 +225,8 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (ACCESS_ONCE(talkman_pdaf_csid_trace) && csid_dev->pdev->id == 0)
++		msm_csid_dump_stats(csid_dev, "PDAFALL before CFG", 0);
+ 	msm_csid_reset(csid_dev);
+ 
+ 	csid_clk_ptr = csid_dev->csid_clk;
+@@ -482,6 +506,8 @@
+ 
+ 	irq = msm_camera_io_r(csid_dev->base +
+ 		csid_dev->ctrl_reg->csid_reg.csid_irq_status_addr);
++	if (ACCESS_ONCE(talkman_pdaf_csid_trace) && csid_dev->pdev->id == 0)
++		msm_csid_dump_stats(csid_dev, "PDAFALL before RELEASE", irq);
+ 	msm_camera_io_w(irq, csid_dev->base +
+ 		csid_dev->ctrl_reg->csid_reg.csid_irq_clear_cmd_addr);
+ 	msm_camera_io_w(0, csid_dev->base +
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/msm_isp_axi_util.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/msm_isp_axi_util.c
+@@ -10,6 +10,7 @@
+  * GNU General Public License for more details.
+  */
+ #include <linux/io.h>
++#include <linux/module.h>
+ #include <media/v4l2-subdev.h>
+ #include <asm/div64.h>
+ #include "msm_isp_util.h"
+@@ -18,6 +19,10 @@
+ void msm_csid_dump_all(const char *why);
+ void msm_csiphy_dump_all(const char *why);
+ 
++static bool talkman_pdaf_rdi_trace;
++module_param(talkman_pdaf_rdi_trace, bool, 0644);
++MODULE_PARM_DESC(talkman_pdaf_rdi_trace, "Rate limited VFE metadata RDI completion telemetry");
++
+ #define SRC_TO_INTF(src) \
+ 	((src < RDI_INTF_0 || src == VFE_AXI_SRC_MAX) ? VFE_PIX_0 : \
+ 	(VFE_RAW_0 + src - RDI_INTF_0))
+@@ -1504,6 +1509,21 @@
+ 				__func__, vfe_dev->pdev->id, buf->buf_idx,
+ 				buf->bufq_handle);
+ 
++			if (ACCESS_ONCE(talkman_pdaf_rdi_trace) &&
++			    stream_info->stream_src >= RDI_INTF_0 &&
++			    stream_info->stream_src <= RDI_INTF_2)
++				pr_info_ratelimited("PDAFALL_RDI vfe=%d rdi=%d cid=%u src=%u session=%u stream=%u frame=%u idx=%d fmt=0x%x w=%u h=%u stride=%u\n",
++					vfe_dev->pdev->id,
++					stream_info->stream_src - RDI_INTF_0,
++					stream_info->plane_cfg[0].rdi_cid,
++					stream_info->plane_cfg[0].csid_src,
++					stream_info->session_id, stream_info->stream_id,
++					frame_id, buf->buf_idx,
++					stream_info->runtime_output_format,
++					stream_info->plane_cfg[0].output_width,
++					stream_info->plane_cfg[0].output_height,
++					stream_info->plane_cfg[0].output_stride);
++
+ 			msm_isp_send_event(vfe_dev, ISP_EVENT_BUF_DIVERT +
+ 				stream_idx, &buf_event);
+ 		} else {

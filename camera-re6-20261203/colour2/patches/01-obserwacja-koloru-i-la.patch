@@ -1,0 +1,166 @@
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_color/colour_registers.h
+@@ -0,0 +1,28 @@
++#ifndef TALKMAN_COLOUR_REGISTERS_H
++#define TALKMAN_COLOUR_REGISTERS_H
++
++#include <stdint.h>
++
++enum talkman_colour_write {
++    TALKMAN_COLOUR_LA_DMI,
++    TALKMAN_COLOUR_LA_BANK,
++    TALKMAN_COLOUR_WB,
++    TALKMAN_COLOUR_CC,
++    TALKMAN_COLOUR_SCE,
++    TALKMAN_COLOUR_WRITE_COUNT,
++};
++
++/* Exact block packets from pinned Clark WB40, CC40 and SCE40. */
++static inline enum talkman_colour_write talkman_colour_register(uint32_t offset,
++                                                                uint32_t bytes)
++{
++    if (offset == 0x58c && bytes == 8)
++        return TALKMAN_COLOUR_WB;
++    if (offset == 0x5d0 && bytes == 0x34)
++        return TALKMAN_COLOUR_CC;
++    if (offset == 0x694 && bytes == 0x88)
++        return TALKMAN_COLOUR_SCE;
++    return TALKMAN_COLOUR_WRITE_COUNT;
++}
++
++#endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_gamma/contrast_ioctl_observer.h
+@@ -0,0 +1,79 @@
++#ifndef TALKMAN_CONTRAST_IOCTL_OBSERVER_H
++#define TALKMAN_CONTRAST_IOCTL_OBSERVER_H
++
++#include "isp_ioctl_capture.h"
++#include "../windows_color/colour_registers.h"
++
++struct contrast_observation {
++    uint32_t count, node, bank, bytes, selector_bytes, fnv, first, middle, last;
++};
++
++/* LA40 queues four separate nodes: select DMI 0x112/0x113 and clear
++ * the DMI address, write 64 words, deselect DMI, then select the LA bank
++ * at 0x63c. Stock advertises 4 bytes in the select/deselect nodes
++ * despite the second command's offset of 4. Read only the advertised
++ * span and treat the group as submitted bytes, not a DMI readback. */
++static void contrast_extract_writes(const void *head,
++                                    struct contrast_observation out[TALKMAN_COLOUR_WRITE_COUNT],
++                                    int (*copy)(void *, const void *, size_t))
++{
++    uintptr_t current = (uintptr_t)head;
++    uint32_t la_bank = 0, selector_bytes = 0;
++    for (unsigned index = 0; current && index < 100; ++index) {
++        struct vfe_list32 node;
++        if (copy(&node, (const void *)current, sizeof(node)))
++            return;
++
++        struct vfe_reg32 regs[2];
++        uint32_t payload[64];
++        enum talkman_colour_write kind = TALKMAN_COLOUR_WRITE_COUNT;
++        uint32_t bank = 0, selector = 0;
++        int readable = node.cfg.commands && node.cfg.data &&
++                       !(node.cfg.commands & 3) && !(node.cfg.data & 3);
++        if (readable && node.cfg.num_cfg == 2 && (node.cfg.cmd_len == 4 || node.cfg.cmd_len == 8) &&
++            !copy(regs, (const void *)(uintptr_t)node.cfg.commands, sizeof(regs)) &&
++            !memcmp(regs, (const struct vfe_reg32[]){{0x910, 0, 4, 1}, {0x914, 4, 4, 1}},
++                    sizeof(regs)) &&
++            !copy(payload, (const void *)(uintptr_t)node.cfg.data, node.cfg.cmd_len)) {
++            int zero_address = node.cfg.cmd_len == 4 || payload[1] == 0;
++            la_bank = zero_address && (payload[0] == 0x112 || payload[0] == 0x113) ?
++                      payload[0] : 0;
++            selector_bytes = node.cfg.cmd_len;
++        } else {
++            if (readable && node.cfg.num_cfg == 1 &&
++                !copy(regs, (const void *)(uintptr_t)node.cfg.commands, sizeof(regs[0])) &&
++                regs[0].data_offset == 0 && regs[0].length == node.cfg.cmd_len) {
++                if (regs[0].type == 5 && regs[0].offset == 0 &&
++                    node.cfg.cmd_len == sizeof(payload) && la_bank) {
++                    kind = TALKMAN_COLOUR_LA_DMI;
++                    bank = la_bank & 1;
++                    selector = selector_bytes;
++                } else if (regs[0].type == 0) {
++                    kind = talkman_colour_register(regs[0].offset, regs[0].length);
++                    if (regs[0].offset == 0x63c && regs[0].length == 4)
++                        kind = TALKMAN_COLOUR_LA_BANK;
++                }
++            }
++            la_bank = 0;
++            if (kind < TALKMAN_COLOUR_WRITE_COUNT &&
++                !copy(payload, (const void *)(uintptr_t)node.cfg.data, node.cfg.cmd_len)) {
++                if (kind == TALKMAN_COLOUR_LA_BANK)
++                    bank = payload[0] & 1;
++                uint32_t fnv = 2166136261u;
++                const uint8_t *bytes = (const uint8_t *)payload;
++                for (unsigned i = 0; i < node.cfg.cmd_len; ++i)
++                    fnv = (fnv ^ bytes[i]) * 16777619u;
++                unsigned words = node.cfg.cmd_len / 4;
++                out[kind] = (struct contrast_observation){
++                    out[kind].count + 1, index, bank, node.cfg.cmd_len,
++                    selector, fnv, payload[0], payload[words/2], payload[words-1]
++                };
++            }
++        }
++        if (node.next_size != sizeof(node) || node.next == current)
++            return;
++        current = node.next;
++    }
++}
++
++#endif
+--- a/android-19/device/msft/talkman/camera/windows_gamma/isp_ioctl_observer.c
++++ b/android-19/device/msft/talkman/camera/windows_gamma/isp_ioctl_observer.c
+@@ -10,6 +10,7 @@
+ #include <sys/system_properties.h>
+ #include <android/log.h>
+ #include "vfe_frame_event_core.h"
++#include "contrast_ioctl_observer.h"
+ static unsigned read_budget,log_budget,frame_log_budget;
+ static int bounded_ticket(unsigned *budget,unsigned limit){
+  unsigned value=__atomic_load_n(budget,__ATOMIC_RELAXED);
+@@ -31,11 +32,41 @@
+  const char *phase=r->kind==1?"request":r->kind==2?"reg_update_irq":"pixel_epoch0_irq";
+  __android_log_print(4,"TalkmanISPFrame","ISP_FRAME_EVENT kind=%u phase=%s fd=%d device=%llu inode=%llu beforeUs=%llu doneUs=%llu nativeReturn=%d nativeErrno=%d eventType=%08x kernelFrame=%u source=%u queueSequence=%u pending=%u kernelMonoUs=%llu physical_frame_bound=false kernel_irq_frame_is_not_Camera2_request=true source4_means_all_interfaces=true",r->kind,phase,r->fd,(unsigned long long)r->identity.device,(unsigned long long)r->identity.inode,(unsigned long long)r->before_us,(unsigned long long)r->done_us,r->native_return,r->native_errno,r->event_type,r->kernel_frame,r->source,r->queue_sequence,r->pending,(unsigned long long)r->kernel_mono_us);
+ }
++static void native_colour_emit(int fd, const void *argument, int result)
++{
++    static unsigned scans, reports[TALKMAN_COLOUR_WRITE_COUNT];
++    static const char *names[] = {"LA_DMI", "LA_BANK", "WB40", "CC40", "SCE40"};
++    if (!bounded_ticket(&scans, 900))
++        return;
++
++    struct contrast_observation writes[TALKMAN_COLOUR_WRITE_COUNT] = {0};
++    contrast_extract_writes(argument, writes, vfe_copy_memory);
++    uint64_t now = vfe_observe_now();
++    for (unsigned i = 0; i < TALKMAN_COLOUR_WRITE_COUNT; ++i) {
++        const struct contrast_observation *write = writes + i;
++        if (!write->count || !bounded_ticket(reports + i, 64))
++            continue;
++        __android_log_print(4, "TalkmanISPColour",
++            "ISP_COLOUR_WRITE block=%s fd=%d observedUs=%llu result=%d node=%u "
++            "count=%u bytes=%u bank=%u selectorBytes=%u fnv=%08x first=%08x "
++            "middle=%08x last=%08x physical_frame_bound=false aggregate_return_only=true",
++            names[i], fd, (unsigned long long)now, result, write->node,
++            write->count, write->bytes, write->bank, write->selector_bytes,
++            write->fnv, write->first, write->middle, write->last);
++    }
++}
+ __attribute__((visibility("default")))
+ int talkman_isp_ioctl(int fd,unsigned long request,void *argument){
+  int saved=errno;char value[PROP_VALUE_MAX]={0};unsigned mode=0;
+  if(request==VFE_NATIVE_LIST_REQUEST||request==VFE_EVENT_DEQUEUE_REQUEST||request==VFE_REGISTER_UPDATE_REQUEST){__system_property_get("persist.camera.talkman.ispackdiag",value);if(!value[1]&&(value[0]=='1'||value[0]=='2'))mode=value[0]-'0';}
+  errno=saved;
+  if(request==VFE_EVENT_DEQUEUE_REQUEST||request==VFE_REGISTER_UPDATE_REQUEST)return vfe_observe_frame_event(fd,request,argument,mode,native_call,native_identity,native_frame_budget,native_frame_emit);
+- return vfe_observe_ioctl_atomic(fd,request,argument,mode,native_call,native_identity,native_budget,native_emit);
++ int result=vfe_observe_ioctl_atomic(fd,request,argument,mode,native_call,native_identity,native_budget,native_emit);
++ saved=errno;
++ if(request==VFE_NATIVE_LIST_REQUEST&&result>=0){
++  char colour[PROP_VALUE_MAX]={0};
++  __system_property_get("persist.camera.talkman.wincolourdiag",colour);
++  if(colour[0]=='1'&&!colour[1])native_colour_emit(fd,argument,result);
++ }
++ errno=saved;return result;
+ }

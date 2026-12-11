@@ -1,0 +1,471 @@
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/CameraPageOverlay.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/CameraPageOverlay.java
+@@ -6,6 +6,7 @@
+ import android.net.Uri;
+ import android.preference.PreferenceManager;
+ import android.view.Gravity;
++import android.view.TextureView;
+ import android.view.View;
+ import android.widget.FrameLayout;
+ import android.widget.RelativeLayout;
+@@ -46,6 +47,7 @@
+     private final DashboardView dashboard;
+     private final DashboardButtonView leftMode;
+     private final DashboardButtonView rightMode;
++    private final View previewFrame;
+     private final DashboardButtonView gallery;
+     private final DashboardButtonView settings;
+     private final DashboardButtonView pause;
+@@ -83,7 +85,7 @@
+         for (int index = 0; index < root.getChildCount(); index++) {
+             children.add(root.getChildAt(index));
+         }
+-        CameraPageOverlay overlay = new CameraPageOverlay(activity, children);
++        CameraPageOverlay overlay = new CameraPageOverlay(activity, preview, children);
+         // Put the overlay above the preview and below the screen lock and background cover.
+         root.addView(overlay, root.indexOfChild(preview) + 1,
+                 new RelativeLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+@@ -92,9 +94,11 @@
+     }
+ 
+     @SuppressWarnings("deprecation")
+-    private CameraPageOverlay(MainActivity activity, List<View> originalChildren) {
++    private CameraPageOverlay(MainActivity activity, View previewFrame, List<View> originalChildren) {
+         super(activity);
+         this.activity = activity;
++        this.previewFrame = previewFrame;
++        previewFrame.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> placePreview());
+         this.originalChildren = originalChildren;
+         legacyControls = new RelativeLayout(activity);
+         legacyControls.setVisibility(INVISIBLE);
+@@ -121,26 +125,31 @@
+ 
+         // Mode buttons: 32 epx discs, centres 60 epx left/right of the shutter axis, 36 epx above the bottom.
+         leftMode = addButton(WinGlyphs.PANORAMA, modeButtonLabel(WinGlyphs.PANORAMA),
+-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, -60, 36, 32);
++                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, -60, 36, ViewfinderGeometry.MODE_FACE, 46, 12);
+         rightMode = addButton(WinGlyphs.VIDEO, modeButtonLabel(WinGlyphs.VIDEO),
+-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 60, 36, 32);
++                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 60, 36, ViewfinderGeometry.MODE_FACE, 46, 12);
+         leftMode.setOnClickListener(v -> selectMode(state.leftGlyph, v));
+         rightMode.setOnClickListener(v -> selectMode(state.rightGlyph, v));
+ 
+         // RollButtonSlot (36 epx square thumbnail) and SettingsButtonSlot (36 epx disc): centres 24 epx from the
+         // side edges and 28 epx above the bottom.
+         gallery = addButton(WinGlyphs.GALLERY, R.string.gallery,
+-                Gravity.BOTTOM | Gravity.LEFT, 24, 28, 36);
++                Gravity.BOTTOM | Gravity.LEFT, 24, 28, ViewfinderGeometry.VIEWFINDER_FACE,
++                ViewfinderGeometry.VIEWFINDER_TARGET, 15);
+         settings = addButton(WinGlyphs.SETTINGS, R.string.action_settings,
+-                Gravity.BOTTOM | Gravity.RIGHT, 24, 28, 36);
++                Gravity.BOTTOM | Gravity.RIGHT, 24, 28, ViewfinderGeometry.VIEWFINDER_FACE,
++                ViewfinderGeometry.VIEWFINDER_TARGET, 15);
+         // FrontButton: 36 epx disc mirroring the settings button at the top right, centre 24 epx from the right
+         // edge and 28 epx from the top (wp_ss_20261124_0002: glyph centre 336, 28.4 epx). Not part of the rail.
+         front = addButton(WinGlyphs.FRONT_CAMERA, R.string.win_NLNokiaCameraDashboardCustomSlotsFrontCameraText,
+-                Gravity.TOP | Gravity.RIGHT, 24, 28, 36);
+-        // PauseButtonSlot: 36 epx disc, x=302.5 and y=670 in blok3 frame 250.
++                Gravity.TOP | Gravity.RIGHT, 24, 28, ViewfinderGeometry.VIEWFINDER_FACE,
++                ViewfinderGeometry.VIEWFINDER_TARGET, 15);
++        // PauseButtonSlot: 36 epx disc from VideoPauseButton.xaml, position and ink from 24.11/0016–0017.
+         pause = addButton(WinGlyphs.PAUSE,
+                 R.string.win_WindowsCameraAccessibilityCaptureButtonPauseVideoRecording,
+-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 62, 56, 36);
++                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, ViewfinderGeometry.PAUSE_X,
++                ViewfinderGeometry.PAUSE_BOTTOM, ViewfinderGeometry.VIEWFINDER_FACE, 46,
++                ViewfinderGeometry.PAUSE_GLYPH);
+         pause.setVisibility(GONE);
+         gallery.setOnClickListener(activity::clickedLumiaReview);
+         gallery.setOnLongClickListener(v -> trimLatestVideo());
+@@ -255,6 +264,7 @@
+                 activity.applyCameraOrientation();
+             }
+             moveLegacyControls();
++            placePreview();
+             if (!enabled) {
+                 dashboard.collapse();
+                 closeDial();
+@@ -529,6 +539,23 @@
+         post(this::placeRail);
+     }
+ 
++    @Override
++    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
++        super.onLayout(changed, left, top, right, bottom);
++        placePreview();
++    }
++
++    private void placePreview() {
++        Preview preview = activity.getPreview();
++        // Scale the presentation and its touch coordinates together. Camera2 retains its preview
++        // buffer and the selected capture aspect ratio. The activity root clips the sides.
++        float scale = windowsUi && preview != null && preview.getView() instanceof TextureView
++                ? ViewfinderGeometry.coverScale(getWidth(), getHeight(), previewFrame.getWidth(), previewFrame.getHeight())
++                : 1f;
++        previewFrame.setScaleX(scale);
++        previewFrame.setScaleY(scale);
++    }
++
+     /** Windows centres the rail on the whole display, the area under the system bar included (collapsed, Pro and
+      *  video rails all centred at 320 epx of 640: wp_ss_20261124_0002/0020/0010). */
+     private void placeRail() {
+@@ -565,14 +592,13 @@
+     }
+ 
+     /** offset: centre distance from the side edge (LEFT/RIGHT) or from the axis (CENTER); centreBottom: centre
+-     *  height above the bottom edge; face: disc/thumbnail size. All in epx. Touch target 46 epx. */
+-    private DashboardButtonView addButton(WinGlyphs icon, int label, int gravity, int offset, int centreBottom, float face) {
+-        final int target = 46;
+-        float glyphSize = icon == WinGlyphs.SETTINGS || icon == WinGlyphs.GALLERY || icon == WinGlyphs.FRONT_CAMERA ? 15 : 12;
++     *  height from the anchored edge; face: disc/thumbnail size. All in epx. */
++    private DashboardButtonView addButton(WinGlyphs icon, int label, int gravity, int offset, int centre,
++                                          float face, int target, float glyphSize) {
+         DashboardButtonView button = new DashboardButtonView(activity, icon, label, glyphSize, face, true);
+         int horizontal = gravity & Gravity.HORIZONTAL_GRAVITY_MASK;
+         int edge = horizontal == Gravity.CENTER_HORIZONTAL ? 0 : offset - target / 2;
+-        addView(button, slot(target, gravity, edge, centreBottom - target / 2));
++        addView(button, slot(target, gravity, edge, centre - target / 2));
+         if (horizontal == Gravity.CENTER_HORIZONTAL) {
+             button.setTranslationX(px(offset));
+         }
+@@ -842,8 +868,9 @@
+         }
+         capture.setCountdown(onTimer);
+         long now = android.os.SystemClock.uptimeMillis();
+-        View pv = activity.findViewById(R.id.preview);
+-        float ox = pv != null ? pv.getX() - getX() : 0, oy = pv != null ? pv.getY() - getY() : 0;
++        float ox = previewFrame.getX() - getX();
++        float oy = previewFrame.getY() - getY();
++        float scale = previewFrame.getScaleX();
+         // Self-timer: use the AF point or the full display centre (wp_ss_20261124_0042).
+         if (onTimer) {
+             if (!timerShown) {
+@@ -851,8 +878,8 @@
+                 float x, y;
+                 if (preview.hasFocusArea()) {
+                     android.util.Pair<Integer, Integer> p = preview.getFocusPos();
+-                    x = p.first + ox;
+-                    y = p.second + oy;
++                    x = ox + ViewfinderGeometry.scaleFromCenter(p.first, previewFrame.getWidth(), scale);
++                    y = oy + ViewfinderGeometry.scaleFromCenter(p.second, previewFrame.getHeight(), scale);
+                 } else {
+                     android.graphics.Point display = new android.graphics.Point();
+                     activity.getWindowManager().getDefaultDisplay().getRealSize(display);
+@@ -880,8 +907,8 @@
+                 float x = getWidth() / 2f, y = getHeight() / 2f;
+                 if (preview.hasFocusArea()) {
+                     android.util.Pair<Integer, Integer> p = preview.getFocusPos();
+-                    x = p.first + ox;
+-                    y = p.second + oy;
++                    x = ox + ViewfinderGeometry.scaleFromCenter(p.first, previewFrame.getWidth(), scale);
++                    y = oy + ViewfinderGeometry.scaleFromCenter(p.second, previewFrame.getHeight(), scale);
+                 }
+                 // review 23.11 #14: A fast new result may arrive between ticks without SEARCHING.
+                 long result = preview.getFocusCompleteTime();
+@@ -1068,7 +1095,7 @@
+         dialVideo = preview.isVideo();
+         dialPhotoMode = activity.getApplicationInterface().getPhotoMode();
+         openItem = item;
+-        item.setSelected(true);
++        dashboard.setActiveDial(item);
+         dialAppliedIndex = ProDialBinding.index(item.spec, storedPro(dialCamera.getCameraId()));
+         dial.setValueIndex(dialAppliedIndex);
+         dial.setEnabled(true);
+@@ -1079,7 +1106,7 @@
+     private void closeDial() {
+         if (openItem != null) {
+             openItem.setValueIndex(dialAppliedIndex);
+-            openItem.setSelected(false);
++            dashboard.setActiveDial(null);
+             openItem = null;
+             dialCamera = null;
+             dial.setEnabled(false);
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/DashboardButtonView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/DashboardButtonView.java
+@@ -18,6 +18,8 @@
+     private final float glyphSize;
+     private final float faceSize;
+     private final float ringStroke;
++    private final float thumbnailBorder;
++    private final float chevronOffset;
+     private WinGlyphs glyph;
+     private Bitmap thumbnail;
+     private ObjectAnimator iconRotation;
+@@ -37,6 +39,8 @@
+         this.glyphSize = Epx.px(context, glyphSize);
+         this.faceSize = Epx.px(context, faceEpx);
+         this.ringStroke = Epx.px(context, 1);
++        this.thumbnailBorder = Epx.px(context, ViewfinderGeometry.THUMBNAIL_BORDER);
++        this.chevronOffset = Epx.px(context, 0.5f);
+         setContentDescription(context.getString(label));
+         setFocusable(true);
+     }
+@@ -111,7 +115,14 @@
+         if (thumbnail != null) {
+             float half = faceSize / 2f;
+             bitmapDestination.set(x - half, y - half, x + half, y + half);
++            paint.setColor(WinPalette.THUMBNAIL_BORDER);
+             paint.setAlpha(isEnabled() ? 255 : WinPalette.DISABLED_GLYPH >>> 24);
++            paint.setStyle(Paint.Style.STROKE);
++            paint.setStrokeWidth(thumbnailBorder);
++            bitmapDestination.inset(thumbnailBorder / 2f, thumbnailBorder / 2f);
++            canvas.drawRect(bitmapDestination, paint);
++            paint.setStyle(Paint.Style.FILL);
++            bitmapDestination.inset(thumbnailBorder / 2f, thumbnailBorder / 2f);
+             canvas.drawBitmap(thumbnail, bitmapSource, bitmapDestination, paint);
+             return;
+         }
+@@ -136,7 +147,14 @@
+         paint.setTypeface(glyph.font.get(getContext()));
+         paint.setTextSize(glyphSize);
+         paint.getTextBounds(glyph.text, 0, glyph.text.length(), glyphBounds);
++        // Full-res 24.11/0002, 0010 and 0043: the ink centre is 2 px towards the tip.
++        float glyphY = y;
++        if (glyph == WinGlyphs.CHEVRON_DOWN) {
++            glyphY += chevronOffset;
++        } else if (glyph == WinGlyphs.CHEVRON_UP) {
++            glyphY -= chevronOffset;
++        }
+         canvas.drawText(glyph.text, x - glyphBounds.exactCenterX(),
+-                y - glyphBounds.exactCenterY(), paint);
++                glyphY - glyphBounds.exactCenterY(), paint);
+     }
+ }
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/DashboardView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/DashboardView.java
+@@ -83,11 +83,18 @@
+     }
+ 
+     private DashboardButtonView addButton(WinGlyphs icon, int label) {
+-        DashboardButtonView button = new DashboardButtonView(getContext(), icon, label, icon == WinGlyphs.CHEVRON_DOWN ? 10 : 20);
++        DashboardButtonView button = new DashboardButtonView(getContext(), icon, label, icon == WinGlyphs.CHEVRON_DOWN ? 9 : 20);
+         addView(button, new LayoutParams(buttonSize, buttonSize));
+         return button;
+     }
+ 
++    void setActiveDial(ProItemView active) {
++        for (ProItemView item : proItems) {
++            item.setSelected(item == active);
++            item.setOtherDialOpen(active != null && item != active);
++        }
++    }
++
+     void setListener(Listener listener) {
+         this.listener = listener;
+     }
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/ProItemView.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/ProItemView.java
+@@ -27,6 +27,7 @@
+     private final Rect bounds = new Rect();
+     private ProDialSpec.Value value;
+     private boolean countdown;
++    private boolean otherDialOpen;
+ 
+     ProItemView(Context context, ProDialSpec spec) {
+         super(context);
+@@ -51,6 +52,20 @@
+         }
+     }
+ 
++    void setOtherDialOpen(boolean open) {
++        if (otherDialOpen != open) {
++            otherDialOpen = open;
++            invalidate();
++        }
++    }
++
++    static int valueColor(boolean enabled, boolean automatic, boolean otherDialOpen) {
++        if (!enabled || (automatic && otherDialOpen)) {
++            return DISABLED_VALUE;
++        }
++        return automatic || otherDialOpen ? DIMMED : WinPalette.GLYPH;
++    }
++
+     @Override
+     public CharSequence getAccessibilityClassName() {
+         return Button.class.getName();
+@@ -67,7 +82,6 @@
+         float cx = getWidth() / 2f;
+         float scale = getHeight() / Epx.px(getContext(), SLOT);
+         boolean enabled = isEnabled();
+-        boolean selected = isSelected() || isPressed();
+         // icon (CamMDL2 thumb glyph of the dial)
+         paint.setTypeface(WinFonts.CAM.get(getContext()));
+         paint.setTextSize(Epx.px(getContext(), ICON_SIZE));
+@@ -77,7 +91,7 @@
+         boolean glyph = value.cameraGlyph;
+         paint.setTypeface(glyph ? WinFonts.CAM.get(getContext()) : WinFonts.REGULAR.get(getContext()));
+         paint.setTextSize(Epx.px(getContext(), glyph ? ICON_SIZE : VALUE_SIZE));
+-        paint.setColor(!enabled ? DISABLED_VALUE : selected || !value.dimmed ? WinPalette.GLYPH : DIMMED);
++        paint.setColor(valueColor(enabled, value.dimmed, otherDialOpen));
+         drawCentred(canvas, value.label, cx, Epx.px(getContext(), VALUE_Y) * scale);
+     }
+ 
+--- /dev/null
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/ViewfinderGeometry.java
+@@ -0,0 +1,29 @@
++package net.sourceforge.opencamera.lumiaui;
++
++final class ViewfinderGeometry {
++    // CaptureButton.xaml: minimized ContentGrid.Width=64, displayed at half scale in 0015.
++    static final float MODE_FACE = CaptureButtonState.CONTENT_SIZE / 2f;
++    // ViewfinderButton.xaml: ContentGrid.Width=36 and RootGrid.Width=48.
++    static final float VIEWFINDER_FACE = 36;
++    static final int VIEWFINDER_TARGET = 48;
++    // wp_ss_20261120_0015: opaque grey frame inside the 144 px square roll preview.
++    static final float THUMBNAIL_BORDER = 1;
++    // wp_ss_20261124_0016/0017: C(968,2144), 144 px circle, pause ink 22 × 44 px.
++    static final int PAUSE_X = 62;
++    static final int PAUSE_BOTTOM = 56;
++    static final float PAUSE_GLYPH = 15;
++
++    private ViewfinderGeometry() {}
++
++    static float coverScale(int width, int height, int previewWidth, int previewHeight) {
++        if (width <= 0 || height <= 0 || previewWidth <= 0 || previewHeight <= 0) {
++            return 1f;
++        }
++        return Math.max(1f, Math.max((float) width / previewWidth, (float) height / previewHeight));
++    }
++
++    static float scaleFromCenter(float position, int size, float scale) {
++        float center = size / 2f;
++        return center + (position - center) * scale;
++    }
++}
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/WinPalette.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/WinPalette.java
+@@ -2,12 +2,12 @@
+ 
+ /** Viewfinder colours measured in the local Windows references. */
+ final class WinPalette {
+-    // 0015: gear face (1334,2299)-(1352,2313) vs. nearby preview (1334,2331)-(1352,2345).
+-    // Medians (122,73,48) and (169,101,73) imply about 30% black over the preview.
++    // CaptureButton.MinimizedBackgroundBrush and ViewfinderButton.BackgroundBrush: 30% black.
+     static final int DOCK = 0x4D000000;
+-    // 0016: rail edge (1246,687)-(1254,702) vs. preview (1226,687)-(1234,702).
+-    // Medians (89,100,122) and (127,142,171) imply about 29% black over the preview.
+-    static final int RAIL = 0x4A000000;
++    // Dashboard.xaml declares 50%; steady-state composition in 0015 at x=1255/1256 measures 29.8%.
++    static final int RAIL = 0x4D000000;
++    // PreviewButton.xaml uses a theme border. The composed pixels in 0015 are opaque grey.
++    static final int THUMBNAIL_BORDER = 0xFF808080;
+     // 0015: solid white HDR outline (1306,1170)-(1309,1210).
+     static final int GLYPH = 0xFFFFFFFF;
+     // 0015: dimmed flash stroke (1350,978)-(1358,982) vs. face (1350,970)-(1358,974).
+--- a/app/src/main/java/net/sourceforge/opencamera/ui/DrawPreview.java
++++ b/app/src/main/java/net/sourceforge/opencamera/ui/DrawPreview.java
+@@ -930,7 +930,10 @@
+             return;
+         }
+ 
+-        boolean canvas_rotated = false;
++        boolean windowsUi = main_activity.isWindowsCameraUi();
++        View previewFrame = (View) preview.getView().getParent();
++        float previewScale = windowsUi && previewFrame != null ? previewFrame.getScaleX() : 1f;
++        boolean canvas_transformed = false;
+         int w2 = canvas.getWidth();
+         int h2 = canvas.getHeight();
+         if( has_auto_stabilise_crop ) {
+@@ -963,13 +966,25 @@
+             canvas.save();
+             canvas.rotate((float)-level_angle, canvas.getWidth()/2.0f, canvas.getHeight()/2.0f);
+             canvas.translate((canvas.getWidth()-w2)/2.0f, (canvas.getHeight()-h2)/2.0f);
+-            canvas_rotated = true;
++            canvas_transformed = true;
++        }
++        else if( previewScale > 1f && previewFrame.getParent() instanceof View ) {
++            // Compose the framing grid in screen coordinates over the clipped Camera2 preview.
++            View viewport = (View) previewFrame.getParent();
++            w2 = viewport.getWidth();
++            h2 = viewport.getHeight();
++            float centerX = canvas.getWidth() / 2f;
++            float centerY = canvas.getHeight() / 2f;
++            canvas.save();
++            canvas.scale(1f / previewScale, 1f / previewScale, centerX, centerY);
++            canvas.translate(centerX - w2 / 2f, centerY - h2 / 2f);
++            canvas_transformed = true;
+         }
+ 
+         // Windows FramingGrids: opaque white lines exactly 1 epx (4 px) wide, no shadow
+         // (wp_ss_20261124_0002-0009: 255/255/255, 4 px on all four grids, portrait and landscape)
+-        p.setStrokeWidth(main_activity.isWindowsCameraUi()
+-                ? net.sourceforge.opencamera.lumiaui.Epx.px(main_activity, 1f) : stroke_width);
++        float strokeScale = has_auto_stabilise_crop ? previewScale : 1f;
++        p.setStrokeWidth(windowsUi ? Epx.px(main_activity, 1f) / strokeScale : stroke_width);
+ 
+         switch( preference_grid_pref ) {
+             case "preference_grid_3x3":
+@@ -1154,7 +1169,7 @@
+                 break;
+         }
+ 
+-        if( canvas_rotated ) {
++        if( canvas_transformed ) {
+             canvas.restore();
+         }
+     }
+--- /dev/null
++++ b/app/src/test/java/net/sourceforge/opencamera/lumiaui/ProItemViewTest.java
+@@ -0,0 +1,24 @@
++package net.sourceforge.opencamera.lumiaui;
++
++import org.junit.Test;
++
++import static org.junit.Assert.assertEquals;
++
++public class ProItemViewTest {
++    @Test
++    public void automaticValueIsHalfWhiteInActiveOrClosedDial() {
++        assertEquals(0x80FFFFFF, ProItemView.valueColor(true, true, false));
++    }
++
++    @Test
++    public void otherOpenDialDimsBothAutomaticAndManualValues() {
++        assertEquals(0x40FFFFFF, ProItemView.valueColor(true, true, true));
++        assertEquals(0x80FFFFFF, ProItemView.valueColor(true, false, true));
++        assertEquals(0xFFFFFFFF, ProItemView.valueColor(true, false, false));
++    }
++
++    @Test
++    public void disabledValueStaysQuarterWhite() {
++        assertEquals(0x40FFFFFF, ProItemView.valueColor(false, false, false));
++    }
++}
+--- /dev/null
++++ b/app/src/test/java/net/sourceforge/opencamera/lumiaui/ViewfinderGeometryTest.java
+@@ -0,0 +1,34 @@
++package net.sourceforge.opencamera.lumiaui;
++
++import org.junit.Test;
++
++import static org.junit.Assert.assertEquals;
++
++public class ViewfinderGeometryTest {
++    @Test
++    public void portraitPreviewCoversDockWithCenteredCrop() {
++        float scale = ViewfinderGeometry.coverScale(1440, 2504, 1440, 1920);
++        assertEquals(2504f / 1920f, scale, 0.0001f);
++        assertEquals(-292f, ViewfinderGeometry.scaleFromCenter(0, 1920, scale), 0.001f);
++        assertEquals(960f, ViewfinderGeometry.scaleFromCenter(960, 1920, scale), 0.001f);
++        assertEquals(2212f, ViewfinderGeometry.scaleFromCenter(1920, 1920, scale), 0.001f);
++    }
++
++    @Test
++    public void widePreviewCanCoverWidthAndUnlaidViewKeepsUnitScale() {
++        assertEquals(1.25f, ViewfinderGeometry.coverScale(1000, 400, 800, 400), 0f);
++        assertEquals(1f, ViewfinderGeometry.coverScale(0, 0, 1440, 1920), 0f);
++        assertEquals(1f, ViewfinderGeometry.coverScale(1440, 2504, 0, 0), 0f);
++        assertEquals(100f, ViewfinderGeometry.scaleFromCenter(100, 1920, 1f), 0f);
++    }
++
++    @Test
++    public void windowsFacesAndRecordingPauseMatchReferenceGeometry() {
++        assertEquals(128f, Epx.px(1440, ViewfinderGeometry.MODE_FACE), 0f);
++        assertEquals(144f, Epx.px(1440, ViewfinderGeometry.VIEWFINDER_FACE), 0f);
++        assertEquals(4f, Epx.px(1440, ViewfinderGeometry.THUMBNAIL_BORDER), 0f);
++        assertEquals(968f, 720 + Epx.px(1440, ViewfinderGeometry.PAUSE_X), 0f);
++        assertEquals(2144f, 2368 - Epx.px(1440, ViewfinderGeometry.PAUSE_BOTTOM), 0f);
++        assertEquals(60f, Epx.px(1440, ViewfinderGeometry.PAUSE_GLYPH), 0f);
++    }
++}

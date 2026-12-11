@@ -1,0 +1,77 @@
+--- a/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
+@@ -16,6 +16,7 @@
+ #include <android/log.h>
+ #include "lsc_client.h"
+ #include "color_table_identity.h"
++#include "windows_saturation.h"
+ #include "../windows_awb/applied_wb.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsColor",__VA_ARGS__)
+ struct run {uint16_t end,reserved;int32_t matrix[9];};
+@@ -155,6 +156,16 @@
+  uint32_t copied_event[6],copied_awb[0x178/4];memcpy(copied_event,event,sizeof(copied_event));memcpy(copied_awb,awb,sizeof(copied_awb));
+  copied_event[5]=(uintptr_t)copied_awb;copied_awb[0x150/4]=1;
+  float native_matrix[9];for(unsigned i=0;i<9;++i)native_matrix[i]=(float)matrix[i]/16384.0f;
++ float saturation=1;
++ char sat[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.winsat",sat);
++ if(sat[0]=='1'&&!sat[1]&&original_gain){
++  unsigned ag=(uint32_t)(components>>32),dg=(uint32_t)components;
++  if(ag>=256&&ag<=4096&&dg>=256&&dg<=65535){
++   unsigned total=(ag*dg+128)/256;
++   saturation=windows_sat_gain(sensor,total);
++   if(saturation!=1)windows_sat_matrix(native_matrix,saturation);
++  }
++ }
+  memcpy((uint8_t *)copied_awb+0x154,native_matrix,sizeof(native_matrix));
+  int status=original(module,context,copied_event);
+  if(status){
+@@ -169,6 +180,10 @@
+   memcpy((uint8_t *)state+0xcec,native_matrix,sizeof(native_matrix));
+   *(uint32_t *)((uint8_t *)context+0x48)=1;
+   pthread_mutex_unlock(lock);
++  if(saturation!=1&&trace)
++   LOG("WINDOWS_YBOOST_SAT sensor=%u session=%08x sourceAWB=%u scale=%.5f AG=%u DG=%u",
++       sensor,session&0xffff0000u,original_wb?applied.frame:0,saturation,
++       (unsigned)(components>>32),(unsigned)components);
+   if(trace||__atomic_fetch_add(&reported[sensor],1,__ATOMIC_RELAXED)<8)
+    LOG("Windows base CCM consumed sensor=%u profile=%u response=%u/%u nativeCCT=%u row0=%.5f/%.5f/%.5f originalGain=%d AG=%u DG=%u still=%d desaturation=%u originalWB=%d AWBframe=%u",sensor,profile,red,blue,*(const uint32_t *)(awb+0x14),native_matrix[0],native_matrix[1],native_matrix[2],original_gain,(uint32_t)(components>>32),(uint32_t)components,still,dynamic.desaturation,original_wb,original_wb?applied.frame:0);
+  }
+--- a/android-19/device/msft/talkman/camera/windows_color/windows_saturation.h
++++ b/android-19/device/msft/talkman/camera/windows_color/windows_saturation.h
+@@ -0,0 +1,36 @@
++#ifndef TALKMAN_WINDOWS_SATURATION_H
++#define TALKMAN_WINDOWS_SATURATION_H
++
++/* DCC 0006. Dark, mid and bright rows coincide for each of these modules.
++ * Interpret the neutral value 128 as unity for this linear CCM experiment. */
++static inline float windows_sat_gain(unsigned sensor, unsigned total_q8)
++{
++    static const unsigned rear_x[] = {256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
++    static const unsigned rear_y[] = {128, 128, 128, 128, 128, 128, 108, 88};
++    static const unsigned front_x[] = {256, 512, 1024, 2048, 3072, 4096};
++    static const unsigned front_y[] = {128, 128, 128, 128, 118, 108};
++    const unsigned *x = sensor ? front_x : rear_x;
++    const unsigned *y = sensor ? front_y : rear_y;
++    unsigned n = sensor ? 6 : 8;
++    if (total_q8 <= x[0])
++        return 1;
++    for (unsigned i = 1; i < n; ++i) {
++        if (total_q8 <= x[i]) {
++            float t = (float)(total_q8 - x[i - 1]) / (x[i] - x[i - 1]);
++            return ((1 - t) * y[i - 1] + t * y[i]) / 128.f;
++        }
++    }
++    return y[n - 1] / 128.f;
++}
++
++/* Post-multiply each output pixel by Y + scale * (RGB - Y).
++ * Composing this with the original matrix keeps the same nominal luminance. */
++static inline void windows_sat_matrix(float rgb[9], float scale)
++{
++    for (unsigned c = 0; c < 3; ++c) {
++        float luma = .299f * rgb[c] + .587f * rgb[3 + c] + .114f * rgb[6 + c];
++        for (unsigned row = 0; row < 3; ++row)
++            rgb[3 * row + c] = luma + scale * (rgb[3 * row + c] - luma);
++    }
++}
++#endif

@@ -1,0 +1,172 @@
+--- a/android-19/device/msft/talkman/camera/windows_gamma/tone_aec.h
++++ b/android-19/device/msft/talkman/camera/windows_gamma/tone_aec.h
+@@ -0,0 +1,49 @@
++#ifndef TALKMAN_TONE_AEC_H
++#define TALKMAN_TONE_AEC_H
++
++#include <stdint.h>
++#include <string.h>
++
++struct tone_aec {
++    uint32_t frame, settled;
++    int32_t index;
++    float gain;
++};
++
++static inline uint32_t tone_word(const void *p, unsigned offset)
++{
++    uint32_t value;
++    memcpy(&value, (const uint8_t *)p + offset, sizeof(value));
++    return value;
++}
++
++/* Clark stats_update_t. The AEC port's log at 0x25120–0x25142
++ * identifies SOF, real_gain and exp_idx. Keep LED sequences native. */
++static inline int tone_aec_decode(const void *payload, struct tone_aec *out)
++{
++    if (!payload)
++        return 0;
++    struct tone_aec s = {
++        .frame = tone_word(payload, 0xa0),
++        .index = (int32_t)tone_word(payload, 0x34),
++        .settled = tone_word(payload, 0),
++    };
++    memcpy(&s.gain, (const uint8_t *)payload + 4, sizeof(s.gain));
++    if (!s.frame || s.index < 0 || s.index > 1000 || s.settled > 1 ||
++        !(s.gain >= 1 && s.gain <= 256) ||
++        tone_word(payload, 0x60) || tone_word(payload, 0x68) || tone_word(payload, 0x90))
++        return 0;
++    *out = s;
++    return 1;
++}
++
++/* The frame event and sensor PROGRAM are distinct deliveries. Reject
++ * clearly inconsistent gain pairs; equality cannot prove frame alignment. */
++static inline int tone_gain_matches(uint32_t ag, uint32_t dg, float native_gain)
++{
++    if (ag < 256 || ag > 4096 || dg < 256 || dg > 65535)
++        return 0;
++    float product = ((float)ag * (float)dg) / 65536.f;
++    return product >= native_gain * .9375f && product <= native_gain * 1.0625f;
++}
++#endif
+--- a/android-19/device/msft/talkman/camera/windows_gamma/windows_gamma_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_gamma/windows_gamma_bridge.c
+@@ -13,13 +13,15 @@
+ #include <android/log.h>
+ #include "gamma_snapshot.h"
+ #include "windows_base_gamma.h"
++#include "tone_aec.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsGamma",__VA_ARGS__)
+ typedef int (*gamma_three_fn)(void *,void *,void *);
+ typedef int (*gamma_two_fn)(void *,void *);
+ typedef void (*gamma_done_fn)(void *,void *);
+ struct gamma_state {
+  void *context,*private_state;uint32_t fingerprint,session,last_frame;
+- int overridden,needs_restore,queued;unsigned reports,diag_reports;
++ struct tone_aec aec;uint64_t aec_time;
++ int last_index,overridden,needs_restore,queued;unsigned reports,diag_reports;
+ };
+ static struct gamma_state gamma_slots[8];
+ static pthread_mutex_t gamma_guard=PTHREAD_MUTEX_INITIALIZER;
+@@ -70,12 +72,22 @@
+ }
+ /* An explicit reference index isolates the stock branch for optical A/B.
+  * Temporal Windows gamma keeps priority; special/manual native modes are excluded. */
+-static int gamma_base_reference(void *context,void *private,const struct gamma_state *owner){
++static int gamma_base_reference(void *context,void *private,const struct gamma_state *owner,
++                                uint32_t *frame){
++ *frame=0;
+  if(!context||!private||owner->private_state!=private||!owner->session||
+     gamma_profile(owner->fingerprint)<0||!gamma_ordinary(context,private))return -1;
+  char value[PROP_VALUE_MAX]={0};
+  __system_property_get("persist.camera.talkman.wingammabase",value);
+- return windows_base_gamma_index(value);
++ int index=windows_base_gamma_index(value);
++ if(index>=0)return index;
++ if(!gamma_property("persist.camera.talkman.wingammaauto"))return -1;
++ uint64_t now=gamma_now();
++ if(!owner->aec_time||now<owner->aec_time||now-owner->aec_time>250000u)return -1;
++ uint64_t gains=gamma_components((unsigned)gamma_profile(owner->fingerprint));
++ if(!tone_gain_matches(gains>>32,(uint32_t)gains,owner->aec.gain))return -1;
++ *frame=owner->aec.frame;
++ return owner->aec.index;
+ }
+ static int gamma_pack(uint8_t output[3076],const uint16_t curves[768]){
+  void *h=dlopen("/vendor/lib/libmmcamera_isp_gamma44.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);if(!h)return 1;
+@@ -124,20 +136,41 @@
+  if(gamma_property("persist.camera.talkman.gammadiag"))LOG("GAMMA_CONTEXT profile=%d fingerprint=%08x session=%08x tone=%u contrast=%u",gamma_profile(fp),fp,session,gamma_word(context,0x3114),gamma_word(private,0x3e94));
+  return result;
+ }
++/* Called only by the optional hook on the pinned Gamma44 AEC callback. */
++__attribute__((visibility("default")))
++int talkman_gamma_aec(void *module,void *context,void *event,gamma_three_fn original){
++ int status=original(module,context,event);
++ if(!context||!event||!gamma_property("persist.camera.talkman.wingammaauto"))return status;
++ struct tone_aec aec={0};
++ const void *payload=(const void *)(uintptr_t)gamma_word(event,0x14);
++ int valid=status&&tone_aec_decode(payload,&aec);
++ pthread_mutex_lock(&gamma_guard);
++ struct gamma_state *s=gamma_find(context);
++ if(s&&s->session==(gamma_word(event,4)&0xffff0000u)){
++  if(!valid)s->aec_time=0;
++  else if(!s->aec_time||(int32_t)(aec.frame-s->aec.frame)>0){
++   s->aec=aec;s->aec_time=gamma_now();
++  }
++ }
++ pthread_mutex_unlock(&gamma_guard);
++ return status;
++}
+ __attribute__((visibility("default")))
+ int talkman_gamma_trigger(void *module,void *context,void *event,gamma_three_fn original){
+  if(context){
+   pthread_mutex_t *mutex=(void *)((uint8_t *)context+0x10);pthread_mutex_lock(mutex);
+   void *private=*(void **)((uint8_t *)context+0x312c);struct gamma_state owner={0};struct talkman_gamma_snapshot q;
+   int why=gamma_snapshot_for(context,private,&owner,&q),valid=!why;
++  int index=-1;
+   if(!valid){
+-   int index=gamma_base_reference(context,private,&owner);
+-   if(index>=0){q.frame=UINT32_MAX-(uint32_t)index;valid=1;}
++   uint32_t source=0;
++   index=gamma_base_reference(context,private,&owner,&source);
++   if(index>=0){q.frame=source?source:UINT32_MAX-(uint32_t)index;valid=1;}
+   }
+   { static unsigned seen[3];int pr=gamma_profile(owner.fingerprint);unsigned p=pr<0?2u:(unsigned)pr;
+     if(why&&seen[p]++%900==0){uint64_t g=pr>=0?gamma_components((unsigned)pr):0;
+      LOG("GAMMA_DECLINED camera=%d reason=%d sensorAnalogQ8=%u sensorDigitalQ8=%u",pr,why,(unsigned)(g>>32),(unsigned)g);} }
+-  if((valid&&(!owner.overridden||owner.needs_restore||owner.last_frame!=q.frame))||
++  if((valid&&(!owner.overridden||owner.needs_restore||owner.last_frame!=q.frame||owner.last_index!=index))||
+      (!valid&&(owner.overridden||owner.needs_restore))){
+    *(uint32_t *)((uint8_t *)context+0x48)=1;
+    /* Request a real native queue even when its external-AEC curve is
+@@ -165,10 +198,11 @@
+ int talkman_gamma_queue(void *context,void *private,gamma_two_fn original){
+  struct gamma_state owner={0};struct talkman_gamma_snapshot q;uint8_t packed[3076],old[4608];
+  int why=gamma_snapshot_for(context,private,&owner,&q);
+- int index=why?gamma_base_reference(context,private,&owner):-1;
++ uint32_t source=0;
++ int index=why?gamma_base_reference(context,private,&owner,&source):-1;
+  if(index>=0){
+   q.profile=(uint32_t)gamma_profile(owner.fingerprint);q.session=owner.session;
+-  q.frame=UINT32_MAX-(uint32_t)index;
++  q.frame=source?source:UINT32_MAX-(uint32_t)index;
+   windows_base_gamma_select(q.profile,index,q.rgb_vfe);
+  }
+  int replace=(!why||index>=0)&&!gamma_pack(packed,q.rgb_vfe);
+@@ -188,11 +222,14 @@
+  if(!result&&replace){memcpy((uint8_t *)private+0x880,old,3072);memcpy((uint8_t *)private+0x2080,old+3072,1536);}
+  unsigned report=0;pthread_mutex_lock(&gamma_guard);struct gamma_state *s=gamma_find(context);
+  if(s&&s->private_state==private){
+-  if(result){s->queued=1;s->overridden=replace;s->needs_restore=0;if(replace){s->last_frame=q.frame;report=s->reports++;}}
++  if(result){s->queued=1;s->overridden=replace;s->needs_restore=0;if(replace){s->last_frame=q.frame;s->last_index=index;report=s->reports++;}}
+   else if(replace)s->needs_restore=1;
+  }
+  pthread_mutex_unlock(&gamma_guard);
+- if(result&&replace&&index>=0&&(report<12||gamma_property("persist.camera.talkman.gammadiag")))
++ if(result&&replace&&source&&(report<12||gamma_property("persist.camera.talkman.gammadiag")))
++  LOG("WINDOWS_BASE_GAMMA_AUTO profile=%u session=%08x aecSof=%u index=%d settled=%u aecGain=%.4f DMI_FNV=%08x",
++      q.profile,q.session,source,index,owner.aec.settled,owner.aec.gain,gamma_fnv(packed+4,3072));
++ if(result&&replace&&index>=0&&!source&&(report<12||gamma_property("persist.camera.talkman.gammadiag")))
+   LOG("WINDOWS_BASE_GAMMA profile=%u session=%08x fixtureIndex=%d DMI_FNV=%08x",
+       q.profile,q.session,index,gamma_fnv(packed+4,3072));
+  if(result&&replace&&index<0&&(report<12||gamma_property("persist.camera.talkman.gammadiag")))

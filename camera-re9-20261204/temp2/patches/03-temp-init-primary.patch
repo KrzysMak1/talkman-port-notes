@@ -1,0 +1,14 @@
+--- a/android-19/device/msft/talkman/rootdir/etc/init.talkman.camera.rc
++++ b/android-19/device/msft/talkman/rootdir/etc/init.talkman.camera.rc
+@@ -11,9 +11,8 @@
+     mkdir /data/vendor/camera 0770 camera camera
+ 
+ on boot
+-    # v21 test release: kernel IMX230 temperature sampling (R02 proposal, cross-check of the
+-    # userspace sensortemp path; ARC uses the userspace record while sensortemp=1).
+-    write /sys/module/msm_sensor/parameters/talkman_sensor_temp 1
++    # The ARC temperature worker owns IMX230 sampling. The legacy kernel
++    # sampler stays at its module default (off).
+     start qcamerasvr
+ 
+ # No 'restart cameraserver' on boot_completed (see init.talkman.rc): the

@@ -1,0 +1,435 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -1491,7 +1491,17 @@
+      * the internal RAW channel (no file dump unless persist.camera.raw.dump). */
+     const bool talkmanArc = talkmanArcEnabled() && jpegStream != NULL && !m_bIsVideo;
+     if (talkmanArc) talkmanArcDropAll();
+-    if ((mEnableRawDump || talkmanArc) && isRawStreamRequested == false){
++    const bool splitStreams = mCameraId == 0 &&
++            property_get_bool("persist.camera.talkman.winmodes_stream", false);
++    // Keep diagnostic RAW out of viewfinder-only and video sessions. An
++    // explicit Camera2 RAW stream and the ARC still channel remain available.
++    const bool dumpRaw = mEnableRawDump && (!splitStreams || (jpegStream && !m_bIsVideo));
++    if (splitStreams) {
++        ALOGI("WINMODES_HAL video=%d jpeg=%d raw_explicit=%d raw_internal=%d",
++                m_bIsVideo, jpegStream != NULL, isRawStreamRequested,
++                (dumpRaw || talkmanArc) && !isRawStreamRequested);
++    }
++    if ((dumpRaw || talkmanArc) && !isRawStreamRequested) {
+         cam_dimension_t rawDumpSize;
+         rawDumpSize = getMaxRawSize(mCameraId);
+         mRawDumpChannel = new QCamera3RawDumpChannel(mCameraHandle->camera_handle,
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+@@ -5,6 +5,8 @@
+ #include <android/log.h>
+ #include <cutils/properties.h>
+ #include <string.h>
++#include <fcntl.h>
++#include <unistd.h>
+ 
+ #include "clark_sensor_abi.h"
+ #include "winmodes_policy.h"
+@@ -57,6 +59,8 @@
+             word(table, 0x0340) == mode->frame_length;
+ }
+ 
++#include "winmodes_dpcm.inc"
++
+ static int pick_with_windows_policy(void *context, unsigned *index)
+ {
+     const int rc = native_pick(context, index);
+@@ -78,10 +82,10 @@
+     memcpy(&hfr, state + 0x1bc, sizeof(hfr));
+     unsigned fps100 = fps >= 1.f && fps <= 240.f ? (unsigned)(fps * 100.f + .5f) : 0;
+     enum win_role role = WIN_PREVIEW;
+-    if (mask & WIN_STREAM_VIDEO)
++    if (mask & WIN_STREAM_RAW)
++        role = WIN_RAW_BUNDLE;
++    else if (mask & WIN_STREAM_VIDEO)
+         role = WIN_VIDEO;
+-    else if (mask & WIN_STREAM_RAW)
+-        role = WIN_RAW_BUNDLE;
+     else if (mask & WIN_STREAM_SNAPSHOT)
+         role = WIN_STILL;
+     unsigned dcc = win_candidate(role, width, height, fps100);
+@@ -90,7 +94,15 @@
+     if (still >= 0 && (native == 0 || native == 2) &&
+             usable_still((unsigned)still, width, height))
+         *index = (unsigned)still;
++    const int dpcm = win_dpcm_slot(mask, width, height, dcc, fps100, hfr, dpcm_video_mode);
++    if (dpcm_video_mode && dpcm >= 0)
++        *index = (unsigned)dpcm;
++    else if (*index >= 7)
++        *index = 0; /* Full-size native fallback; never hand DPCM to a RAW stream. */
+     const struct ducati_mode_info *actual = &sensor->modes.mode[*index];
++    if (*index >= 7)
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++                "WINMODES_DPCM_PICK dcc=%u slot=%u dt=0x30 decode=5", dcc, *index);
+     __android_log_print(ANDROID_LOG_INFO, TAG,
+             "WINMODES_PICK req=%ux%u mask=0x%x hfr=%u fps100=%u role=%u"
+             " native=%u chosen=%u clark=%ux%u bin=%u ll=%u descriptor_fll=%u"
+@@ -129,6 +141,18 @@
+     /* Leave the native table and its mutable byte at +0xc in place. The
+      * only write is the checked callback slot, before publication by open. */
+     sensor = lib;
++    char binned[PROPERTY_VALUE_MAX];
++    property_get("persist.camera.talkman.winmodes_binned", binned, "0");
++    if ((!strcmp(binned, "1") || !strcmp(binned, "2")) &&
++        property_get_bool("persist.camera.talkman.winmodes_stream", 0)) {
++        const unsigned video = binned[0] == '1' ? 13 : 10;
++        if (install_dpcm_modes(lib, video))
++            __android_log_print(ANDROID_LOG_WARN, TAG, "WINMODES_DPCM_REJECT video_dcc=%u", video);
++        else {
++            dpcm_video_mode = video;
++            __android_log_print(ANDROID_LOG_INFO, TAG, "WINMODES_DPCM_INIT video_dcc=%u", video);
++        }
++    }
+     native_pick = ops->pick;
+     clark_picker replacement = pick_with_windows_policy;
+     memcpy(ops, &replacement, sizeof(replacement));
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_dpcm.inc
+@@ -0,0 +1,117 @@
++/* Windows mode blocks in the owner's 0AEACA05.dcc. The hashes cover every
++ * address/value pair. Keep the Clark init and all seven native modes. */
++struct win_dpcm_mode {
++    unsigned id, offset, hash, width, height, x, y, op_clock, fps, binning;
++};
++
++static const struct win_dpcm_mode win_dpcm_modes[] = {
++    {10, 0x11a1, 0x255b44d7, 2672, 1504,    0, 504, 595200000, 60, 2},
++    {11, 0x127f, 0xb70d7251, 2672, 1504,    0, 504, 379200000, 30, 2},
++    {12, 0x135d, 0xc52ab928, 2496, 1872,  176, 136, 379200000, 30, 2},
++    {13, 0x143b, 0x2757ae63, 2672, 1504, 1336,1256, 595200000, 30, 1},
++};
++static unsigned dpcm_video_mode;
++static struct ducati_reg dpcm_regs[3][256];
++
++static int merge_dpcm_mode(int fd, const struct win_dpcm_mode *spec,
++                          struct ducati_setting *table)
++{
++    uint8_t bytes[222];
++    if (pread(fd, bytes, sizeof(bytes), spec->offset) != (ssize_t)sizeof(bytes))
++        return -1;
++    uint32_t hash = 2166136261u;
++    for (unsigned i = 0; i < sizeof(bytes); ++i)
++        hash = (hash ^ bytes[i]) * 16777619u;
++    if (hash != spec->hash)
++        return -1;
++
++    for (unsigned off = 0; off < sizeof(bytes) - 3; off += 3) {
++        const unsigned address = bytes[off] * 256u + bytes[off + 1];
++        unsigned value = bytes[off + 2];
++        /* These preview/video modes have no auxiliary PDAF channel. */
++        if (address == 0x3123)
++            value = 0;
++        unsigned i = 0;
++        for (; i < table->size && table->regs[i].address != address; ++i) {}
++        if (i == table->size) {
++            if (i == 256)
++                return -1;
++            table->regs[table->size++] = (struct ducati_reg){address, value, 0};
++        } else {
++            table->regs[i].value = value;
++        }
++    }
++    const unsigned fll = win_fll(595200000, 6024, spec->height, spec->fps * 100, 86, 234);
++    unsigned frame_bytes = 0;
++    for (unsigned i = 0; i < table->size; ++i) {
++        if (table->regs[i].address == 0x0340) {
++            table->regs[i].value = fll >> 8;
++            ++frame_bytes;
++        } else if (table->regs[i].address == 0x0341) {
++            table->regs[i].value = fll & 255;
++            ++frame_bytes;
++        }
++    }
++    return frame_bytes == 2 && word(table, 0x0340) == (int)fll &&
++        word(table, 0x0112) == 0x0a08 && word(table, 0x0342) == 6024 &&
++        word(table, 0x034c) == (int)spec->width && word(table, 0x034e) == (int)spec->height ?
++        0 : -1;
++}
++
++static int install_dpcm_modes(struct ducati_sensor_lib *lib, unsigned video)
++{
++    const struct ducati_mode_info *base = &lib->modes.mode[2];
++    const struct ducati_setting *base_table = &lib->resolutions.setting[2];
++    if (strcmp(lib->slave.sensor, "mot_imx230") || base->width != 5344 ||
++        base->height != 3008 || lib->pixel_array.height != 3744 ||
++        lib->chromatix.count != 7 || base_table->size > 256)
++        return -1;
++    int fd = open("/vendor/etc/camera/windows-rear.dcc", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return -1;
++    const unsigned programs[] = {11, 12, video};
++    struct ducati_setting tables[3];
++    for (unsigned i = 0; i < 3; ++i) {
++        tables[i] = *base_table;
++        tables[i].regs = dpcm_regs[i];
++        memcpy(tables[i].regs, base_table->regs, base_table->size * sizeof(dpcm_regs[i][0]));
++        if (merge_dpcm_mode(fd, &win_dpcm_modes[programs[i] - 10], &tables[i])) {
++            close(fd);
++            return -1;
++        }
++    }
++    close(fd);
++
++    for (unsigned i = 0; i < 3; ++i) {
++        const unsigned slot = 7 + i;
++        const struct win_dpcm_mode *spec = &win_dpcm_modes[programs[i] - 10];
++        lib->resolutions.setting[slot] = tables[i];
++        lib->modes.mode[slot] = *base;
++        struct ducati_mode_info *mode = &lib->modes.mode[slot];
++        mode->width = spec->width;
++        mode->height = spec->height;
++        mode->x_offset = spec->x;
++        mode->y_offset = spec->y - 136;
++        mode->frame_length = word(&tables[i], 0x0340);
++        mode->line_length = 6024;
++        mode->vt_clock = 595200000;
++        mode->output_clock = spec->op_clock;
++        mode->max_fps = spec->fps;
++        mode->binning = spec->binning;
++        mode->pdaf = 0;
++        /* Clark only sees these modes through the explicit picker override. */
++        mode->mode = 0;
++
++        lib->csi.mode[slot] = lib->csi.mode[2];
++        struct ducati_csid_lut *lut = &lib->csi.mode[slot].csid.lut;
++        memset(lut, 0, sizeof(*lut));
++        lut->count = 1;
++        /* Same transport convention as the existing front 10-8-10 modes. */
++        lut->vc[0] = (struct ducati_vc){0, 0x30, 5};
++        lib->crops.mode[slot] = (struct ducati_crop){0};
++        lib->chromatix.mode[slot] = lib->chromatix.mode[2];
++    }
++    lib->resolutions.count = lib->modes.count = lib->csi.count =
++        lib->crops.count = lib->chromatix.count = 10;
++    return 0;
++}
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_policy.h
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_policy.h
+@@ -60,6 +60,27 @@
+     WIN_STREAM_RAW = 1u << 8,
+ };
+ 
++/* Slot 9 is selectable at sensor load time. Clark exposes ten slots total. */
++static inline int win_dpcm_slot(unsigned mask, unsigned width, unsigned height,
++                                unsigned dcc, unsigned fps100, unsigned hfr,
++                                unsigned video_slot_dcc)
++{
++    if ((mask & WIN_STREAM_RAW) || (hfr && dcc != 10))
++        return -1;
++    if ((mask & WIN_STREAM_SNAPSHOT) && !(mask & WIN_STREAM_VIDEO))
++        return -1;
++    if (!fps100 || width > 2672 || height > 1872)
++        return -1;
++    if (dcc == 11 && height <= 1504 && fps100 <= 3000)
++        return 7;
++    if (dcc == 12 && width <= 2496 && fps100 <= 3000)
++        return 8;
++    if (dcc == video_slot_dcc && (mask & WIN_STREAM_VIDEO) && height <= 1504 &&
++        (dcc == 13 ? fps100 <= 3000 : dcc == 10 && fps100 <= 6000))
++        return 9;
++    return -1;
++}
++
+ static inline int win_exact_still(unsigned mask, unsigned width, unsigned height,
+                                   unsigned dcc, unsigned hfr, unsigned fps100)
+ {
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+@@ -56,6 +56,7 @@
+ import android.media.MediaRecorder;
+ import android.os.Build;
+ import android.os.Handler;
++import android.os.Looper;
+ import android.os.HandlerThread;
+ import android.os.SystemClock;
+ import androidx.annotation.NonNull;
+@@ -256,6 +257,18 @@
+ 
+     private boolean want_jpeg_r;
+     private boolean want_raw;
++    private static final int LUMIA_SESSION_DEFAULT = 0;
++    private static final int LUMIA_SESSION_VIEWFINDER = 1;
++    private static final int LUMIA_SESSION_STILL = 2;
++    private int lumiaSession = LUMIA_SESSION_DEFAULT;
++    private boolean lumiaViewfinderPaused;
++    private boolean lumiaSplitFailed;
++
++    private boolean lumiaSplitSession() {
++        return !lumiaSplitFailed && "talkman".equals(Build.DEVICE) && "0".equals(cameraIdS)
++                && sessionType == SessionType.SESSIONTYPE_NORMAL
++                && LumiaWindowsArc.flag("persist.debug.lumia.winmodes_stream");
++    }
+     //private boolean want_raw = true;
+     private int max_raw_images;
+     private android.util.Size raw_size;
+@@ -4437,10 +4450,35 @@
+             synchronized( background_camera_lock ) {
+                 resetLumiaBracket();
+             }
++            final CameraCaptureSession finishedSession = captureSession;
+             cb.onCompleted();
++            if (lumiaSession == LUMIA_SESSION_STILL) {
++                new Handler(Looper.getMainLooper()).post(() -> restoreLumiaViewfinder(finishedSession));
++            }
+             synchronized( background_camera_lock ) {
+                 if( burst_type == BurstType.BURSTTYPE_FOCUS )
+                     focus_bracketing_in_progress = false;
++            }
++        }
++    }
++
++    private void restoreLumiaViewfinder(CameraCaptureSession finishedSession) {
++        synchronized (background_camera_lock) {
++            if (camera == null || app_is_paused || lumiaViewfinderPaused
++                    || lumiaSession != LUMIA_SESSION_STILL || captureSession != finishedSession
++                    || picture_cb != null || !lumiaSplitSession())
++                return;
++        }
++        try {
++            createCaptureSession(true, null, null, null, false, LUMIA_SESSION_VIEWFINDER, true);
++        } catch (CameraControllerException first) {
++            lumiaSplitFailed = true;
++            Log.w(TAG, "WINMODES_SESSION_FALLBACK preview", first);
++            try {
++                createCaptureSession(true, null, null, null, false, LUMIA_SESSION_DEFAULT, true);
++            } catch (CameraControllerException second) {
++                Log.w(TAG, "WINMODES_SESSION_FALLBACK full", second);
++                preview_error_cb.onError();
+             }
+         }
+     }
+@@ -5535,6 +5573,16 @@
+     }
+ 
+     private void createCaptureSession(boolean wait_until_started, Runnable runnable, Runnable on_failed, final MediaRecorder video_recorder, boolean want_photo_video_recording) throws CameraControllerException {
++        int target = video_recorder == null && lumiaSplitSession() ?
++                LUMIA_SESSION_VIEWFINDER : LUMIA_SESSION_DEFAULT;
++        createCaptureSession(wait_until_started, runnable, on_failed, video_recorder,
++                want_photo_video_recording, target, false);
++    }
++
++    private void createCaptureSession(boolean wait_until_started, Runnable runnable,
++                                      Runnable on_failed, MediaRecorder video_recorder,
++                                      boolean want_photo_video_recording, int target,
++                                      boolean reuseOutputs) throws CameraControllerException {
+         if( MyDebug.LOG )
+             Log.d(TAG, "create capture session");
+         
+@@ -5592,7 +5640,10 @@
+         }
+ 
+         try {
+-            if( video_recorder != null ) {
++            if (reuseOutputs) {
++                // Both sessions reuse their Surface and readers. A saved DNG may
++                // still own an Image from the RAW reader when the still ends.
++            } else if( video_recorder != null ) {
+                 if( supports_photo_video_recording && !want_video_high_speed && want_photo_video_recording ) {
+                     createPictureImageReader();
+                 }
+@@ -5604,7 +5655,7 @@
+                 // in some cases need to recreate picture imageReader and the texture default buffer size (e.g., see test testTakePhotoPreviewPaused())
+                 createPictureImageReader();
+             }
+-            if( texture != null ) {
++            if( !reuseOutputs && texture != null ) {
+                 // need to set the texture size
+                 if( MyDebug.LOG )
+                     Log.d(TAG, "set size of preview texture: " + preview_width + " x " + preview_height);
+@@ -5707,6 +5758,12 @@
+                         }
+                         captureSession = session;
+                         extensionSession = eSession;
++                        lumiaSession = target;
++                        lumiaViewfinderPaused = false;
++                        if (target != LUMIA_SESSION_DEFAULT)
++                            Log.i(TAG, "WINMODES_SESSION role="
++                                    + (target == LUMIA_SESSION_VIEWFINDER ? "preview" : "still")
++                                    + " raw=" + (target == LUMIA_SESSION_STILL && imageReaderRaw != null));
+                         previewBuilder.addTarget(surface_texture);
+                         if( video_recorder != null ) {
+                             if( MyDebug.LOG ) {
+@@ -5827,6 +5884,9 @@
+                 else if( want_video_high_speed ) {
+                     // future proofing - at the time of writing want_video_high_speed is only set when recording video,
+                     // but if ever this is changed, can only support the preview_surface as a target
++                    surfaces = Collections.singletonList(preview_surface);
++                }
++                else if (target == LUMIA_SESSION_VIEWFINDER) {
+                     surfaces = Collections.singletonList(preview_surface);
+                 }
+                 else if( imageReaderRaw != null ) {
+@@ -6120,6 +6180,7 @@
+             if( hasCaptureSession() ) {
+                 try {
+                     setRepeatingRequest();
++                    lumiaViewfinderPaused = false;
+                 }
+                 catch(CameraAccessException e) {
+                     MyDebug.logStackTrace(TAG, "failed to start preview", e);
+@@ -6151,6 +6212,7 @@
+ 
+     public void stopPreview(boolean close_capture_session) {
+         synchronized( background_camera_lock ) {
++            lumiaViewfinderPaused = true;
+             if( !hasCaptureSession() ) {
+                 if( MyDebug.LOG )
+                     Log.d(TAG, "no camera or capture session");
+@@ -7989,6 +8051,26 @@
+         long debug_time = 0;
+         if( MyDebug.LOG ) {
+             debug_time = System.currentTimeMillis();
++        }
++
++        if (lumiaSession == LUMIA_SESSION_VIEWFINDER) {
++            if (Looper.myLooper() != Looper.getMainLooper()) {
++                new Handler(Looper.getMainLooper()).post(() -> takePicture(picture, error));
++                return;
++            }
++            try {
++                createCaptureSession(true, null, null, null, false, LUMIA_SESSION_STILL, true);
++            } catch (CameraControllerException first) {
++                lumiaSplitFailed = true;
++                Log.w(TAG, "WINMODES_SESSION_FALLBACK still", first);
++                try {
++                    createCaptureSession(true, null, null, null, false, LUMIA_SESSION_DEFAULT, true);
++                } catch (CameraControllerException second) {
++                    Log.w(TAG, "WINMODES_SESSION_FALLBACK full", second);
++                    error.onError();
++                    return;
++                }
++            }
+         }
+ 
+         boolean call_takePictureAfterPrecapture = false;
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/preview/Preview.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/preview/Preview.java
+@@ -3484,6 +3484,23 @@
+             else {
+                 double targetRatio = ((double) profile.videoFrameWidth) / (double) profile.videoFrameHeight;
+                 new_size = getOptimalVideoPictureSize(photo_sizes, targetRatio);
++                if (using_android_l && photo_sizes != null && camera_controller.getCameraId() == 0
++                        && "talkman".equals(Build.DEVICE)
++                        && net.sourceforge.opencamera.LumiaWindowsArc.flag("persist.debug.lumia.winmodes_stream")
++                        && profile.videoFrameWidth <= 1920 && profile.videoFrameHeight <= 1080) {
++                    // Preserve live JPEG snapshots without growing the sensor
++                    // request beyond the video's readout envelope.
++                    CameraController.Size compatible = null;
++                    for (CameraController.Size size : photo_sizes) {
++                        if (size.width <= profile.videoFrameWidth
++                                && size.height <= profile.videoFrameHeight
++                                && Math.abs((double) size.width / size.height - targetRatio) <= 0.05
++                                && (compatible == null || size.width > compatible.width))
++                            compatible = size;
++                    }
++                    if (compatible != null)
++                        new_size = compatible;
++                }
+             }
+         }
+         else {

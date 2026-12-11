@@ -1,0 +1,58 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -1055,6 +1055,17 @@
+ 			break;
+ 		}
+ 
++		/* Do not let the compat shim enable a second sampler while
++		 * the legacy kernel sampler owns the temperature register. */
++		if (conf_array.size == 1 && reg_setting[0].reg_addr == 0x0138 &&
++		    reg_setting[0].reg_data == 1 &&
++		    READ_ONCE(talkman_sensor_temp) &&
++		    talkman_sensor_temp_target(s_ctrl)) {
++			kfree(reg_setting);
++			rc = -EBUSY;
++			break;
++		}
++
+ 		conf_array.reg_setting = reg_setting;
+ 
+ 		msm_sensor_log_i2c_regs("WRITE_I2C_ARRAY",
+@@ -1078,13 +1089,6 @@
+ 		uint16_t local_data = 0;
+ 		uint16_t orig_slave_addr = 0, read_slave_addr = 0;
+ 
+-		/* Clark mot_imx230 reads revision (CFG_SLAVE_READ_I2C)
+-		 * from imx230_sensor_write_init_settings before / without
+-		 * a prior CFG_POWER_UP. CCI1 NACK while sensor_state==0. */
+-		rc = msm_sensor_ensure_power_up(s_ctrl);
+-		if (rc < 0)
+-			break;
+-
+ 		read_config_ptr =
+ 			(struct msm_camera_i2c_read_config *)
+ 			compat_ptr(cdata->cfg.setting);
+@@ -1095,6 +1099,23 @@
+ 			rc = -EFAULT;
+ 			break;
+ 		}
++		if (read_config.reg_addr == 0x013a &&
++		    talkman_sensor_temp_target(s_ctrl)) {
++			if (READ_ONCE(talkman_sensor_temp)) {
++				rc = -EBUSY;
++				break;
++			}
++			/* A late thermal read must never power the sensor back up. */
++			if (s_ctrl->sensor_state != MSM_SENSOR_POWER_UP) {
++				rc = -EHOSTDOWN;
++				break;
++			}
++		} else {
++			/* Clark reads revision before CFG_POWER_UP. */
++			rc = msm_sensor_ensure_power_up(s_ctrl);
++			if (rc < 0)
++				break;
++		}
+ 		read_slave_addr = read_config.slave_addr;
+ 		/* Talkman IMX230 ACKed write 0x20. Clark revision
+ 		 * path still passes 0x34 in this ioctl. Prefer DT/probe. */

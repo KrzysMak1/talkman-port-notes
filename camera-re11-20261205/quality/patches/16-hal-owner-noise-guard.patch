@@ -1,0 +1,113 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -310,4 +310,5 @@
+       mCameraHandle(NULL),
+       mCameraOpened(false),
++      mOwnerNoiseProfile(-1),
+       mCameraInitialized(false),
+       mCallbackOps(NULL),
+@@ -617,4 +618,14 @@
+ 
+     mCameraOpened = true;
++    // The measured NoiseProfile is optional and belongs to the unit that
++    // supplied the installed calibration. Select it once per camera open.
++    mOwnerNoiseProfile = -1;
++    const int requested = property_get_int32("persist.camera.talkman.ownernoise", 0);
++    if (requested == 1) {
++        const auto position = gCamCapability[mCameraId]->position;
++        if (position == CAM_POSITION_BACK || position == CAM_POSITION_FRONT)
++            mOwnerNoiseProfile = talkman_owner_noise_profile(position == CAM_POSITION_FRONT);
++        ALOGI("TALKMAN_NOISE_PROFILE camera=%u profile=%d", mCameraId, mOwnerNoiseProfile);
++    }
+ 
+     rc = mCameraHandle->ops->register_event_notify(mCameraHandle->camera_handle,
+@@ -5959,5 +5970,5 @@
+ double QCamera3HardwareInterface::computeNoiseModelEntryS(int32_t sens) {
+     double measured_s, measured_o;
+-    if (!talkman_noise_model((unsigned)mCameraId, sens, &measured_s, &measured_o))
++    if (!talkman_noise_model((unsigned)mOwnerNoiseProfile, sens, &measured_s, &measured_o))
+         return measured_s;
+     double s = gCamCapability[mCameraId]->gradient_S * sens +
+@@ -5979,5 +5990,5 @@
+ double QCamera3HardwareInterface::computeNoiseModelEntryO(int32_t sens) {
+     double measured_s, measured_o;
+-    if (!talkman_noise_model((unsigned)mCameraId, sens, &measured_s, &measured_o))
++    if (!talkman_noise_model((unsigned)mOwnerNoiseProfile, sens, &measured_s, &measured_o))
+         return measured_o;
+     double o = gCamCapability[mCameraId]->gradient_O * sens +
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.h
+@@ -248,4 +248,5 @@
+     mm_camera_vtbl_t  *mCameraHandle;
+     bool               mCameraOpened;
++    int                mOwnerNoiseProfile;
+     bool               mCameraInitialized;
+     camera_metadata_t *mDefaultMetadata[CAMERA3_TEMPLATE_COUNT];
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_dng_profile.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_dng_profile.h
+@@ -10,4 +10,5 @@
+ #include <string.h>
+ #include <fcntl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #include <errno.h>
+@@ -18,5 +19,11 @@
+ static const struct talkman_dng_profile talkman_owner_dng_profile = {{17,21},{{{13534,10000},{-6400,10000},{981,10000},{-2048,10000},{9491,10000},{3123,10000},{791,10000},{727,10000},{6376,10000}},{{10652,10000},{-2816,10000},{-768,10000},{-4096,10000},{12428,10000},{1901,10000},{-512,10000},{2758,10000},{7100,10000}}},{{{9210,10000},{0,10000},{0,10000},{0,10000},{12160,10000},{0,10000},{0,10000},{0,10000},{11107,10000}},{{9113,10000},{0,10000},{0,10000},{0,10000},{12149,10000},{0,10000},{0,10000},{0,10000},{11253,10000}}}};
+ static bool talkman_dng_file_fingerprint(const char *path,size_t expected_bytes,uint32_t expected){
+- if(!path)return false;int fd=open(path,O_RDONLY|O_CLOEXEC);if(fd<0)return false;
++ if(!path)return false;
++ int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
++ if(fd<0)return false;
++ struct stat st;
++ if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<0||(uint64_t)st.st_size!=expected_bytes){
++  close(fd);return false;
++ }
+  uint32_t hash=2166136261u;size_t bytes=0;uint8_t data[512];bool good=true;
+  for(;;){ssize_t n=read(fd,data,sizeof(data));if(n<0){if(errno==EINTR)continue;good=false;break;}if(!n)break;
+@@ -24,10 +31,17 @@
+   for(ssize_t i=0;i<n;i++){hash^=data[i];hash*=16777619u;}
+  }
+- if(close(fd))good=false;return good&&bytes==expected_bytes&&hash==expected;
++ if(close(fd))good=false;
++ return good&&bytes==expected_bytes&&hash==expected;
++}
++/* Shared with the measured NoiseProfile, which uses the same rear files. */
++static inline bool talkman_rear_calibration_matches(const char *dcc,const char *nvm){
++ return talkman_dng_file_fingerprint(dcc,1721992,0x4eda2c79u)&&
++        talkman_dng_file_fingerprint(nvm,1932,0x258d4753u);
+ }
+ static bool talkman_load_owner_dng_profile(unsigned camera,int enabled,const char *dcc,const char *nvm,struct talkman_dng_profile *out){
+- if(!out)return false;memset(out,0,sizeof(*out));
++ if(!out)return false;
++ memset(out,0,sizeof(*out));
+  if(camera!=0||enabled!=1)return false;
+- if(!talkman_dng_file_fingerprint(dcc,1721992,0x4eda2c79u)||!talkman_dng_file_fingerprint(nvm,1932,0x258d4753u))return false;
++ if(!talkman_rear_calibration_matches(dcc,nvm))return false;
+  *out=talkman_owner_dng_profile;return true;
+ }
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_noise_model.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_noise_model.h
+@@ -2,4 +2,23 @@
+ #define TALKMAN_NOISE_MODEL_H
+ #include <stddef.h>
++#include "talkman_dng_profile.h"
++#include "../../windows_lsc/front_owner_identity.h"
++
++/* Fingerprints match the established Windows LSC worker's inputs.
++ * A match verifies the files. Provision the NVM from the phone in use.
++ */
++static inline int talkman_owner_noise_profile(bool front)
++{
++    if (!front) {
++        return talkman_rear_calibration_matches("/vendor/etc/camera/windows-rear.dcc",
++                "/data/vendor/camera/windows-owner-parsed-nvm.bin") ? 0 : -1;
++    }
++    if (!talkman_dng_file_fingerprint("/vendor/etc/camera/windows-front.dcc",
++                                     FRONT_DCC_SIZE, FRONT_DCC_FNV) ||
++        !talkman_dng_file_fingerprint("/data/vendor/camera/windows-owner-front-parsed-nvm.bin",
++                                     FRONT_NVM_SIZE, FRONT_NVM_FNV))
++        return -1;
++    return 1;
++}
+ /* DNG/Android NoiseProfile for this RM-1104 (18 Nov 2026): photon-transfer
+  * measurement of real RAW16 (per-pixel temporal variance of 16 frames per

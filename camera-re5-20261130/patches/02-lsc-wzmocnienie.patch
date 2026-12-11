@@ -1,0 +1,67 @@
+--- a/android-19/device/msft/talkman/camera/windows_lsc/lsc_isp_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_lsc/lsc_isp_bridge.c
+@@ -29,16 +29,31 @@
+ };
+ static struct state slots[8];
+ static pthread_mutex_t guard=PTHREAD_MUTEX_INITIALIZER;
+-static uint32_t measured_gain_q8(unsigned sensor) {
++static int prop(const char *name) {
++ char value[PROP_VALUE_MAX]={0};__system_property_get(name,value);
++ return value[0]=='1'&&!value[1];
++}
++static uint32_t measured_gain_q8(unsigned sensor,int *windows_used) {
++ if(windows_used)*windows_used=0;
+  void *handle=dlopen(sensor?"/vendor/lib/libmmcamera_ducati.so":"/vendor/lib/libmmcamera_mot_imx230_longexp.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
+  if(!handle)return 0;
++ if(!sensor&&prop("persist.camera.talkman.winlscgain")) {
++  uint64_t (*components)(void)=dlsym(handle,"talkman_sensor_components_q8");
++  uint64_t pair=components?components():0;
++  uint32_t analog=pair>>32,digital=(uint32_t)pair;
++  if(analog>=256&&analog<=2048&&digital>=256&&digital<=UINT16_MAX) {
++   /* Windows LSC adapter 0x49f978 multiplies the integer Q8 components. */
++   uint32_t gain=(analog*digital)>>8;
++   if(gain<=255*256) {
++    if(windows_used)*windows_used=1;
++    dlclose(handle);
++    return gain;
++   }
++  }
++ }
+  uint32_t (*get)(void)=dlsym(handle,sensor?"talkman_ducati_gain_q8":"talkman_sensor_gain_q8");
+  uint32_t gain=get?get():0;dlclose(handle);return gain;
+ }
+-static int prop(const char *name) {
+- char value[PROP_VALUE_MAX]={0};__system_property_get(name,value);
+- return value[0]=='1'&&!value[1];
+-}
+ static uint32_t fnv(const void *data,unsigned length) {
+  const uint8_t *p=data;uint32_t h=2166136261u;
+  for(unsigned i=0;i<length;++i)h=(h^p[i])*16777619u;
+@@ -138,7 +153,7 @@
+   uint32_t fingerprint=s?s->fingerprint:0;
+   pthread_mutex_unlock(&guard);
+   int front=fingerprint==0xcb872a85||fingerprint==0xa0973fbe;
+-  uint32_t gain=measured_gain_q8(front);
++  uint32_t gain=measured_gain_q8(front,NULL);
+   pthread_mutex_lock(&guard);s=find_context(ctx);
+   if(s&&(fingerprint==0x352a339e||fingerprint==0x519d04c0||(front&&prop("persist.camera.talkman.winfrontlsc")))&&gain>=256&&gain!=s->last_programmed_gain) {
+    s->last_programmed_gain=gain;changed=1;
+@@ -208,7 +223,8 @@
+  uint32_t config=*(const uint32_t *)((uint8_t *)command+0x708);
+  if(((config>>18)&63)+2!=17||((config>>24)&63)+2!=13){original(native,command);return;}
+  float gain=*(const float *)(private_state+0xc4e0);
+- uint32_t actual_gain=measured_gain_q8(front);
++ int windows_gain=0;
++ uint32_t actual_gain=measured_gain_q8(front,&windows_gain);
+  if(actual_gain>=256&&actual_gain<=65535)gain=actual_gain/256.f;
+  float rr=256.f*snapshot.awb_gains[1]/snapshot.awb_gains[0];
+  float bb=256.f*snapshot.awb_gains[1]/snapshot.awb_gains[2];
+@@ -232,6 +248,8 @@
+  pthread_mutex_unlock(&guard);
+  if(snapshot.reports<24||prop("persist.camera.talkman.lscdiag"))
+   LOG("LSC_CCT_SOURCE sensor=%u originalAWB=%d sourceCCT=%u consumedCCT=%u",front,snapshot.original_cct_valid,snapshot.original_cct,reply.cct);
++ if(windows_gain&&(snapshot.reports<24||prop("persist.camera.talkman.lscdiag")))
++  LOG("LSC_GAIN_INPUT sensor=0 source=windows-q8-product gainQ8=%u",request.gain_q8);
+  if(snapshot.reports<24||prop("persist.camera.talkman.lscdiag"))
+   LOG("CONSUMED_STOCK_LSC sensor=%u WindowsCCT=%u response=%u/%u sensorGainQ8=%u strength=%.6f geometry=%ux%u/%u/%u scale=%u; nativeScaler and realISP44 pack",
+       front,reply.cct,(unsigned)(rr+.5f),(unsigned)(bb+.5f),request.gain_q8,reply.strength,out_w,out_h,x,y,scale);

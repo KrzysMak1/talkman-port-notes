@@ -1,0 +1,20 @@
+--- a/android-19/device/msft/talkman/device.mk
++++ b/android-19/device/msft/talkman/device.mk
+@@ -199,6 +199,7 @@
+     talkman-icaros-gpu \
+     talkman-icaros-arc \
+     libtalkman_wineis_observer \
++    libtalkman_wineis_warp \
+     libtalkman_camera_compat \
+     windows-rear-color.lcm \
+     windows-front-color.lcm \
+--- a/android-19/device/msft/talkman/rootdir/etc/init.talkman.camera.rc
++++ b/android-19/device/msft/talkman/rootdir/etc/init.talkman.camera.rc
+@@ -23,6 +23,7 @@
+     start qcamerasvr
+ 
+ service qcamerasvr /vendor/bin/mm-qcamera-daemon
++    setenv LD_PRELOAD libtalkman_wineis_warp.so
+     class main
+     user camera
+     group camera system inet input graphics

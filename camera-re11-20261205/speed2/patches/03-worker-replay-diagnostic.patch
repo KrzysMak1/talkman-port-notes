@@ -1,0 +1,62 @@
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_arc_bench.h
+@@ -0,0 +1,59 @@
++#ifndef TALKMAN_ARC_BENCH_H
++#define TALKMAN_ARC_BENCH_H
++
++/* Standalone replay only. The Android service never includes this header. */
++#include <dirent.h>
++#include <errno.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++
++static int arc_bench_single_thread(void)
++{
++ DIR *dir=opendir("/proc/self/task");
++ if(!dir)return 0;
++ unsigned threads=0;
++ struct dirent *entry;
++ while((entry=readdir(dir)))if(entry->d_name[0]>='0'&&entry->d_name[0]<='9')++threads;
++ closedir(dir);
++ return threads==1;
++}
++
++/* Return zero only in a freshly forked render child or the normal replay.
++ * Return -1 in the preloader after both children have completed. */
++static int arc_bench_prewarm(char **argv)
++{
++ const char *enabled=getenv("TALKMAN_ARC_BENCH_PREWARM");
++ if(!enabled||strcmp(enabled,"1"))return 0;
++ if(ORIGINAL_PRIVATE_FRAME_COUNT!=3||!arc_bench_single_thread()){
++  puts("ARC_BENCH_PREWARM rejected=not-single-thread-hdr");
++  return 150;
++ }
++ static const char *const configs[]={"Natural","Artistic"};
++ static char path[160]; /* Fits the existing worker output paths (220 bytes). */
++ for(unsigned i=0;i<sizeof(configs)/sizeof(configs[0]);++i){
++  int len=snprintf(path,sizeof(path),"%s/%s",argv[5],configs[i]);
++  if(len<0||(size_t)len>=sizeof(path)||mkdir(path,0750))return 151;
++  uint64_t start=arc_bench_us(CLOCK_MONOTONIC);
++  pid_t pid=fork();
++  if(pid<0)return 152;
++  if(!pid){
++   if(setenv("TALKMAN_HDR_CONFIG",configs[i],1))return 153;
++   argv[5]=path;
++   alarm(240); /* The parent's alarm is not inherited across fork. */
++   arc_bench_stage("fork_child",i);
++   return 0;
++  }
++  int status;
++  struct rusage usage;
++  pid_t done;
++  do{done=wait4(pid,&status,0,&usage);}while(done<0&&errno==EINTR);
++  if(done!=pid)return 154;
++  printf("ARC_BENCH_PREWARM render=%s worker=%ld wall_us=%llu maxrss_kib=%ld status=%d\n",
++         configs[i],(long)pid,(unsigned long long)(arc_bench_us(CLOCK_MONOTONIC)-start),
++         usage.ru_maxrss,status);
++  if(!WIFEXITED(status)||WEXITSTATUS(status))return 155;
++ }
++ return -1;
++}
++
++#endif

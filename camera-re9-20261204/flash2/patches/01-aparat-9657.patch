@@ -1,0 +1,248 @@
+--- a/lumia-camera-app/opencamera/app/src/main/AndroidManifest.xml
++++ b/lumia-camera-app/opencamera/app/src/main/AndroidManifest.xml
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:versionCode="9656"
+-    android:versionName="1.56.2-lumia.40"
++    android:versionCode="9657"
++    android:versionName="1.56.2-lumia.41"
+     android:installLocation="auto"
+     tools:ignore="GoogleAppIndexingWarning">
+     <!-- ignore GoogleAppIndexingWarning as we don't want to implement that -->
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+@@ -57,6 +57,7 @@
+ import android.os.Build;
+ import android.os.Handler;
+ import android.os.HandlerThread;
++import android.os.SystemClock;
+ import androidx.annotation.NonNull;
+ import androidx.annotation.RequiresApi;
+ import android.util.Log;
+@@ -315,6 +316,8 @@
+     private LumiaPrecapture lumiaPrecapture;
+     private CaptureRequest lumiaPrecaptureStart;
+     private boolean lumiaFreshFlashStill;
++    private boolean lumiaFlashTrace;
++    private boolean lumiaNativeStillFallback;
+     private boolean lumiaLongAf;
+     private volatile boolean lumia_order_fnf;
+     private volatile long lumia_fnf_capture = -1;
+@@ -7666,8 +7669,13 @@
+     }
+ 
+     private void abortLumiaPrecapture() {
++        abortLumiaPrecapture(null);
++    }
++
++    private void abortLumiaPrecapture(CaptureRequest expectedStart) {
+         ErrorCallback error;
+         synchronized (background_camera_lock) {
++            if (expectedStart != null && expectedStart != lumiaPrecaptureStart) return;
+             if (lumia_order_fnf) LumiaWindowsArc.discardRawNoFlash(lumia_fnf_capture);
+             lumiaPrecapture = null;
+             lumiaPrecaptureStart = null;
+@@ -7702,6 +7710,44 @@
+         }
+     }
+ 
++    private void onLumiaPrecaptureTimeout(CaptureRequest startRequest) {
++        boolean nativeStill;
++        synchronized (background_camera_lock) {
++            if (startRequest == null || lumiaPrecaptureStart != startRequest
++                    || lumiaPrecapture == null || state != STATE_WAITING_PRECAPTURE_START) {
++                return;
++            }
++            Integer requestedMode = startRequest.get(CaptureRequest.CONTROL_AE_MODE);
++            boolean sameFlashMode = requestedMode != null
++                    && (requestedMode == CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
++                        && "flash_auto".equals(camera_settings.flash_value)
++                        || requestedMode == CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
++                        && "flash_on".equals(camera_settings.flash_value));
++            // The still builder uses camera_settings (the preview can still carry AF-only settings).
++            nativeStill = lumiaNativeStillFallback && sameFlashMode
++                    && hasCaptureSession() && picture_cb != null
++                    && lumiaPrecapture.canRequestNativeStill(SystemClock.elapsedRealtime());
++            if (nativeStill) {
++                lumiaPrecapture = null;
++                lumiaPrecaptureStart = null;
++                lumiaFreshFlashStill = true;
++                state = STATE_NORMAL;
++                precapture_state_change_time_ms = -1;
++                count_precapture_timeout++;
++            }
++        }
++        if (nativeStill) {
++            // Keep the original AUTO/ON AE mode and ask the native still path for a fresh frame.
++            Log.w(TAG, "LUMIA_FLASH_NATIVE_STILL aeMode="
++                    + startRequest.get(CaptureRequest.CONTROL_AE_MODE));
++            takePictureAfterPrecapture();
++        } else {
++            Log.w(TAG, windowsFlashSchedule ? "WINFLASH_PRECAPTURE_TIMEOUT"
++                    : "LUMIA_FLASH_PRECAPTURE_UNCONFIRMED");
++            abortLumiaPrecapture(startRequest);
++        }
++    }
++
+     private void runPrecapture() {
+         if( MyDebug.LOG )
+             Log.d(TAG, "runPrecapture");
+@@ -7761,15 +7807,20 @@
+                 CaptureRequest startRequest = precaptureBuilder.build();
+                 lumiaPrecapture = guardLumiaFlash() ? new LumiaPrecapture() : null;
+                 lumiaPrecaptureStart = lumiaPrecapture != null ? startRequest : null;
+-                captureSession.capture(startRequest, previewCaptureCallback, handler);
+-                if (windowsFlashSchedule && lumiaPrecapture != null) {
+-                    handler.postDelayed(() -> {
+-                        if (lumiaPrecaptureStart == startRequest) {
+-                            Log.w(TAG, "WINFLASH_PRECAPTURE_TIMEOUT");
+-                            abortLumiaPrecapture();
+-                        }
+-                    }, lumia_precapture_done_timeout_c);
+-                    Log.i(TAG, "WINFLASH_PRECAPTURE_START");
++                lumiaFlashTrace = lumiaPrecapture != null
++                        && LumiaWindowsArc.flag("persist.debug.lumia.flash_trace");
++                lumiaNativeStillFallback = lumiaPrecapture != null
++                        && LumiaWindowsArc.flag("persist.debug.lumia.flash_fallback");
++                int sequence = captureSession.capture(startRequest, previewCaptureCallback, handler);
++                if (lumiaFlashTrace) {
++                    Log.i(TAG, "LUMIA_FLASH_START seq=" + sequence
++                            + " aeMode=" + startRequest.get(CaptureRequest.CONTROL_AE_MODE)
++                            + " flashAvailable=" + characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)
++                            + " orderedFnf=" + lumia_order_fnf);
++                }
++                if ((windowsFlashSchedule || lumiaNativeStillFallback) && lumiaPrecapture != null) {
++                    handler.postDelayed(() -> onLumiaPrecaptureTimeout(startRequest), lumia_precapture_done_timeout_c);
++                    if (windowsFlashSchedule) Log.i(TAG, "WINFLASH_PRECAPTURE_START");
+                 }
+             }
+             catch(CameraAccessException e) {
+@@ -8400,6 +8451,10 @@
+ 
+         @Override
+         public void onCaptureFailed(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request, @NonNull CaptureFailure failure) {
++            if (lumiaFlashTrace && request == lumiaPrecaptureStart) {
++                Log.w(TAG, "LUMIA_FLASH_START_FAILED frame=" + failure.getFrameNumber()
++                        + " reason=" + failure.getReason() + " seq=" + failure.getSequenceId());
++            }
+             if( MyDebug.LOG ) {
+                 Log.e(TAG, "onCaptureFailed: " + failure);
+                 Log.d(TAG, "reason: " + failure.getReason());
+@@ -8760,18 +8815,37 @@
+                 boolean ready = ae_state != null && (ae_state == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                         || ae_state == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                         || ae_state == CaptureResult.CONTROL_AE_STATE_LOCKED);
+-                if (lumiaPrecapture.update(result.getFrameNumber(), request == lumiaPrecaptureStart, precapture, ready)) {
+-                    lumiaPrecapture = null;
+-                    lumiaPrecaptureStart = null;
+-                    lumiaFreshFlashStill = true;
+-                    state = STATE_NORMAL;
+-                    precapture_state_change_time_ms = -1;
++                CaptureRequest startRequest = lumiaPrecaptureStart;
++                LumiaPrecapture sequence = lumiaPrecapture;
++                if (startRequest == null || sequence == null) return;
++                boolean start = request == startRequest;
++                Integer flashState = result.get(CaptureResult.FLASH_STATE);
++                Integer mode = result.get(CaptureResult.CONTROL_AE_MODE);
++                Integer requestedMode = startRequest.get(CaptureRequest.CONTROL_AE_MODE);
++                boolean nativeReady = flashState != null && flashState == CaptureResult.FLASH_STATE_READY
++                        && mode != null && mode.equals(requestedMode)
++                        && (mode == CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
++                            || ae_state != null && ae_state == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
++                if (lumiaFlashTrace) {
++                    Log.i(TAG, "LUMIA_FLASH_RESULT frame=" + result.getFrameNumber()
++                            + " start=" + start + " ae=" + ae_state + " aeMode=" + mode
++                            + " flash=" + flashState + " nativeReady=" + nativeReady);
++                }
++                if (sequence.update(result.getFrameNumber(), start, precapture, ready,
++                        nativeReady, SystemClock.elapsedRealtime())) {
++                    synchronized (background_camera_lock) {
++                        if (lumiaPrecaptureStart != startRequest) return;
++                        lumiaPrecapture = null;
++                        lumiaPrecaptureStart = null;
++                        lumiaFreshFlashStill = true;
++                        state = STATE_NORMAL;
++                        precapture_state_change_time_ms = -1;
++                    }
+                     Log.i(TAG, "LUMIA_FLASH_PRECAPTURE_READY frame=" + result.getFrameNumber());
+                     takePictureAfterPrecapture();
+                 } else if (precapture_state_change_time_ms != -1
+                         && System.currentTimeMillis() - precapture_state_change_time_ms > lumia_precapture_done_timeout_c) {
+-                    Log.w(TAG, "LUMIA_FLASH_PRECAPTURE_UNCONFIRMED frame=" + result.getFrameNumber());
+-                    abortLumiaPrecapture();
++                    onLumiaPrecaptureTimeout(startRequest);
+                 }
+             }
+             else if( state == STATE_WAITING_PRECAPTURE_START ) {
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/LumiaPrecapture.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/cameracontroller/LumiaPrecapture.java
+@@ -7,7 +7,11 @@
+     private boolean seenPrecapture;
+     private int stable;
+ 
+-    boolean update(long frame, boolean startRequest, boolean precapture, boolean ready) {
++    private int nativeStillStable;
++    private long lastResultMs;
++
++    boolean update(long frame, boolean startRequest, boolean precapture, boolean ready,
++                   boolean nativeStillReady, long nowMs) {
+         if (!seenStart && !startRequest) {
+             return false;
+         }
+@@ -15,6 +19,10 @@
+         if (frame < lastFrame) {
+             return false;
+         }
++        if (frame > lastFrame) {
++            lastResultMs = nowMs;
++            nativeStillStable = !precapture && ready && nativeStillReady ? nativeStillStable + 1 : 0;
++        }
+         if (precapture) {
+             seenPrecapture = true;
+             stable = 0;
+@@ -26,4 +34,8 @@
+         lastFrame = frame;
+         return stable >= 3;
+     }
++
++    boolean canRequestNativeStill(long nowMs) {
++        return !seenPrecapture && nativeStillStable >= 3 && nowMs - lastResultMs <= 500;
++    }
+ }
+--- /dev/null
++++ b/lumia-camera-app/opencamera/app/src/test/java/net/sourceforge/opencamera/cameracontroller/LumiaPrecaptureTest.java
+@@ -0,0 +1,32 @@
++package net.sourceforge.opencamera.cameracontroller;
++
++import org.junit.Test;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++public final class LumiaPrecaptureTest {
++    @Test
++    public void nativeStillRequiresThreeFreshResultsAfterStart() {
++        LumiaPrecapture ae = new LumiaPrecapture();
++        ae.update(19, false, false, true, true, 900);
++        ae.update(20, true, false, true, true, 1000);
++        ae.update(21, false, false, true, true, 1070);
++        ae.update(21, false, false, true, true, 1100);
++        assertFalse(ae.canRequestNativeStill(1100));
++        ae.update(22, false, false, true, true, 1140);
++        assertTrue(ae.canRequestNativeStill(1200));
++        assertFalse(ae.canRequestNativeStill(1700));
++        ae.update(23, false, false, true, false, 1210);
++        assertFalse(ae.canRequestNativeStill(1210));
++    }
++
++    @Test
++    public void observedPrecaptureRequiresItsNormalCompletion() {
++        LumiaPrecapture ae = new LumiaPrecapture();
++        ae.update(20, true, true, false, false, 1000);
++        assertFalse(ae.update(21, false, false, true, true, 1070));
++        assertFalse(ae.update(22, false, false, true, true, 1140));
++        assertFalse(ae.canRequestNativeStill(1140));
++        assertTrue(ae.update(23, false, false, true, true, 1210));
++    }
++}

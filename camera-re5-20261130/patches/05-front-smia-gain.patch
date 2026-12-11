@@ -1,0 +1,48 @@
+--- a/android-19/device/msft/talkman/camera/sensors/ducati/ducati_lib.c
++++ b/android-19/device/msft/talkman/camera/sensors/ducati/ducati_lib.c
+@@ -30,6 +30,7 @@
+ 
+ static struct ducati_sensor_lib sensor;
+ static int initialized;
++static bool windows_gain;
+ static uint32_t measured_gain;
+ static uint32_t measured_digital = 256U; /* sensor digital gain (0x020E..0x0215) of the same program, Q8 */
+ static pthread_mutex_t snapshot_lock=PTHREAD_MUTEX_INITIALIZER;
+@@ -120,7 +121,7 @@
+      * original SMIA++ driver writes to sensor 0x020E..0x0215 (pre-RAW). The
+      * original Motorola calculate uses the same split (analog cap 8x, residual
+      * truncated to sensor digital 8.8, ISP 1.0). Analog code quantization is
+-     * the unchanged floor-to-step16; the Windows rounding rule is not recovered.
++     * the unchanged floor-to-step16 in the default path.
+      */
+     float analog_request = gain > 8.0f ? 8.0f : gain;
+     uint32_t code = ((uint32_t)(256.0f - 256.0f / analog_request)) & ~15U;
+@@ -128,6 +129,18 @@
+     float actual = 256.0f / (256.0f - (float)code);
+     float residual = gain / actual;
+     uint32_t digital = (uint32_t)(residual * 256.0f);
++    if (windows_gain && gain <= 16.0f) {
++        /* Windows SMIA at 0x412ea0 compensates DG using a truncated AG Q8.
++         * Clark supplies a total gain, so retain the port's 8x analog split. */
++        uint32_t total_q8 = (uint32_t)(gain * 256.0f);
++        uint32_t analog_q8 = total_q8 > 2048U ? 2048U : total_q8;
++        uint32_t requested_digital_q8 = total_q8 * 256U / analog_q8;
++        code = ((analog_q8 - 256U) * 256U / analog_q8) & ~15U;
++        uint32_t actual_analog_q8 = 65536U / (256U - code);
++        digital = analog_q8 * requested_digital_q8 / actual_analog_q8;
++        actual = 256.0f / (256.0f - (float)code);
++        residual = gain / actual;
++    }
+     if (digital < 256U) digital = 256U;
+     if (digital > DUCATI_MAX_SENSOR_DIGITAL) digital = DUCATI_MAX_SENSOR_DIGITAL;
+     out->register_gain = code;
+@@ -193,6 +206,9 @@
+ 
+ static void initialize(void)
+ {
++    windows_gain = property_get_bool("persist.camera.talkman.winfrontgain", false);
++    if (windows_gain)
++        ALOGI("WIN_FRONT_GAIN enabled: SMIA Q8, AG <= 8x, DG <= 0x01ff");
+     const unsigned int lane_assign = property_number("persist.camera.ducati.lanes", 0x4320);
+     const unsigned int lane_mask = property_number("persist.camera.ducati.mask", 0x7);
+     const unsigned int settle = property_number("persist.camera.ducati.settle", 0x1b);

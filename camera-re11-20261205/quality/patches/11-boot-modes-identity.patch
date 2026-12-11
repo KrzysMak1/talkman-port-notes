@@ -1,0 +1,68 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -256,6 +256,34 @@
+ module_param_named(talkman_winmodes_trace, talkman_winmodes_trace, bool, 0644);
+ MODULE_PARM_DESC(talkman_winmodes_trace, "Read IMX230 frame timing and SMIA limits on stream start");
+ 
++/*
++ * SMIA++ identity reads from the owner's ARM32 rear SMIApp
++ * (0x417A6C–0x417AD6). Use the powered client selected by msm_sensor.
++ * The name is a diagnostic DCC candidate, with no revision override.
++ */
++static void msm_sensor_winmodes_identity(struct msm_camera_i2c_client *client,
++	const char *sensor_name)
++{
++	uint16_t model = 0, revision = 0, manufacturer = 0;
++	int model_rc, revision_rc, manufacturer_rc;
++
++	model_rc = client->i2c_func_tbl->i2c_read(client, 0x0000, &model,
++						MSM_CAMERA_I2C_WORD_DATA);
++	revision_rc = client->i2c_func_tbl->i2c_read(client, 0x0002, &revision,
++						   MSM_CAMERA_I2C_BYTE_DATA);
++	manufacturer_rc = client->i2c_func_tbl->i2c_read(client, 0x0003,
++						&manufacturer, MSM_CAMERA_I2C_BYTE_DATA);
++	if (model_rc || revision_rc || manufacturer_rc || !model ||
++	    model == 0xffff || !manufacturer || manufacturer >= 0xff ||
++	    revision >= 0xff) {
++		pr_info("WINMODES_ID sensor=%s status=unavailable rc=%d/%d/%d\n",
++			sensor_name, model_rc, revision_rc, manufacturer_rc);
++		return;
++	}
++	pr_info("WINMODES_ID sensor=%s dcc=%02X%04X%02X\n", sensor_name,
++		manufacturer, model, revision);
++}
++
+ static void msm_sensor_winmodes_probe(struct msm_sensor_ctrl_t *s_ctrl,
+ 	const struct msm_camera_i2c_reg_array *regs, uint16_t size, int rc)
+ {
+@@ -266,10 +294,18 @@
+ 	uint16_t value[ARRAY_SIZE(address)] = { 0 };
+ 	struct msm_camera_i2c_client *client;
+ 	unsigned int valid = 0, i;
++	const char *name;
++	bool rear;
+ 
+ 	if (!talkman_winmodes_trace || rc || !regs || !s_ctrl ||
+-	    !s_ctrl->sensordata || !s_ctrl->sensordata->sensor_name ||
+-	    strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230"))
++	    !s_ctrl->sensordata || !s_ctrl->sensordata->slave_info ||
++	    !s_ctrl->sensordata->sensor_name)
++		return;
++	name = s_ctrl->sensordata->sensor_name;
++	rear = !strcmp(name, "mot_imx230") &&
++		s_ctrl->sensordata->slave_info->sensor_id == 0x0230;
++	if (!rear && (strcmp(name, "ducati") ||
++	    s_ctrl->sensordata->slave_info->sensor_id != 0x2140))
+ 		return;
+ 	for (i = 0; i < size; i++)
+ 		if (regs[i].reg_addr == 0x0100 && regs[i].reg_data == 1)
+@@ -278,6 +314,9 @@
+ 		return;
+ 	client = s_ctrl->sensor_i2c_client;
+ 	if (!client || !client->i2c_func_tbl || !client->i2c_func_tbl->i2c_read)
++		return;
++	msm_sensor_winmodes_identity(client, name);
++	if (!rear)
+ 		return;
+ 	for (i = 0; i < ARRAY_SIZE(address); i++)
+ 		if (!client->i2c_func_tbl->i2c_read(client, address[i], &value[i],

@@ -1,0 +1,721 @@
+--- /dev/null
++++ b/android-19/kernel/mmo/msm8994/Documentation/arm64/talkman-credits.txt
+@@ -0,0 +1,16 @@
++Talkman (Microsoft Lumia 950)
++=============================
++
++Camera (rear flash)
++-------------------
++- Himanshu Raj (hraj9258, github.com/hraj9258/android_kernel_mmo_msm8994,
++  talkman-cam-clean, bb9466cbe5d): the Hill register map, the LED-class
++  torch, the off watchdog, and the flash load/cooldown implementation.
++  Talkman adapts the GPL-2.0 load accounting in its single msm_flash
++  backend and keeps the independent GPIO cutoff and per-pulse watchdog.
++- Lorenzo Giannoccaro (giannoccarol,
++  github.com/giannoccarol/android_kernel_mmo_msm8994, b3338725837):
++  identify the flash IC before init or any register write. The Talkman
++  adaptation requires a positive ID on one of the two Windows addresses.
++  The Cityman binding and credits in 9332bd6100d and 3efa8fbada4 were
++  consulted. Talkman uses its own DT and one owner for GPIO12.
+--- a/android-19/kernel/mmo/msm8994/arch/arm64/boot/dts/mmo/compat/make-talkman-hill-dtb.sh
++++ b/android-19/kernel/mmo/msm8994/arch/arm64/boot/dts/mmo/compat/make-talkman-hill-dtb.sh
+@@ -21,9 +21,8 @@
+ tmp=$output.tmp
+ trap 'rm -f "$tmp"' EXIT HUP INT TERM
+ cp "$input" "$tmp"
+-for prop in qcom,flash-source qcom,torch-source qcom,switch-source; do
+-    fdtput -d "$tmp" "$flash" "$prop"
+-done
++# Keep the original sources for the stage-0 CAF fallback. The Hill driver
++# exports the legacy LED class device from the same pin it owns for CCI tests.
+ fdtput -r "$tmp" "$torch"
+ fdtput -t x "$tmp" "$flash" qcom,cci-master 0
+ fdtput -t s "$tmp" "$flash" compatible mmo,talkman-hill-flash
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash.c
+@@ -691,7 +691,9 @@
+ 
+ 	CDBG("Enter %s type %d\n", __func__, flash_data->cfg_type);
+ 
+-	if (flash_ctrl->hill) {
++	if (flash_ctrl->hill &&
++	    (flash_ctrl->hill->stage || flash_ctrl->hill->off_mismatch ||
++	     flash_ctrl->hill->suspended)) {
+ 		rc = hill_config(flash_ctrl, flash_data);
+ 		mutex_unlock(flash_ctrl->flash_mutex);
+ 		return rc;
+@@ -699,6 +701,8 @@
+ 
+ 	switch (flash_data->cfg_type) {
+ 	case CFG_FLASH_INIT:
++		if (flash_ctrl->hill && !flash_data->cfg.flash_init_info)
++			break;
+ 		rc = msm_flash_init_prepare(flash_ctrl, flash_data);
+ 		break;
+ 	case CFG_FLASH_RELEASE:
+@@ -1169,7 +1173,7 @@
+ 		of_device_is_compatible(pdev->dev.of_node, "mmo,talkman-hill-flash");
+ 
+ 	CDBG("Enter");
+-	if (!hill && !talkman_flash_trigger)
++	if (!talkman_flash_trigger)
+ 		led_trigger_register_simple("talkman_flash_trigger",
+ 			&talkman_flash_trigger);
+ 	if (!pdev->dev.of_node) {
+@@ -1217,6 +1221,8 @@
+ 		if (rc)
+ 			goto free_cci;
+ 		platform_set_drvdata(pdev, flash_ctrl);
++		/* Preserve CAF's PMIC/trigger path at stage 0. */
++		flash_ctrl->flash_driver_type = FLASH_DRIVER_PMIC;
+ 		rc = hill_create_diagnostics(flash_ctrl->hill);
+ 		if (rc)
+ 			goto clear_drvdata;
+@@ -1260,9 +1266,20 @@
+ 	if (flash_ctrl->flash_driver_type == FLASH_DRIVER_PMIC)
+ 		rc = msm_torch_create_classdev(pdev, flash_ctrl);
+ 
+-	if (hill)
+-		pr_info("TALKMAN_HILL_BOUND master=0 gpio=%d stage=0 group=%d\n",
++	if (hill) {
++		/* The legacy LED is already registered. Failure of an auxiliary
++		 * PMIC class device must not unwind the live Hill subdevice.
++		 */
++		if (rc)
++			dev_warn(&pdev->dev, "PMIC torch class unavailable: %d\n", rc);
++		rc = 0;
++		mutex_lock(flash_ctrl->flash_mutex);
++		if (!flash_ctrl->hill->stage && !flash_ctrl->hill->off_mismatch)
++			hill_legacy_gate(flash_ctrl->hill, true);
++		mutex_unlock(flash_ctrl->flash_mutex);
++		pr_info("TALKMAN_HILL_BOUND master=0 gpio=%d stage=0 group=%d fallback=gpio\n",
+ 			flash_ctrl->hill->gpio, MSM_CAMERA_SUBDEV_FLASH);
++	}
+ 	CDBG("probe success\n");
+ 	return rc;
+ 
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/talkman_hill.inc
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/talkman_hill.inc
+@@ -1,19 +1,40 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Credits: Himanshu Raj (hraj9258/android_kernel_mmo_msm8994,
++ * bb9466cbe5d), off watchdog and leaky-bucket load accounting.
++ * Lorenzo Giannoccaro (giannoccarol/android_kernel_mmo_msm8994,
++ * b3338725837), identify the part before any I2C register write.
++ * See Documentation/arm64/talkman-credits.txt.
++ */
+ /* Private backend of msm_flash. flash_mutex serializes CCI and session state.
+  * The timer drops GPIO without waiting for CCI, then queues register OFF.
+  * GPIO must be confirmed as an optical cutoff before enabling HIGH.
+  */
+ #include "talkman_hill_regs.h"
+ 
++#define HILL_LOAD_BUDGET_MS 800U
++#define HILL_LOAD_PENALTY_MS 1600U
++
+ struct talkman_hill {
+ 	struct hrtimer cutoff;
+ 	struct work_struct cleanup;
+ 	struct msm_flash_ctrl_t *ctrl;
+ 	struct device *diagnostics;
++	struct led_classdev legacy_led;
++	spinlock_t legacy_lock;
++	/* legacy_lock protects the LED callback against route changes. */
++	bool legacy_allowed;
++	bool available;
++	bool enabled;
+ 	ktime_t deadline;
+ 	ktime_t next_high;
++	s64 load_stamp_ms;
++	unsigned int load_ms;
++	bool load_latched;
+ 	int gpio;
+ 	int level;
++	u8 low_current;
++	u8 high_current;
+ 	bool cci_on;
+ 	bool identified;
+ 	bool programmed;
+@@ -27,9 +48,78 @@
+ struct hill_reg { u8 addr, val; };
+ static const struct hill_reg hill_init_regs[] = { HILL_SAFE_INIT_REGS };
+ static const struct hill_reg hill_off_regs[] = { HILL_OFF_REGS };
+-static const struct hill_reg hill_torch_regs[] = { HILL_LEVEL_REGS(HILL_TORCH) };
+-static const struct hill_reg hill_low_regs[] = { HILL_LEVEL_REGS(HILL_PREFLASH) };
+-static const struct hill_reg hill_high_regs[] = { HILL_LEVEL_REGS(HILL_MAIN) };
++
++/*
++ * The legacy GPIO LED and the Hill backend use the same pin. Gate the
++ * non-sleeping LED trigger callback before taking the pin for a CCI test.
++ */
++static void hill_legacy_gate(struct talkman_hill *hill, bool allow)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hill->legacy_lock, flags);
++	hill->legacy_allowed = allow;
++	if (!allow)
++		gpio_set_value(hill->gpio, 0);
++	spin_unlock_irqrestore(&hill->legacy_lock, flags);
++}
++
++static void hill_legacy_set(struct led_classdev *led, enum led_brightness value)
++{
++	struct talkman_hill *hill = container_of(led, struct talkman_hill,
++						 legacy_led);
++	unsigned long flags;
++
++	spin_lock_irqsave(&hill->legacy_lock, flags);
++	if (hill->legacy_allowed)
++		gpio_set_value(hill->gpio, value != LED_OFF);
++	spin_unlock_irqrestore(&hill->legacy_lock, flags);
++}
++
++static enum led_brightness hill_legacy_get(struct led_classdev *led)
++{
++	struct talkman_hill *hill = container_of(led, struct talkman_hill,
++						 legacy_led);
++	unsigned long flags;
++	enum led_brightness value;
++
++	spin_lock_irqsave(&hill->legacy_lock, flags);
++	value = hill->legacy_allowed && gpio_get_value(hill->gpio) ?
++		LED_FULL : LED_OFF;
++	spin_unlock_irqrestore(&hill->legacy_lock, flags);
++	return value;
++}
++
++/*
++ * Adapted from msm_flash_load_charge() in hraj9258 bb9466cbe5d.
++ * Only reserve a pulse that fits. Charge the whole bound for every mode,
++ * including failed commands. Drain only after the reserved interval and
++ * latch until the remaining load (plus the penalty) has drained.
++ */
++static bool hill_load_charge(struct talkman_hill *hill, unsigned int ms)
++{
++	s64 now = ktime_to_ms(ktime_get());
++
++	if (now > hill->load_stamp_ms) {
++		hill->load_ms -= min_t(s64, hill->load_ms, now - hill->load_stamp_ms);
++		hill->load_stamp_ms = now;
++	}
++	if (!hill->load_ms)
++		hill->load_latched = false;
++
++	if (!hill->load_latched && hill->load_ms + ms > HILL_LOAD_BUDGET_MS) {
++		hill->load_latched = true;
++		hill->load_ms += HILL_LOAD_PENALTY_MS;
++	}
++	if (hill->load_latched) {
++		pr_info("TALKMAN_HILL_COOLDOWN load_ms=%u request_ms=%u\n",
++			hill->load_ms, ms);
++		return false;
++	}
++	hill->load_ms += ms;
++	hill->load_stamp_ms = now + ms;
++	return true;
++}
+ 
+ static enum hrtimer_restart hill_cutoff(struct hrtimer *timer)
+ {
+@@ -125,8 +215,8 @@
+ 			pr_info("TALKMAN_HILL_READBACK phase=OFF reg=08 sent=03 value=%02x rc=%d\n",
+ 				value, rc);
+ 			if (!rc && value != hill_off_regs[0].val) {
+-				hill->off_mismatch = true;
+ 				pr_err("TALKMAN_HILL_OFF_MISMATCH value=%02x\n", value);
++				rc = -EIO;
+ 			}
+ 		}
+ 	}
+@@ -136,7 +226,13 @@
+ 	hill->cci_on = false;
+ 	pr_info("TALKMAN_HILL_OFF reason=%s was_on=%d gpio=0 write_rc=%d release_rc=%d\n",
+ 		reason, was_on, rc, release_rc);
+-	return release_rc;
++	if (rc || release_rc) {
++		hill->off_mismatch = true;
++		hill_legacy_gate(hill, false);
++		pr_err("TALKMAN_HILL_OFF_FAULT write_rc=%d release_rc=%d\n",
++		       rc, release_rc);
++	}
++	return rc ? rc : release_rc;
+ }
+ 
+ static void hill_cleanup(struct work_struct *work)
+@@ -149,58 +245,61 @@
+ 	mutex_unlock(hill->ctrl->flash_mutex);
+ }
+ 
+-static int hill_power_and_id(struct talkman_hill *hill, unsigned int ms)
++/*
++ * Giannoccaro's pre-write check, with both Windows addresses. A mismatch
++ * at one address does not authorize any writes there or exclude the other.
++ * An ID-only operation never asserts the legacy GPIO.
++ */
++static int hill_read_id(struct talkman_hill *hill)
+ {
+ 	struct msm_camera_i2c_client *bus = &hill->ctrl->flash_i2c_client;
+-	const u8 addresses[] = { HILL_ADDRESS, HILL_ALT_ADDRESS };
++	static const u8 addresses[] = { HILL_ADDRESS, HILL_ALT_ADDRESS };
+ 	u16 id;
+-	int rc, i;
+-
++	size_t i;
++	int rc;
++
++	hill->available = false;
+ 	rc = bus->i2c_func_tbl->i2c_util(bus, MSM_CCI_INIT);
+ 	if (rc < 0)
+ 		return rc;
+ 	hill->cci_on = true;
+ 
+-	/* Start the bound in the same IRQ-disabled section as the only rising
+-	 * edge. The timer never takes flash_mutex and only drives the line low.
+-	 */
+-	{
+-		unsigned long flags;
+-
+-		local_irq_save(flags);
+-		hill->deadline = ktime_add(ktime_get(),
+-					   ktime_set(0, (u64)ms * NSEC_PER_MSEC));
+-		gpio_set_value(hill->gpio, 1);
+-		hrtimer_start(&hill->cutoff, hill->deadline, HRTIMER_MODE_ABS_PINNED);
+-		local_irq_restore(flags);
+-	}
+-	usleep_range(1000, 1500);
+ 	for (i = 0; i < ARRAY_SIZE(addresses); ++i) {
+-		if (!hill_within_deadline(hill))
+-			return -ETIMEDOUT;
+ 		id = 0;
+ 		bus->cci_client->sid = addresses[i] >> 1;
+ 		rc = bus->i2c_func_tbl->i2c_read(bus, 0, &id, MSM_CAMERA_I2C_BYTE_DATA);
+ 		pr_info("TALKMAN_HILL_ID master=0 addr=0x%02x reg=0 id=0x%02x rc=%d\n",
+ 			addresses[i], id, rc);
+-		/* A different responding chip is a wiring or assembly mismatch. */
+-		if (rc == 0 && id != 0) {
+-			hill->identified = id == HILL_ID;
+-			return hill->identified ? 0 : -ENODEV;
++		if (!rc && id == HILL_ID) {
++			hill->identified = true;
++			hill->available = true;
++			return 0;
+ 		}
+ 	}
+ 	return -ENODEV;
+ }
+ 
++static void hill_arm_cutoff(struct talkman_hill *hill, unsigned int ms)
++{
++	unsigned long flags;
++
++	local_irq_save(flags);
++	hill->deadline = ktime_add(ktime_get(),
++				   ktime_set(0, (u64)ms * NSEC_PER_MSEC));
++	gpio_set_value(hill->gpio, 1);
++	hrtimer_start(&hill->cutoff, hill->deadline, HRTIMER_MODE_ABS_PINNED);
++	local_irq_restore(flags);
++}
++
+ static int hill_run(struct talkman_hill *hill, unsigned int level)
+ {
+-	const struct hill_reg *regs = hill_torch_regs;
+ 	const char *phase = "TORCH";
+-	unsigned int ms = level ? HILL_TORCH_MS : HILL_ID_MS;
+-	int rc;
++	unsigned int ms = HILL_TORCH_MS;
++	unsigned int torch_code = level ? HILL_TORCH : 0;
++	int rc, off_rc;
+ 
+ 	rc = hill_off(hill, "transition");
+-	if (rc < 0)
++	if (rc)
+ 		return rc;
+ 	if (hill->suspended)
+ 		return -EBUSY;
+@@ -210,29 +309,47 @@
+ 		return -EAGAIN;
+ 
+ 	if (level == HILL_MAIN) {
+-		regs = hill_high_regs;
++		torch_code = hill->high_current;
+ 		phase = "HIGH";
+ 		ms = HILL_HIGH_MS;
+-		/* A failed attempt can still have emitted light. */
+-		hill->next_high = ktime_add(ktime_get(), ktime_set(10, 0));
+ 	} else if (level == HILL_PREFLASH) {
+-		regs = hill_low_regs;
++		torch_code = hill->low_current;
+ 		phase = "LOW";
+ 		ms = HILL_LOW_MS;
+ 	}
+-	hill->level = level;
+-	rc = hill_power_and_id(hill, ms);
+-	if (!rc && level)
+-		rc = hill_program(hill, hill_init_regs, ARRAY_SIZE(hill_init_regs),
+-				  "INIT");
+-	if (!rc && level)
+-		rc = hill_program(hill, regs, ARRAY_SIZE(hill_torch_regs), phase);
++	if (level && !torch_code)
++		return -EPERM;
++	rc = hill_read_id(hill);
++	if (rc || !level)
++		goto finish;
++
++	/* Verify standby before the GPIO edge and before any active write. */
++	hill->deadline = ktime_add(ktime_get(), ktime_set(0, HILL_STANDBY_MS * NSEC_PER_MSEC));
++	rc = hill_program(hill, hill_init_regs, ARRAY_SIZE(hill_init_regs), "INIT");
++	if (rc)
++		goto finish;
++	if (!hill_load_charge(hill, ms)) {
++		rc = -EAGAIN;
++		goto finish;
++	}
++
++	{
++		const struct hill_reg regs[] = { HILL_LEVEL_REGS(torch_code) };
++
++		if (level == HILL_MAIN)
++			hill->next_high = ktime_add(ktime_get(), ktime_set(10, 0));
++		hill->level = level;
++		hill_arm_cutoff(hill, ms);
++		rc = hill_program(hill, regs, ARRAY_SIZE(regs), phase);
++	}
++finish:
+ 	if (rc || !level) {
+-		/* Cut the line before attempting a best-effort OFF register write. */
+-		hill_off(hill, rc ? "error" : "init");
+-	}
+-	pr_info("TALKMAN_HILL_RUN phase=%s level=%u limit_ms=%u stage=%u rc=%d\n",
+-		level ? phase : "INIT", level, ms, hill->stage, rc);
++		off_rc = hill_off(hill, rc ? "error" : "init");
++		if (!rc)
++			rc = off_rc;
++	}
++	pr_info("TALKMAN_HILL_RUN phase=%s level=%u limit_ms=%u stage=%u rc=%d current=%u\n",
++		level ? phase : "INIT", level, level ? ms : 0, hill->stage, rc, torch_code);
+ 	return rc;
+ }
+ 
+@@ -241,8 +358,11 @@
+ 	if (init->flash_driver_type == FLASH_DRIVER_DEFAULT &&
+ 	    !init->settings && !init->power_setting_array)
+ 		return 0;
++	/* Clark passes a fixed address in its library. The actual SID comes
++	 * from the ID read on every pulse, including on alternate assemblies.
++	 */
+ 	if (init->flash_driver_type == FLASH_DRIVER_I2C &&
+-	    init->slave_addr == HILL_ADDRESS)
++	    (init->slave_addr == HILL_ADDRESS || init->slave_addr == HILL_ALT_ADDRESS))
+ 		return 0;
+ 	return -EINVAL;
+ }
+@@ -255,6 +375,8 @@
+ 
+ 	switch (cfg->cfg_type) {
+ 	case CFG_FLASH_INIT:
++		hill->initialized = false;
++		hill->camera_session = false;
+ 		/* compat translates the userspace pointer. Native ioctl still has
+ 		 * a nested user pointer, even after video_usercopy of the outer one.
+ 		 */
+@@ -265,21 +387,18 @@
+ 				info = *cfg->cfg.flash_init_info;
+ 			else if (copy_from_user(&info, cfg->cfg.flash_init_info, sizeof(info))) {
+ 				hill_off(hill, "bad-init-pointer");
+-				hill->initialized = false;
+ 				return -EFAULT;
+ 			}
+ 			rc = hill_validate_init(&info);
+ 			if (rc) {
+-				hill_off(hill, "bad-init-abi");
+-				hill->initialized = false;
+-				return rc;
++				/* Keep preview usable, as in the upstream ID guard. */
++				pr_info("TALKMAN_HILL_BLOCK reason=init-abi type=%u addr=0x%x\n",
++					info.flash_driver_type, info.slave_addr);
++				return hill_off(hill, "bad-init-abi");
+ 			}
+ 			hill->camera_session = info.flash_driver_type == FLASH_DRIVER_I2C &&
+ 				info.settings;
+-		} else {
+-			hill->camera_session = false;
+ 		}
+-		hill->initialized = false;
+ 		rc = hill_off(hill, "init-request");
+ 		if (rc)
+ 			return rc;
+@@ -324,6 +443,55 @@
+ 	return scnprintf(buf, PAGE_SIZE, "%u\n", ACCESS_ONCE(ctrl->hill->stage));
+ }
+ 
++/* Called with flash_mutex held. A request to return to stage 0 always
++ * retires the session, even if OFF failed and reopening the GPIO is unsafe.
++ */
++static int hill_set_stage(struct talkman_hill *hill, unsigned int stage)
++{
++	struct msm_flash_ctrl_t *ctrl = hill->ctrl;
++	int rc;
++
++	hill_legacy_gate(hill, false);
++	rc = hill_off(hill, "stage");
++	if (!rc || !stage) {
++		if (ctrl->flash_state == MSM_CAMERA_FLASH_INIT)
++			ctrl->func_tbl->camera_flash_release(ctrl);
++		hill->initialized = false;
++		hill->camera_session = false;
++		hill->stage = stage;
++	}
++	if (!hill->stage && !hill->off_mismatch && !hill->suspended)
++		hill_legacy_gate(hill, true);
++	return rc;
++}
++
++static ssize_t hill_enable_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct msm_flash_ctrl_t *ctrl = dev_get_drvdata(dev);
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", ACCESS_ONCE(ctrl->hill->enabled));
++}
++
++static ssize_t hill_enable_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct msm_flash_ctrl_t *ctrl = dev_get_drvdata(dev);
++	unsigned int enabled;
++	int rc;
++
++	rc = kstrtouint(buf, 10, &enabled);
++	if (rc || enabled > 1)
++		return -EINVAL;
++	mutex_lock(ctrl->flash_mutex);
++	ctrl->hill->enabled = enabled;
++	if (!enabled)
++		rc = hill_set_stage(ctrl->hill, 0);
++	mutex_unlock(ctrl->flash_mutex);
++	return rc < 0 ? rc : (ssize_t)count;
++}
++static DEVICE_ATTR(hill_enable, 0600, hill_enable_show, hill_enable_store);
++
+ static ssize_t hill_stage_store(struct device *dev, struct device_attribute *attr,
+ 				const char *buf, size_t count)
+ {
+@@ -334,16 +502,70 @@
+ 	if (rc || stage > 3)
+ 		return -EINVAL;
+ 	mutex_lock(ctrl->flash_mutex);
+-	if (stage > ctrl->hill->stage + 1)
++	if (stage && !ctrl->hill->enabled) {
++		rc = -EPERM;
++	} else if (stage > ctrl->hill->stage + 1) {
+ 		rc = -EINVAL;
+-	else {
+-		rc = hill_off(ctrl->hill, "stage");
+-		ctrl->hill->stage = stage;
++	} else if (stage && (!ctrl->hill->available || ctrl->hill->off_mismatch)) {
++		rc = -ENODEV;
++	} else if ((stage >= 2 && !ctrl->hill->low_current) ||
++		   (stage == 3 && ctrl->hill->high_current <= ctrl->hill->low_current)) {
++		rc = -EINVAL;
++	} else {
++		rc = hill_set_stage(ctrl->hill, stage);
+ 	}
+ 	mutex_unlock(ctrl->flash_mutex);
+-	return rc < 0 ? rc : count;
++	return rc < 0 ? rc : (ssize_t)count;
+ }
+ static DEVICE_ATTR(hill_stage, 0600, hill_stage_show, hill_stage_store);
++
++/*
++ * Diagnostic torch-mode codes chosen for the unit on the bench. Zero at
++ * boot means unconfigured. These values are not a replacement for NVM.
++ */
++static ssize_t hill_levels_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct msm_flash_ctrl_t *ctrl = dev_get_drvdata(dev);
++	struct talkman_hill *hill = ctrl->hill;
++	unsigned int low, high;
++	int rc = 0;
++
++	/* Two single-digit codes separated by one space, with optional LF. */
++	if ((count != 3 && (count != 4 || buf[3] != '\n')) || buf[1] != ' ' ||
++	    buf[0] < '0' || buf[0] > '7' || buf[2] < '0' || buf[2] > '7')
++		return -EINVAL;
++	low = buf[0] - '0';
++	high = buf[2] - '0';
++	if (high && high <= low)
++		return -EINVAL;
++	mutex_lock(ctrl->flash_mutex);
++	if (hill->stage) {
++		rc = -EBUSY;
++	} else {
++		hill->low_current = low;
++		hill->high_current = high;
++		pr_info("TALKMAN_HILL_LEVELS low=%u high=%u\n", low, high);
++	}
++	mutex_unlock(ctrl->flash_mutex);
++	return rc < 0 ? rc : (ssize_t)count;
++}
++static DEVICE_ATTR(hill_levels, 0200, NULL, hill_levels_store);
++
++static ssize_t hill_ready_show(struct device *dev, struct device_attribute *attr,
++			       char *buf)
++{
++	struct msm_flash_ctrl_t *ctrl = dev_get_drvdata(dev);
++	struct talkman_hill *hill = ctrl->hill;
++	bool ready;
++
++	mutex_lock(ctrl->flash_mutex);
++	ready = hill->stage && hill->available && !hill->off_mismatch &&
++		!hill->suspended;
++	mutex_unlock(ctrl->flash_mutex);
++	return scnprintf(buf, PAGE_SIZE, "%d\n", ready);
++}
++static DEVICE_ATTR(hill_ready, 0444, hill_ready_show, NULL);
+ 
+ static ssize_t hill_torch_show(struct device *dev, struct device_attribute *attr,
+ 			       char *buf)
+@@ -369,7 +591,7 @@
+ 		return -EINVAL;
+ 	mutex_lock(ctrl->flash_mutex);
+ 	if (!on)
+-		rc = hill_off(hill, "torch-off");
++		rc = hill->stage ? hill_off(hill, "torch-off") : 0;
+ 	else if (hill->initialized)
+ 		rc = -EBUSY;
+ 	else if (!hill->stage)
+@@ -377,7 +599,7 @@
+ 	else
+ 		rc = hill_run(hill, HILL_TORCH);
+ 	mutex_unlock(ctrl->flash_mutex);
+-	return rc < 0 ? rc : count;
++	return rc < 0 ? rc : (ssize_t)count;
+ }
+ static DEVICE_ATTR(hill_torch, 0644, hill_torch_show, hill_torch_store);
+ 
+@@ -391,9 +613,20 @@
+ 	if (!sysfs_streq(buf, "1"))
+ 		return -EINVAL;
+ 	mutex_lock(ctrl->flash_mutex);
+-	rc = hill->stage || hill->initialized ? -EBUSY : hill_run(hill, 0);
++	if (!hill->enabled) {
++		rc = -EPERM;
++	} else if (hill->stage || ctrl->flash_state == MSM_CAMERA_FLASH_INIT) {
++		rc = -EBUSY;
++	} else {
++		hill_legacy_gate(hill, false);
++		rc = hill_run(hill, 0);
++		if (!hill->off_mismatch && !hill->suspended)
++			hill_legacy_gate(hill, true);
++		if (rc == -ENODEV)
++			pr_info("TALKMAN_HILL_FALLBACK reason=id gpio-only=1\n");
++	}
+ 	mutex_unlock(ctrl->flash_mutex);
+-	return rc < 0 ? rc : count;
++	return rc < 0 ? rc : (ssize_t)count;
+ }
+ static DEVICE_ATTR(hill_identify, 0200, NULL, hill_identify_store);
+ 
+@@ -416,7 +649,7 @@
+ 	else
+ 		rc = hill_run(hill, level);
+ 	mutex_unlock(ctrl->flash_mutex);
+-	return rc < 0 ? rc : count;
++	return rc < 0 ? rc : (ssize_t)count;
+ }
+ static DEVICE_ATTR(hill_pulse, 0200, NULL, hill_pulse_store);
+ 
+@@ -447,8 +680,37 @@
+ 	rc = device_create_file(dev, &dev_attr_hill_pulse);
+ 	if (rc)
+ 		goto remove_identify;
++	rc = device_create_file(dev, &dev_attr_hill_ready);
++	if (rc)
++		goto remove_pulse;
++
++	rc = device_create_file(dev, &dev_attr_hill_levels);
++	if (rc)
++		goto remove_ready;
++
++	rc = device_create_file(dev, &dev_attr_hill_enable);
++	if (rc)
++		goto remove_levels;
++
++	hill->legacy_led.name = "led:flash_torch";
++	hill->legacy_led.default_trigger = "talkman_flash_trigger";
++	hill->legacy_led.brightness_set = hill_legacy_set;
++	hill->legacy_led.brightness_get = hill_legacy_get;
++	hill->legacy_led.max_brightness = LED_FULL;
++	rc = led_classdev_register(dev, &hill->legacy_led);
++	if (rc)
++		goto remove_enable;
+ 	hill->diagnostics = dev;
+ 	return 0;
++
++remove_enable:
++	device_remove_file(dev, &dev_attr_hill_enable);
++remove_levels:
++	device_remove_file(dev, &dev_attr_hill_levels);
++remove_ready:
++	device_remove_file(dev, &dev_attr_hill_ready);
++remove_pulse:
++	device_remove_file(dev, &dev_attr_hill_pulse);
+ 
+ remove_identify:
+ 	device_remove_file(dev, &dev_attr_hill_identify);
+@@ -465,6 +727,10 @@
+ 
+ static void hill_remove_diagnostics(struct talkman_hill *hill)
+ {
++	led_classdev_unregister(&hill->legacy_led);
++	device_remove_file(hill->diagnostics, &dev_attr_hill_enable);
++	device_remove_file(hill->diagnostics, &dev_attr_hill_levels);
++	device_remove_file(hill->diagnostics, &dev_attr_hill_ready);
+ 	device_remove_file(hill->diagnostics, &dev_attr_hill_pulse);
+ 	device_remove_file(hill->diagnostics, &dev_attr_hill_identify);
+ 	device_remove_file(hill->diagnostics, &dev_attr_hill_torch);
+@@ -499,6 +765,7 @@
+ 	hrtimer_init(&hill->cutoff, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+ 	hill->cutoff.function = hill_cutoff;
+ 	INIT_WORK(&hill->cleanup, hill_cleanup);
++	spin_lock_init(&hill->legacy_lock);
+ 	hill->gpio = gpio;
+ 	hill->ctrl = ctrl;
+ 	hill->next_high = ktime_set(0, 0);
+@@ -511,8 +778,12 @@
+ static void hill_stop(struct msm_flash_ctrl_t *ctrl, const char *reason, bool sleep)
+ {
+ 	mutex_lock(ctrl->flash_mutex);
+-	if (sleep)
++	if (sleep) {
+ 		ctrl->hill->suspended = true;
++		hill_legacy_gate(ctrl->hill, false);
++	}
++	if (ctrl->flash_state == MSM_CAMERA_FLASH_INIT)
++		ctrl->func_tbl->camera_flash_release(ctrl);
+ 	ctrl->hill->initialized = false;
+ 	ctrl->hill->camera_session = false;
+ 	hill_off(ctrl->hill, reason);
+@@ -536,6 +807,8 @@
+ 	if (ctrl && ctrl->hill) {
+ 		mutex_lock(ctrl->flash_mutex);
+ 		ctrl->hill->suspended = false;
++		if (!ctrl->hill->stage && !ctrl->hill->off_mismatch)
++			hill_legacy_gate(ctrl->hill, true);
+ 		mutex_unlock(ctrl->flash_mutex);
+ 	}
+ 	return 0;
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/talkman_hill_regs.h
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/talkman_hill_regs.h
+@@ -23,7 +23,7 @@
+ #define HILL_TORCH 1
+ #define HILL_PREFLASH 2
+ #define HILL_MAIN 7
+-#define HILL_ID_MS 20
++#define HILL_STANDBY_MS 20
+ #define HILL_TORCH_MS 200
+ #define HILL_LOW_MS 500
+ #define HILL_HIGH_MS 40

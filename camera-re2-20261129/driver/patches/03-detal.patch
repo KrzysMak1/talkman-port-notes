@@ -1,0 +1,79 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -6928,6 +6928,18 @@
+                 edge_application.sharpness = gCamCapability[mCameraId]->sharpness_ctrl.def_value; //default
+             }
+         }
++        if (gCamCapability[mCameraId]->position == CAM_POSITION_BACK &&
++            frame_settings.exists(ANDROID_CONTROL_CAPTURE_INTENT) &&
++            frame_settings.find(ANDROID_CONTROL_CAPTURE_INTENT).data.u8[0] ==
++                ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE &&
++            edge_application.edge_mode != CAM_EDGE_MODE_OFF) {
++            char edgeMode[PROPERTY_VALUE_MAX];
++            property_get("persist.camera.talkman.detail", edgeMode, "0");
++            if (strcmp(edgeMode, "1") == 0) {
++                edge_application.edge_mode = CAM_EDGE_MODE_OFF;
++                edge_application.sharpness = 0;
++            }
++        }
+         if (ADD_SET_PARAM_ENTRY_TO_BATCH(hal_metadata, CAM_INTF_META_EDGE_MODE, edge_application)) {
+             rc = BAD_VALUE;
+         }
+--- /dev/null
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaArcDetail.java
+@@ -0,0 +1,13 @@
++package net.sourceforge.opencamera;
++
++/** Selects the original scaler for an already selected 16:9 Bayer window. */
++final class LumiaArcDetail {
++    static boolean resize(boolean windowIn, float zoom, int width, int height) {
++        return windowIn && zoom >= 1f && zoom <= 8f
++                && width >= 64 && height >= 64 && width <= 8192 && height <= 8192
++                && (width & 1) == 0 && (height & 1) == 0
++                && (zoom > 1.005f || width != 5344 || height != 3008);
++    }
++
++    private LumiaArcDetail() {}
++}
+--- a/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/lumia-camera-app/opencamera/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -599,10 +599,14 @@
+             try {
+                 // the controller requests the no-flash frame only when this still fires the
+                 // flash (flash on, or auto with FLASH_REQUIRED); the HAL does not report FIRED
+-                if (!nf.failed && nf.fd != null && nf.camera == p.camera && nf.width == p.width && nf.height == p.height) {
++                boolean flashConfirmed = !flag("persist.debug.lumia.flash_guard")
++                        || (p.flashFired && !nf.flashFired);
++                if (flashConfirmed && !nf.failed && nf.fd != null && nf.camera == p.camera && nf.width == p.width && nf.height == p.height) {
+                     byte[] r = runMulti(context, jpeg, new Packet[]{nf, p}, 2, "FNF", s, start);
+                     if (r != null) { close(p); return r; }
+-                } else Log.w(TAG, "FNF_FALLBACK capture=" + s + " no-flash RAW unusable");
++                } else Log.w(TAG, "FNF_FALLBACK capture=" + s
++                        + " usableFlashPair=" + flashConfirmed + " stillFired=" + p.flashFired
++                        + " referenceFired=" + nf.flashFired);
+             } finally {
+                 close(nf);
+             }
+@@ -623,12 +627,18 @@
+             boolean windowIn = flag("persist.debug.lumia.arc_window") && p.camera == 0 && p.height == 3744
+                     && win.left == 0 && win.top == 368 && win.width() == 5344 && win.height() == 3008;
+             if (windowIn) { cropped = cropPacket(p, 368, 3008); src = cropped; win = new Rect(0, 0, 5344, 3008); }
+-            boolean arcZoom = windowIn && flag("persist.debug.lumia.arc_zoom") && p.zoom > 1.005f && jw % 2 == 0 && jh % 2 == 0;
++            boolean arcZoom = flag("persist.debug.lumia.arc_zoom")
++                    && LumiaArcDetail.resize(windowIn, p.zoom, jw, jh);
++            out = Os.memfd_create("lumia-arc-nv12", 1);
++            int status = arcZoom ? callZoom(src, out, p.zoom, jw, jh) : call(src, out);
++            if (arcZoom && status != 0) {
++                Log.w(TAG, "ARC_SCALER_RETRY capture=" + s + " service status " + status);
++                arcZoom = false;
++                status = call(src, out);
++            }
+             int ow = arcZoom ? jw : src.width, oh = arcZoom ? jh : src.height;
+-            win = arcZoom ? new Rect(0, 0, ow, oh) : zoomWindow(win, p.zoom); // zoomed stills keep their zoom (the HAL JPEG is already cropped)
+-            out = Os.memfd_create("lumia-arc-nv12", 1);
++            win = arcZoom ? new Rect(0, 0, ow, oh) : zoomWindow(win, p.zoom);
+             int outBytes = ow * oh * 3 / 2;
+-            int status = arcZoom ? callZoom(src, out, p.zoom, ow, oh) : call(src, out);
+             if (status != 0) { Log.w(TAG, "ARC_FALLBACK capture=" + s + " service status " + status + (windowIn ? " window16x9" : "") + (arcZoom ? " arczoom" : "")); return jpeg; }
+             byte[] nv = new byte[outBytes];
+             int done = 0;

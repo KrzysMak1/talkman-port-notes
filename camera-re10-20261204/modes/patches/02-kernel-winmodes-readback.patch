@@ -1,0 +1,53 @@
+--- a/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/android-19/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -251,12 +251,50 @@
+ 			r[i].delay);
+ }
+ 
++/* Optional readback at a successful start, with no writes or retries. */
++static bool talkman_winmodes_trace;
++module_param_named(talkman_winmodes_trace, talkman_winmodes_trace, bool, 0644);
++MODULE_PARM_DESC(talkman_winmodes_trace, "Read IMX230 frame timing and SMIA limits on stream start");
++
++static void msm_sensor_winmodes_probe(struct msm_sensor_ctrl_t *s_ctrl,
++	const struct msm_camera_i2c_reg_array *regs, uint16_t size, int rc)
++{
++	static const uint16_t address[] = {
++		0x0340, 0x0342, 0x034c, 0x034e, 0x0112, 0x0900,
++		0x1138, 0x1140, 0x1144, 0x114a, 0x1700,
++	};
++	uint16_t value[ARRAY_SIZE(address)] = { 0 };
++	struct msm_camera_i2c_client *client;
++	unsigned int valid = 0, i;
++
++	if (!talkman_winmodes_trace || rc || !regs || !s_ctrl ||
++	    !s_ctrl->sensordata || !s_ctrl->sensordata->sensor_name ||
++	    strcmp(s_ctrl->sensordata->sensor_name, "mot_imx230"))
++		return;
++	for (i = 0; i < size; i++)
++		if (regs[i].reg_addr == 0x0100 && regs[i].reg_data == 1)
++			break;
++	if (i == size)
++		return;
++	client = s_ctrl->sensor_i2c_client;
++	if (!client || !client->i2c_func_tbl || !client->i2c_func_tbl->i2c_read)
++		return;
++	for (i = 0; i < ARRAY_SIZE(address); i++)
++		if (!client->i2c_func_tbl->i2c_read(client, address[i], &value[i],
++		    MSM_CAMERA_I2C_WORD_DATA))
++			valid |= 1U << i;
++	pr_info("WINMODES_I2C valid=0x%x fll=%u ll=%u width=%u height=%u fmt=0x%04x bin=0x%04x clk_tree_vt=0x%04x min_fll=%u min_ll=%u min_blank=%u min_binned_fll=%u\n",
++		valid, value[0], value[1], value[2], value[3], value[4],
++		value[5], value[6], value[7], value[8], value[9], value[10]);
++}
++
+ static void msm_sensor_stream_on_probe(struct msm_sensor_ctrl_t *s_ctrl,
+ 	const struct msm_camera_i2c_reg_array *r, uint16_t size, int rc_write)
+ {
+ 	int i, saw = 0;
+ 	uint16_t mode = 0xffff, model = 0xffff, lanes = 0xffff;
+ 
++	msm_sensor_winmodes_probe(s_ctrl, r, size, rc_write);
+ 	if (!talkman_sensor_trace || !r || !size)
+ 		return;
+ 	if (size == 1)

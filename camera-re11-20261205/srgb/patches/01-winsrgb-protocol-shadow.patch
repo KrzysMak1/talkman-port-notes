@@ -1,0 +1,163 @@
+--- a/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
+@@ -11,2 +11,3 @@
+ #include <sys/mman.h>
++#include <time.h>
+ #include <sys/stat.h>
+@@ -19,2 +20,3 @@
+ #include "windows_saturation.h"
++#include "winsrgb_diag.h"
+ #include "../windows_awb/applied_wb.h"
+@@ -93,2 +95,25 @@
+ static void load_owner_front(void){load_table(3);}
++static void winsrgb_report_candidate(unsigned sensor, uint32_t identity, unsigned profile,
++                                   uint32_t session, const struct talkman_applied_wb *awb,
++                                   const struct color_original_request *request,
++                                   const struct color_srgb_reply *reply, int status)
++{
++ static unsigned reports;
++ if(__atomic_fetch_add(&reports,1,__ATOMIC_RELAXED)>=240)return;
++ struct timespec now;
++ if(clock_gettime(CLOCK_MONOTONIC,&now))return;
++ uint64_t us=(uint64_t)now.tv_sec*1000000u+now.tv_nsec/1000u;
++ LOG("WIN_SRGB_SOURCE sensor=%u fingerprint=%08x profile=%u id=%08x srcFrame=%u "
++     "monoUs=%llu seq=%u awbHash=%08x mode=%u still=%u AG=%u DG=%u status=%d workerStatus=%u "
++     "plain=%d/%d/%d/%d/%d/%d/%d/%d/%d full=%d/%d/%d/%d/%d/%d/%d/%d/%d",
++     sensor,identity,profile,session,awb->frame,(unsigned long long)us,reply->plain.sequence,
++     fnv(request->original_awb,sizeof(request->original_awb)),awb->windows_mode,
++     request->magic==COLOR_ORIGINAL_STILL_MAGIC,request->analog_q8,request->digital_q8,
++     status,reply->plain.status,reply->plain.matrix[0],reply->plain.matrix[1],
++     reply->plain.matrix[2],reply->plain.matrix[3],reply->plain.matrix[4],
++     reply->plain.matrix[5],reply->plain.matrix[6],reply->plain.matrix[7],
++     reply->plain.matrix[8],reply->full[0],reply->full[1],reply->full[2],
++     reply->full[3],reply->full[4],reply->full[5],reply->full[6],reply->full[7],reply->full[8]);
++}
++
+ typedef int (*original_fn)(void *,void *,void *);
+@@ -146,3 +171,11 @@
+     memcpy(original_request.original_awb,applied.original_output,sizeof(original_request.original_awb));
+-    int original_status=talkman_original_color_query(sensor,&original_request,&dynamic);
++    int original_status=-1;
++    if(winsrgb_enabled()){
++     struct color_srgb_reply extended={0};
++     original_status=talkman_srgb_query(sensor,&original_request,&extended);
++     winsrgb_report_candidate(sensor,identity,profile,session,&applied,&original_request,
++                              &extended,original_status);
++     if(!original_status)dynamic=extended.plain;
++    }
++    if(original_status)original_status=talkman_original_color_query(sensor,&original_request,&dynamic);
+     if(!original_status){matrix=dynamic.matrix;original_gain=1;original_wb=1;}
+--- a/android-19/device/msft/talkman/camera/windows_lsc/full_wb_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_lsc/full_wb_worker.c
+@@ -81,4 +81,10 @@
+    ssize_t bytes=(peers[i].revents&POLLIN)?recv(peers[i].fd,&input,sizeof(input),MSG_TRUNC):-1;
++   if(bytes==sizeof(input.full)&&(input.full.magic==COLOR_SRGB_VIEW_MAGIC||input.full.magic==COLOR_SRGB_STILL_MAGIC)){
++    struct color_srgb_reply reply={.plain={.magic=input.full.magic,.sequence=input.full.sequence}};
++    input.full.magic=input.full.magic==COLOR_SRGB_STILL_MAGIC?COLOR_ORIGINAL_STILL_MAGIC:COLOR_ORIGINAL_VIEW_MAGIC;
++    reply.plain.status=calculate_original_color(&input.full,&reply.plain,reply.full);
++    if(send(peers[i].fd,&reply,sizeof(reply),MSG_NOSIGNAL)!=sizeof(reply)){close(peers[i].fd);peers[i].fd=-1;}continue;
++   }
+    if(bytes==sizeof(input.full)&&(input.full.magic==COLOR_ORIGINAL_VIEW_MAGIC||input.full.magic==COLOR_ORIGINAL_STILL_MAGIC)){
+-    struct color_reply reply={.magic=input.full.magic,.sequence=input.full.sequence};reply.status=calculate_original_color(&input.full,&reply);
++    struct color_reply reply={.magic=input.full.magic,.sequence=input.full.sequence};reply.status=calculate_original_color(&input.full,&reply,NULL);
+     if(send(peers[i].fd,&reply,sizeof(reply),MSG_NOSIGNAL)!=sizeof(reply)){close(peers[i].fd);peers[i].fd=-1;}continue;
+--- a/android-19/device/msft/talkman/camera/windows_lsc/lsc_client.c
++++ b/android-19/device/msft/talkman/camera/windows_lsc/lsc_client.c
+@@ -14,4 +14,6 @@
+ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+-static int descriptors[2]={-1,-1};
+-static time_t retries[2];
++/* A v21 worker closes the extended request. Its backoff must not affect
++ * the legacy color, linearization or LSC connection. */
++static int descriptors[4]={-1,-1,-1,-1};
++static time_t retries[4];
+ static uint32_t sequence;
+@@ -34,3 +36,4 @@
+  pthread_mutex_lock(&lock);
+- int descriptor=descriptors[sensor];time_t retry_after=retries[sensor];struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
++ const unsigned slot=sensor+((magic==COLOR_SRGB_VIEW_MAGIC||magic==COLOR_SRGB_STILL_MAGIC)?2u:0u);
++ int descriptor=descriptors[slot];time_t retry_after=retries[slot];struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);
+  int status=-1;
+@@ -58,3 +61,3 @@
+ done:
+- descriptors[sensor]=descriptor;retries[sensor]=retry_after;
++ descriptors[slot]=descriptor;retries[slot]=retry_after;
+  pthread_mutex_unlock(&lock);return status;
+@@ -89,2 +92,20 @@
+ 
++static int validate_original_matrix(const struct color_reply *output)
++{
++ for(unsigned r=0;r<3;++r){int64_t sum=0;for(unsigned c=0;c<3;++c){int32_t v=output->matrix[r*3+c];if(v<-131072||v>131072)return -1;sum+=v;}if(sum<16000||sum>16800)return -1;}
++ return 0;
++}
++
++__attribute__((visibility("default")))
++int talkman_srgb_query(unsigned sensor, const struct color_original_request *input,
++                       struct color_srgb_reply *output)
++{
++ if(!input||(input->magic!=COLOR_ORIGINAL_VIEW_MAGIC&&input->magic!=COLOR_ORIGINAL_STILL_MAGIC))
++  return -1;
++ const uint32_t magic=input->magic==COLOR_ORIGINAL_STILL_MAGIC?COLOR_SRGB_STILL_MAGIC:COLOR_SRGB_VIEW_MAGIC;
++ if(exchange_size(sensor,input,sizeof(*input),magic,output,sizeof(*output)))
++  return -1;
++ return validate_original_matrix(&output->plain);
++}
++
+ __attribute__((visibility("default")))
+@@ -92,3 +113,3 @@
+  if(!input||(input->magic!=COLOR_ORIGINAL_VIEW_MAGIC&&input->magic!=COLOR_ORIGINAL_STILL_MAGIC)||exchange_size(sensor,input,sizeof(*input),input->magic,output,sizeof(*output)))return -1;
+- for(unsigned r=0;r<3;++r){int64_t sum=0;for(unsigned c=0;c<3;++c){int32_t v=output->matrix[r*3+c];if(v<-131072||v>131072)return -1;sum+=v;}if(sum<16000||sum>16800)return -1;}return 0;
++ return validate_original_matrix(output);
+ }
+--- a/android-19/device/msft/talkman/camera/windows_lsc/lsc_client.h
++++ b/android-19/device/msft/talkman/camera/windows_lsc/lsc_client.h
+@@ -7,2 +7,3 @@
+ 
++int talkman_srgb_query(unsigned, const struct color_original_request *, struct color_srgb_reply *);
+ int talkman_original_color_query(unsigned,const struct color_original_request *,struct color_reply *);
+--- a/android-19/device/msft/talkman/camera/windows_lsc/lsc_protocol.h
++++ b/android-19/device/msft/talkman/camera/windows_lsc/lsc_protocol.h
+@@ -16,2 +16,6 @@
+ #define COLOR_ORIGINAL_STILL_MAGIC 0x32534343U
++/* The extended reply carries color math only. Hardware WB and CCM gain
++ * come from separate Windows settings and are intentionally absent. */
++#define COLOR_SRGB_VIEW_MAGIC 0x33564343U
++#define COLOR_SRGB_STILL_MAGIC 0x33534343U
+ #define LSC_ORIGINAL_CCT_MAGIC 0x314f534cU
+@@ -22,2 +26,8 @@
+ struct color_reply {uint32_t magic,sequence,status;int32_t matrix[9];uint32_t desaturation;};
++struct color_srgb_reply {
++ struct color_reply plain;
++ int32_t full[9];
++};
++_Static_assert(sizeof(struct color_reply)==52,"original color reply ABI");
++_Static_assert(sizeof(struct color_srgb_reply)==88,"extended color reply ABI");
+ struct linear_request {uint32_t magic,sequence,analog_q8,digital_q8,reserved;};
+--- a/android-19/device/msft/talkman/camera/windows_lsc/original_color_math.h
++++ b/android-19/device/msft/talkman/camera/windows_lsc/original_color_math.h
+@@ -13,3 +13,4 @@
+ }
+-static int calculate_original_color(const struct color_original_request *q,struct color_reply *r){
++static int calculate_original_color(const struct color_original_request *q,struct color_reply *r,
++                                    int32_t full[9]){
+  if((q->magic!=COLOR_ORIGINAL_VIEW_MAGIC&&q->magic!=COLOR_ORIGINAL_STILL_MAGIC)||q->analog_q8<256||q->analog_q8>65535||q->digital_q8<256||q->digital_q8>65535)return 1;
+@@ -32,2 +33,3 @@
+  for(unsigned row=0;row<3;++row){int64_t sum=0;for(unsigned c=0;c<3;++c){int32_t v=r->matrix[row*3+c];if(v<-131072||v>131072)return 9;sum+=v;}if(sum<16000||sum>16800)return 10;}
++ if(full)memcpy(full,(const void *)(result+4),sizeof(r->matrix));
+  return 0;
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_lsc/winsrgb_diag.h
+@@ -0,0 +1,13 @@
++#ifndef TALKMAN_WINSRGB_DIAG_H
++#define TALKMAN_WINSRGB_DIAG_H
++
++#include <sys/system_properties.h>
++
++static inline int winsrgb_enabled(void)
++{
++    char value[PROP_VALUE_MAX];
++    return __system_property_get("persist.camera.talkman.winsrgb", value) == 1 &&
++           value[0] == '1';
++}
++
++#endif

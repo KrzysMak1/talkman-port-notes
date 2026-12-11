@@ -1,0 +1,62 @@
+--- a/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
+@@ -19,4 +19,5 @@
+ #include "windows_saturation.h"
+ #include "../windows_awb/applied_wb.h"
++#include "color_calibration_file.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsColor",__VA_ARGS__)
+ struct run {uint16_t end,reserved;int32_t matrix[9];};
+@@ -70,4 +71,14 @@
+ static void load_table(unsigned sensor) {
+  const struct expected_color_table *e=expected_tables+sensor;
++ if(e->nvm_fnv){
++  const int front=e->sensor==1;
++  const char *dcc=front?"/vendor/etc/camera/windows-front.dcc":"/vendor/etc/camera/windows-rear.dcc";
++  const char *nvm=front?"/data/vendor/camera/windows-owner-front-parsed-nvm.bin":
++      "/data/vendor/camera/windows-owner-parsed-nvm.bin";
++  const int valid_dcc=color_calibration_matches(dcc,front?1388471u:1721992u,e->dcc_fnv);
++  const int valid_nvm=color_calibration_matches(nvm,front?1780u:1932u,e->nvm_fnv);
++  LOG("WIN_OWNER_CCM sensor=%u dcc=%d nvm=%d",e->sensor,valid_dcc,valid_nvm);
++  if(!valid_dcc||!valid_nvm)return;
++ }
+  int fd=open(e->path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+  if(fd<0){LOG("Stock base-color table absent sensor=%u; retaining native CCM",sensor);return;}
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/windows_color/color_calibration_file.h
+@@ -0,0 +1,36 @@
++/* Match the existing Talkman color-table format's FNV-1a file identities. */
++#ifndef TALKMAN_COLOR_CALIBRATION_FILE_H
++#define TALKMAN_COLOR_CALIBRATION_FILE_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++static int color_calibration_matches(const char *path, size_t size, uint32_t expected)
++{
++    struct stat status;
++    uint8_t bytes[4096];
++    uint32_t hash = 2166136261u;
++    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0)
++        return 0;
++    int valid = !fstat(fd, &status) && S_ISREG(status.st_mode) &&
++                status.st_size >= 0 && (uint64_t)status.st_size == size;
++    while (valid) {
++        ssize_t count = read(fd, bytes, sizeof(bytes));
++        if (count < 0 && errno == EINTR)
++            continue;
++        if (count <= 0 || (size_t)count > size) {
++            valid = count == 0 && size == 0 && hash == expected;
++            break;
++        }
++        size -= (size_t)count;
++        for (ssize_t i = 0; i < count; ++i)
++            hash = (hash ^ bytes[i]) * 16777619u;
++    }
++    return close(fd) == 0 && valid;
++}
++
++#endif

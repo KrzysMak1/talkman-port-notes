@@ -1,0 +1,446 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -160,10 +160,11 @@
+  if(rgb){s->rgb_wire->base=*q;s->rgb_wire->base.version=TALKMAN_AF_RGB_VERSION;wire=s->rgb_wire;wire_bytes=sizeof(*s->rgb_wire);reply=&full;reply_bytes=sizeof(full);}
+  struct af_pd_sample phase;
+  ssize_t sent;
+- uint32_t sensor_height=get32(s->object,0x3b60);
+- if(q->command==2&&get32(s->object,0x3b64)==5344&&
+-    (sensor_height==3006||sensor_height==3008)&&af_pd_enabled()&&
+-    af_measure_attach_pd(s,q->frame,&phase)){
++ const int rdi=q->command==2&&af_pd_rdi_enabled();
++ const enum af_pd_layout layout=af_pd_rdi_layout(get32(s->object,0x3b64),
++                                                 get32(s->object,0x3b60));
++ if(q->command==2&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout==AF_PD_LAYOUT_FULL))&&
++    af_pd_enabled()&&af_measure_attach_pd(s,q->frame,rdi?layout:AF_PD_LAYOUT_LEGACY,&phase)){
+   /* The normalized Clark position is only a contrast AF seed. An
+    * acknowledged DAC plus the existing frame gate is required for phase. */
+   phase.motor=s->pd_motor&&s->frame_gate&&s->physical_ack;
+--- a/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_measure_event.h
+@@ -34,7 +34,11 @@
+  * are readable only during the divert and within the completed plane. */
+ _Static_assert(offsetof(struct v4l2_buffer,sequence)==0x2c,"Clark V4L2 sequence offset");
+ _Static_assert(sizeof(struct v4l2_buffer)==0x44,"Clark V4L2 buffer size");
+-enum { AF_PD_CLARK_RDI_CAPACITY = 21376 };
++enum {
++ AF_PD_CLARK_RDI_CAPACITY = 21376,
++ AF_PD_DIAG_CHUNK = 400,
++};
++#define AF_PD_LAYOUT_PENDING UINT32_MAX
+ 
+ /* Copy the native RDI mmap extent in bounded log records. This is diagnostic
+  * data and never reaches the AF sample cache. */
+@@ -42,10 +46,10 @@
+                                      uint32_t frame, uint32_t index, uint32_t used)
+ {
+  static const char digits[] = "0123456789abcdef";
+- char hex[2 * AF_PD_PACKED_BYTES + 1];
++ char hex[2 * AF_PD_DIAG_CHUNK + 1];
+  for(unsigned offset=0;offset<AF_PD_CLARK_RDI_CAPACITY;){
+   unsigned count=AF_PD_CLARK_RDI_CAPACITY-offset;
+-  if(count>AF_PD_PACKED_BYTES)count=AF_PD_PACKED_BYTES;
++  if(count>AF_PD_DIAG_CHUNK)count=AF_PD_DIAG_CHUNK;
+   for(unsigned j=0;j<count;++j){
+    uint8_t value=raw[offset+j];
+    hex[2*j]=digits[value>>4];
+@@ -72,21 +76,27 @@
+           !buffer.m.planes[0].data_offset){
+   used=buffer.m.planes[0].bytesused;capacity=buffer.m.planes[0].length;
+  }
+- int usable=frame&&raw&&used>=AF_PD_PACKED_BYTES&&used<=capacity;
++ /* On Clark +4 may also be the inline plane array. USERPTR is the
++  * shared fd for this queue. Check the completed, CPU-readable branch. */
++ int mapped=frame&&raw&&(uintptr_t)raw%4096==0&&
++     buffer.type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE&&
++     buffer.memory==V4L2_MEMORY_USERPTR&&buffer.length==1&&buffer.m.planes&&
++     !buffer.m.planes[0].data_offset&&capacity==AF_PD_CLARK_RDI_CAPACITY&&used<=capacity&&
++     !(buffer.flags&V4L2_BUF_FLAG_ERROR)&&
++     buffer.m.planes[0].m.userptr==get32(divert,8)&&
++     (uintptr_t)raw!=(uintptr_t)buffer.m.planes+480;
++ const int rdi=af_pd_rdi_enabled();
++ struct af_pd_sample *sample=m->pd+frame%4;
++ uint8_t compact[AF_PD_COMPACT_BYTES];
++ const int usable=rdi
++     ? mapped&&af_pd_rdi_compact(compact,raw,used?used:capacity)
++     : frame&&raw&&used>=AF_PD_PACKED_BYTES&&used<=capacity&&
++         af_pd_compact(compact,raw,AF_PD_PACKED_BYTES)==0;
+  unsigned report=m->pd_reports++;
+- if(report<8)LOG("PDAF_DIVERT frame=%u type=%u used=%u capacity=%u usable=%d",
+-                         frame,buffer.type,used,capacity,usable);
++ if(report<8||(rdi&&report%120==0))
++  LOG("PDAF_DIVERT frame=%u type=%u used=%u bytesused=%u capacity=%u usable=%d rdi=%d",
++      frame,buffer.type,usable?AF_PD_PACKED_BYTES:0,used,capacity,usable,rdi);
+  if(report<8&&af_pd_property("persist.camera.talkman.pdafdiag")){
+-  /* Frozen IFACE 0x4f58/0x14eca/0x14f38. For the other address branch
+-   * +4 points to the inline plane-address array (planes + 480), not pixels.
+-   * For this native queue USERPTR carries the shared fd, not a CPU pointer. */
+-  int mapped=frame&&raw&&(uintptr_t)raw%4096==0&&
+-      buffer.type==V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE&&
+-      buffer.memory==V4L2_MEMORY_USERPTR&&buffer.length==1&&buffer.m.planes&&
+-      !buffer.m.planes[0].data_offset&&capacity==AF_PD_CLARK_RDI_CAPACITY&&used<=capacity&&
+-      !(buffer.flags&V4L2_BUF_FLAG_ERROR)&&
+-      buffer.m.planes[0].m.userptr==get32(divert,8)&&
+-      (uintptr_t)raw!=(uintptr_t)buffer.m.planes+480;
+   LOG("PDAF2_DIVERT id=%08x frame=%u idx=%u memory=%u planes=%u"
+       " flags=0x%x used=%u capacity=%u mapped=%d",
+       identity,frame,buffer.index,buffer.memory,buffer.length,buffer.flags,
+@@ -95,18 +105,36 @@
+    af_measure_pd_diagnostic(raw,identity,frame,buffer.index,used);
+  }
+  if(!usable)return;
+- struct af_pd_sample *sample=m->pd+frame%4;
+  *sample=(struct af_pd_sample){.magic=AF_PD_WIRE_MAGIC,.frame=frame,
+-    .identity=identity,.received_us=af_pd_now()};
+- af_pd_compact(sample->data,raw,AF_PD_PACKED_BYTES);
+-}
+-static int af_measure_attach_pd(struct af_live *s,uint32_t frame,struct af_pd_sample *out)
++    .identity=identity,.received_us=af_pd_now(),
++    .layout=rdi?AF_PD_LAYOUT_PENDING:AF_PD_LAYOUT_LEGACY};
++ memcpy(sample->data,compact,sizeof(compact));
++ if(rdi&&measure_cond_ok)pthread_cond_broadcast(&measure_ready);
++}
++static int af_measure_attach_pd(struct af_live *s,uint32_t frame,
++                                enum af_pd_layout layout,struct af_pd_sample *out)
+ {
+  pthread_mutex_lock(&measure_guard);
+  struct af_measure_port *m=measure_ports+(s-slots);
+  struct af_pd_sample *sample=m->pd+frame%4;
+- int found=m->port&&af_pd_sample_valid(sample,frame,m->measured.session,af_pd_now());
+- if(found){*out=*sample;sample->magic=0;}
++ const unsigned epoch=m->epoch;
++ const int rdi=layout!=AF_PD_LAYOUT_LEGACY;
++ if(rdi&&m->port&&measure_cond_ok&&(sample->frame!=frame||!sample->magic)){
++  /* On v22 the same-frame RDI divert can arrive a few ms after BF. */
++  struct timespec limit;
++  clock_gettime(CLOCK_MONOTONIC,&limit);
++  limit.tv_nsec+=12000000;
++  if(limit.tv_nsec>=1000000000){++limit.tv_sec;limit.tv_nsec-=1000000000;}
++  while(m->epoch==epoch&&(sample->frame!=frame||!sample->magic))
++   if(pthread_cond_timedwait(&measure_ready,&measure_guard,&limit))break;
++ }
++ int found=0;
++ uint32_t expected=rdi?AF_PD_LAYOUT_PENDING:AF_PD_LAYOUT_LEGACY;
++ if(m->port&&m->epoch==epoch&&sample->layout==expected){
++  *out=*sample;out->layout=layout;
++  found=af_pd_sample_valid(out,frame,m->measured.session,af_pd_now());
++  if(found)sample->magic=0;
++ }
+  pthread_mutex_unlock(&measure_guard);
+  return found;
+ }
+@@ -122,7 +150,8 @@
+   void *priv=(void *)(uintptr_t)get32(port,0x3c);uint32_t identity=get32(event,4);
+   if(priv&&(get32(priv,0)&0xffff0000u)==(identity&0xffff0000u)){
+    if(kind==1){af_measure_clear(&m->measured,identity);af_rgb_clear(&m->rgb,identity);
+-    memset(m->pd,0,sizeof(m->pd));m->pd_reports=0;++m->epoch;}
++    memset(m->pd,0,sizeof(m->pd));m->pd_reports=0;++m->epoch;
++    if(measure_cond_ok)pthread_cond_broadcast(&measure_ready);}
+    if(pd)af_measure_pd_event(m,event,identity);
+    if(kind==2&&type==12){
+     const void *awb=(const void *)(uintptr_t)get32(event,20);
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
+@@ -21,6 +21,23 @@
+     AF_PD_NIPS_MIN_CONFIDENCE = 230,
+ };
+ 
++enum af_pd_layout {
++    AF_PD_LAYOUT_LEGACY = 0,
++    AF_PD_LAYOUT_FULL,
++    AF_PD_LAYOUT_WIDE,
++};
++
++static inline enum af_pd_layout af_pd_rdi_layout(unsigned width, unsigned height)
++{
++    if (width == 5344) {
++        if (height == 3744 || height == 4016)
++            return AF_PD_LAYOUT_FULL;
++        if (height == 3006 || height == 3008)
++            return AF_PD_LAYOUT_WIDE;
++    }
++    return AF_PD_LAYOUT_LEGACY;
++}
++
+ struct af_pd_cell {
+     int16_t phase;
+     uint8_t confidence;
+@@ -55,6 +72,39 @@
+     return 0;
+ }
+ 
++/* CID1/DT36 on the native Clark queue has one header group and then
++ * confidence/phase groups. Validate the observed fixed bits before accepting
++ * a plane whose producer does not supply bytesused. */
++static inline int af_pd_rdi_groups_valid(const uint8_t *raw, size_t groups)
++{
++    if (!raw || !groups || groups > 1 + AF_PD_CELLS ||
++        raw[0] != 0 || raw[1] != 0x15 || raw[2] != 0x55 || raw[3] != 0x55 || raw[4] != 0x55)
++        return 0;
++    for (size_t i = 1; i < groups; ++i) {
++        const uint8_t *p = raw + 5 * i;
++        if ((p[2] & 0x3f) != 0x15 || p[3] != 0x55 || p[4] != 0x55)
++            return 0;
++    }
++    return 1;
++}
++
++static inline int af_pd_rdi_compact(uint8_t *compact, const uint8_t *raw, size_t bytes)
++{
++    return bytes >= AF_PD_PACKED_BYTES &&
++        af_pd_rdi_groups_valid(raw, 1 + AF_PD_CELLS) &&
++        af_pd_compact(compact, raw, AF_PD_PACKED_BYTES) == 0;
++}
++
++static inline struct af_pd_cell af_pd_decode_cell(const uint8_t *p)
++{
++    const int phase = (p[1] << 2) | (p[2] >> 6);
++    return (struct af_pd_cell) {
++        .phase = (int16_t)(phase >= 512 ? phase - 1024 : phase),
++        .confidence = p[0],
++        .opaque = p[3],
++    };
++}
++
+ /* Clark 0x1c22..0x1c34 on the groups retained by Windows. The -512
+  * code can be surfaced for diagnosis; Sony treats it as invalid. */
+ static inline int af_pd_decode(struct af_pd_grid *grid, const uint8_t *compact, size_t bytes)
+@@ -63,15 +113,8 @@
+         return -1;
+     for (unsigned i = 0; i < 4; ++i)
+         grid->header[i] = compact[i];
+-    for (unsigned i = 0; i < AF_PD_CELLS; ++i) {
+-        const uint8_t *p = compact + 4 * (1 + i);
+-        int phase = (p[1] << 2) | (p[2] >> 6);
+-        grid->cells[i] = (struct af_pd_cell) {
+-            .phase = (int16_t)(phase >= 512 ? phase - 1024 : phase),
+-            .confidence = p[0],
+-            .opaque = p[3],
+-        };
+-    }
++    for (unsigned i = 0; i < AF_PD_CELLS; ++i)
++        grid->cells[i] = af_pd_decode_cell(compact + 4 * (1 + i));
+     return 0;
+ }
+ 
+@@ -167,6 +210,21 @@
+     return raw / 8192 - (raw < 0 && raw % 8192 != 0);
+ }
+ 
++/* 3152/3153 in the Clark resolution tables. Wide uses the existing
++ * Clark calibration coordinates. Full uses the full-readout ROI origin. */
++static inline int af_pd_window_y0(enum af_pd_layout layout)
++{
++    return layout == AF_PD_LAYOUT_FULL ? 88 : AF_PD_CLARK_Y0;
++}
++
++static inline int32_t af_pd_window_defocus(const uint16_t *slopes, int phase,
++    int col, int row, enum af_pd_layout layout)
++{
++    const int x = AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
++    const int y = af_pd_window_y0(layout) + row * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
++    return af_pd_mft_defocus(af_pd_clark_defocus(slopes, phase, x, y));
++}
++
+ struct af_pd_vectors {
+     int32_t defocus[AF_PD_CELLS];
+     uint32_t confidence[AF_PD_CELLS];
+@@ -174,31 +232,32 @@
+ 
+ /* LumiaDeviceMFT 0x10032514. The metadata is row-major and the MFT
+  * exports column-major. Its shift is arithmetic, including on negatives. */
+-static inline void af_pd_windows_vectors(struct af_pd_vectors *out,
+-    const struct af_pd_grid *grid,const uint16_t slopes[AF_PD_CLARK_SLOPES])
++static inline void af_pd_windows_vectors_at(struct af_pd_vectors *out,
++    const struct af_pd_grid *grid, const uint16_t slopes[AF_PD_CLARK_SLOPES],
++    enum af_pd_layout layout)
+ {
+     for (int col = 0; col < AF_PD_COLUMNS; ++col) {
+-        int x = AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH;
+         for (int row = 0; row < AF_PD_ROWS; ++row) {
+-            int y = AF_PD_CLARK_Y0 + row * AF_PD_CLARK_PITCH;
+             const struct af_pd_cell *cell = grid->cells + row * AF_PD_COLUMNS + col;
+             unsigned i = col * AF_PD_ROWS + row;
+             out->confidence[i] = cell->confidence;
+             out->defocus[i] = 0;
+-            if (x + AF_PD_CLARK_PITCH <= AF_PD_SENSOR_WIDTH &&
+-                y + AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT && cell->phase != -512) {
+-                int32_t raw = af_pd_clark_defocus(slopes, cell->phase,
+-                    x + AF_PD_CLARK_PITCH / 2, y + AF_PD_CLARK_PITCH / 2);
+-                out->defocus[i] = af_pd_mft_defocus(raw);
+-            }
++            if (af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT &&
++                cell->phase != -512)
++                out->defocus[i] = af_pd_window_defocus(slopes, cell->phase, col, row, layout);
+         }
+     }
+ }
+ 
+-/* Port guard. Keep the original NIPS selection, with invalid samples and
+- * targets outside this module's calibrated actuator travel masked out. */
+-static inline unsigned af_pd_limit_vectors(struct af_pd_vectors *vectors,
+-    const struct af_pd_grid *grid,uint32_t physical)
++static inline void af_pd_windows_vectors(struct af_pd_vectors *out,
++    const struct af_pd_grid *grid, const uint16_t slopes[AF_PD_CLARK_SLOPES])
++{
++    af_pd_windows_vectors_at(out, grid, slopes, AF_PD_LAYOUT_LEGACY);
++}
++
++/* Keep NIPS selection, filtering invalid cells and unreachable DAC targets. */
++static inline unsigned af_pd_limit_vectors_at(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout)
+ {
+     unsigned usable = 0;
+     for (int col = 0; col < AF_PD_COLUMNS; ++col) {
+@@ -206,7 +265,7 @@
+             unsigned i = col * AF_PD_ROWS + row;
+             int target = (int)physical - vectors->defocus[i];
+             if (grid->cells[row * AF_PD_COLUMNS + col].phase == -512 ||
+-                AF_PD_CLARK_Y0 + (row + 1) * AF_PD_CLARK_PITCH > AF_PD_SENSOR_HEIGHT ||
++                af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH > AF_PD_SENSOR_HEIGHT ||
+                 target < 621 || target > 1481)
+                 vectors->confidence[i] = 0;
+             usable += vectors->confidence[i] >= AF_PD_NIPS_MIN_CONFIDENCE;
+@@ -214,4 +273,10 @@
+     }
+     return usable;
+ }
++
++static inline unsigned af_pd_limit_vectors(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical)
++{
++    return af_pd_limit_vectors_at(vectors, grid, physical, AF_PD_LAYOUT_LEGACY);
++}
+ #endif
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
+@@ -12,7 +12,8 @@
+     uint32_t magic, frame, identity, motor;
+     uint64_t received_us;
+     uint8_t data[AF_PD_COMPACT_BYTES];
+-    uint32_t padding;
++    /* Former reserved word. Old readers safely reject the new layouts. */
++    uint32_t layout;
+ };
+ 
+ _Static_assert(sizeof(struct af_pd_sample) == 800, "PDAF wire extension");
+@@ -29,13 +30,18 @@
+     return af_pd_property("persist.camera.talkman.pdaf");
+ }
+ 
++static inline int af_pd_rdi_enabled(void)
++{
++    return af_pd_property("persist.camera.talkman.pdafrdi");
++}
++
+ static inline int af_pd_motor_enabled(void)
+ {
+-    /* The additional modes have no phone-validated phase geometry or packing. */
+-    return !af_pd_property("persist.camera.talkman.pdafall") &&
+-        af_pd_enabled() && af_pd_property("persist.camera.talkman.pdafprobe") &&
+-        af_pd_property("persist.camera.talkman.pdafmotor") &&
+-        af_pd_property("persist.camera.talkman.afframe");
++    return af_pd_enabled() && af_pd_property("persist.camera.talkman.pdafmotor") &&
++        af_pd_property("persist.camera.talkman.afframe") &&
++        (af_pd_rdi_enabled() ||
++         (!af_pd_property("persist.camera.talkman.pdafall") &&
++          af_pd_property("persist.camera.talkman.pdafprobe")));
+ }
+ 
+ static inline uint64_t af_pd_now(void)
+@@ -52,7 +58,7 @@
+     return sample->magic == AF_PD_WIRE_MAGIC && frame && frame == sample->frame &&
+         (sample->identity & 0xffff0000u) &&
+         (!identity || (sample->identity >> 16) == (identity >> 16)) &&
+-        sample->motor <= 1 && !sample->padding && sample->received_us &&
++        sample->motor <= 1 && sample->layout <= AF_PD_LAYOUT_WIDE && sample->received_us &&
+         now >= sample->received_us && now - sample->received_us <= AF_PD_MAX_AGE_US;
+ }
+ 
+--- a/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
+@@ -49,8 +49,10 @@
+ }
+ static void inspect_pdaf(const struct original_af_engine *engine,const struct af_request *request,const struct af_rgb_payload *rgb,
+  const struct af_pd_sample *sample,unsigned *reports){
+- if(!sample||request->command!=2||!af_pd_enabled()||*reports>=16||
++ if(!sample||request->command!=2||!af_pd_enabled()||
+     !af_pd_sample_valid(sample,request->frame,rgb?rgb->identity:0,af_pd_now()))return;
++ const unsigned report=++*reports;
++ if(report>16&&(sample->layout==AF_PD_LAYOUT_LEGACY||report%30))return;
+  struct af_pd_grid grid;
+  if(af_pd_decode(&grid,sample->data,sizeof(sample->data)))return;
+  uint32_t valid=0,peak=0;
+@@ -64,14 +66,14 @@
+  const int calibrated=engine->pd_calibrated&&phase!=-512;
+  const int32_t defocus=calibrated?af_pd_clark_defocus(engine->pd_slopes,phase,
+      AF_PD_CLARK_X0+AF_PD_CLARK_PITCH*(int)col+AF_PD_CLARK_PITCH/2,
+-     AF_PD_CLARK_Y0+AF_PD_CLARK_PITCH*(int)row+AF_PD_CLARK_PITCH/2):0;
+- ++*reports;
++     af_pd_window_y0(sample->layout)+AF_PD_CLARK_PITCH*(int)row+AF_PD_CLARK_PITCH/2):0;
+  __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+-   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d fnv=%08x",
++   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d dac=%u layout=%u motor=%u fnv=%08x",
+    request->frame,sample->identity,grid.header[0],grid.header[1],grid.header[2],
+-   grid.header[3],valid,peak,phase,calibrated,defocus,
+-   af_pd_mft_defocus(defocus),fnv(sample->data,sizeof(sample->data)));
+- capture_pdaf(request,sample,*reports);
++   grid.header[3],valid,peak,phase,engine->pd_calibrated,defocus,
++   af_pd_mft_defocus(defocus),request->physical,sample->layout,sample->motor,
++   fnv(sample->data,sizeof(sample->data)));
++ if(report<=16)capture_pdaf(request,sample,report);
+ }
+ static int reset_af(struct original_af_engine *e) {
+  if(e->adapter)FN(f1,0x48b41c)(e->adapter);
+@@ -196,16 +198,21 @@
+   }
+  }
+  uint8_t *control=(uint8_t *)controls;for(unsigned i=0;i<3;++i)control[i]=!!(q->controls&(1u<<i));
+- unsigned pd_available=0;
++ unsigned pd_available=0, pd_usable=0;
++ int32_t pd_min_defocus=INT32_MAX;
+  *(uint8_t *)(s+0x31c)=0;
+  if(phase&&phase->motor&&q->command==2&&!q->busy&&e->pd_calibrated&&af_pd_motor_enabled()&&
++    (phase->layout!=AF_PD_LAYOUT_LEGACY)==af_pd_rdi_enabled()&&
+     af_pd_sample_valid(phase,q->frame,rgb?rgb->identity:0,af_pd_now())){
+   struct af_pd_grid grid;
+   struct af_pd_vectors vectors;
+   if(!af_pd_decode(&grid,phase->data,sizeof(phase->data))){
+-   af_pd_windows_vectors(&vectors,&grid,e->pd_slopes);
+-   unsigned usable=af_pd_limit_vectors(&vectors,&grid,q->physical);
+-   if(usable){
++   af_pd_windows_vectors_at(&vectors,&grid,e->pd_slopes,phase->layout);
++   pd_usable=af_pd_limit_vectors_at(&vectors,&grid,q->physical,phase->layout);
++   if(pd_usable){
++    for(unsigned i=0;i<AF_PD_CELLS;++i)
++     if(vectors.confidence[i]>=AF_PD_NIPS_MIN_CONFIDENCE&&vectors.defocus[i]<pd_min_defocus)
++      pd_min_defocus=vectors.defocus[i];
+     uint32_t frame[0x11c/4]={0};
+     frame[0xf8/4]=AF_PD_COLUMNS;frame[0xfc/4]=AF_PD_ROWS;
+     frame[0x108/4]=(uintptr_t)vectors.defocus;
+@@ -214,11 +221,6 @@
+     uint8_t copied=0;
+     FN(f3,0x493188)(s,(uintptr_t)frame,(uintptr_t)&copied);
+     pd_available=copied!=0;
+-    if(pd_available&&e->pd_report_count<32){
+-     ++e->pd_report_count;
+-     __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+-        "PDAF_NIPS frame=%u physical=%u confidenceCells=%u",q->frame,q->physical,usable);
+-    }
+    }
+   }
+  }
+@@ -236,6 +238,13 @@
+  r->input_accepted=!!*(uint8_t *)(*(uintptr_t *)(e->adapter+8)+0x14);
+  FN(af_f2,0x48b9d8)(e->adapter,config);
+  memcpy(r->original_result,(const void *)(e->adapter+0x7c),32);
++ if(pd_available&&(e->pd_report_count++<32||e->pd_report_count%120==0||
++                   r->original_result[1]==2))
++  __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++      "PDAF_NIPS frame=%u physical=%u confidenceCells=%u minDefocus=%d minDefocusTarget=%d"
++      " state=%u action=%u resultTarget=%u",
++      q->frame,q->physical,pd_usable,pd_min_defocus,(int)q->physical-pd_min_defocus,
++      r->original_result[0],r->original_result[1],r->original_result[2]);
+  memcpy(r->window,(const void *)(e->adapter+0x9c),24);
+  memcpy(r->scale_window,(const void *)(e->adapter+0xb8),24);
+  if(!r->h||r->h>18||!r->v||r->v>14)return 6;

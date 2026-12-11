@@ -1,0 +1,70 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/util/QCameraTorch.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/util/QCameraTorch.cpp
+@@ -45,13 +45,6 @@
+ 
+ static const char HILL_TORCH[] = "/sys/devices/virtual/talkman_hill/flash0/hill_torch";
+ 
+-static bool useHillTorch()
+-{
+-    char enabled[PROPERTY_VALUE_MAX];
+-    property_get("persist.camera.talkman.hillflash", enabled, "0");
+-    return strcmp(enabled, "1") == 0 && access(HILL_TORCH, F_OK) == 0;
+-}
+-
+ static int readInt(const char *path, int def)
+ {
+     char buf[16] = {0};
+@@ -65,6 +58,14 @@
+         return def;
+     }
+     return atoi(buf);
++}
++
++static bool useHillTorch()
++{
++    char enabled[PROPERTY_VALUE_MAX];
++    property_get("persist.camera.talkman.hillflash", enabled, "0");
++    return strcmp(enabled, "1") == 0 &&
++            readInt("/sys/devices/virtual/talkman_hill/flash0/hill_ready", 0) == 1;
+ }
+ 
+ bool QCameraTorch::hasTorch()
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -4,6 +4,7 @@
+  */
+ #define _GNU_SOURCE
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <unistd.h>
+ #include <errno.h>
+ #include <pthread.h>
+@@ -261,8 +262,15 @@
+     property_get("persist.camera.talkman.hillflash", enabled, "0");
+     if (strcmp(enabled, "1") != 0)
+         return;
+-    if (access("/sys/devices/virtual/talkman_hill/flash0/hill_torch", R_OK) != 0
+-            || !dladdr(open_original, &info)
++    int fd = open("/sys/devices/virtual/talkman_hill/flash0/hill_ready", O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return;
++    char ready;
++    ssize_t count = read(fd, &ready, sizeof(ready));
++    close(fd);
++    if (count != sizeof(ready) || ready != '1')
++        return;
++    if (!dladdr(open_original, &info)
+             || !expected_library(original_library, (uintptr_t)info.dli_fbase)
+             || memcmp(original_library->slave.flash, "sky81296", sizeof("sky81296")) != 0) {
+         __android_log_print(ANDROID_LOG_ERROR, TAG,
+--- a/android-19/device/msft/talkman/rootdir/etc/init.talkman.rc
++++ b/android-19/device/msft/talkman/rootdir/etc/init.talkman.rc
+@@ -764,3 +764,8 @@
+ on property:persist.camera.talkman.hillflash=1
+     chown system camera /sys/devices/virtual/talkman_hill/flash0/hill_torch
+     chmod 0664 /sys/devices/virtual/talkman_hill/flash0/hill_torch
++    write /sys/devices/virtual/talkman_hill/flash0/hill_enable 1
++
++# Switching the vendor experiment off retires any staged Hill test first.
++on property:persist.camera.talkman.hillflash=0
++    write /sys/devices/virtual/talkman_hill/flash0/hill_enable 0

@@ -1,0 +1,116 @@
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
+@@ -1,7 +1,7 @@
+ LOCAL_PATH := $(call my-dir)
+ # ROM 24.11.2026: pinned to the bytes on the phone (17f2da8e, full-plan/rear-video-iommu-20261118/
+ # geometry/candidate, built from imx230_longexp_wrapper.c + windows_geometry.c in this directory).
+-ifeq ($(TALKMAN_PDAF_SENSOR_LAB),true)
++ifneq ($(filter true,$(TALKMAN_PDAF_SENSOR_LAB) $(TALKMAN_WINGAINSPLIT_LAB)),)
+ include $(CLEAR_VARS)
+ LOCAL_MODULE := libmmcamera_mot_imx230_longexp
+ LOCAL_SRC_FILES := imx230_longexp_wrapper.c windows_geometry.c
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -17,6 +17,9 @@
+ #define TAG "TalkmanLongExp"
+ #define ORIGINAL_PATH "/vendor/lib/libmmcamera_mot_imx230_clark.so"
+ #define ENABLE_PROPERTY "persist.camera.talkman.longexp"
++#define GAIN_SPLIT_PROPERTY "persist.camera.talkman.wingainsplit"
++#define CLARK_MAX_TOTAL_GAIN 126.78125f
++#define SENSOR_DIGITAL_UNITY 0x0100U
+ #define ORIGINAL_MAX_LINES 65515U
+ /* 398407 * 6024 / 600 MHz = 4.00000628 s, conservative across Clark modes. */
+ #define EXPERIMENTAL_MAX_LINES 398407U
+@@ -29,6 +32,8 @@
+ static int (*original_fill)(uint32_t, uint32_t, uint32_t, uint32_t,
+         int32_t, uint32_t, struct ducati_setting *);
+ static int (*original_calculate)(float,uint32_t,struct ducati_exposure *);
++static int windows_gain_split;
++static unsigned split_reports;
+ struct gain_record {uint32_t analog,digital,q8,analog_q8,digital_q8,requested_q8,lines;};
+ static struct gain_record gain_records[8];
+ static unsigned gain_cursor;
+@@ -71,9 +76,33 @@
+ {
+     return __atomic_load_n(&last_sensor_gain_q8,__ATOMIC_ACQUIRE);
+ }
++static int calculate_split_gain(float requested, uint32_t lines, struct ducati_exposure *out)
++{
++    int result = original_calculate(requested, lines, out);
++    if (result || !out || !(requested >= 1.f && requested <= CLARK_MAX_TOTAL_GAIN)
++            || !(out->sensor_real_gain >= 1.f && out->sensor_real_gain <= 8.f)
++            || out->sensor_real_gain > requested)
++        return result;
++
++    /* Clark retains its analog quantizer. The sensor module passes the
++     * residual to VFE separately and forwards the register code to fill. */
++    out->sensor_digital_gain = SENSOR_DIGITAL_UNITY;
++    out->sensor_real_digital_gain = 1.f;
++    out->digital_gain = requested / out->sensor_real_gain;
++    unsigned report = __atomic_fetch_add(&split_reports, 1, __ATOMIC_RELAXED);
++    if (report < 32 || report % 128 == 0)
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++                "WIN_GAIN_SPLIT requested=%.5f analog=%.5f analog_reg=0x%x"
++                " sensor_dg_reg=0x%04x isp_dg=%.5f lines=%u",
++                (double)requested, (double)out->sensor_real_gain, out->register_gain,
++                out->sensor_digital_gain, (double)out->digital_gain, out->line_count);
++    return result;
++}
++
+ static int calculate_actual_gain(float requested,uint32_t lines,struct ducati_exposure *out)
+ {
+-    int result=original_calculate(requested,lines,out);
++    int result = windows_gain_split ? calculate_split_gain(requested, lines, out)
++                                    : original_calculate(requested, lines, out);
+     if(result==0&&out) {
+         float real=out->sensor_real_gain*out->sensor_real_digital_gain;
+         if(real>=1.f&&real<256.f&&requested>=1.f&&requested<=256.f) {
+@@ -143,8 +172,8 @@
+     setting->regs[1] = (struct ducati_reg){0x3028, (uint16_t)shift, 0};
+     setting->regs[count + 2] = (struct ducati_reg){0x0104, 0, 0};
+     setting->size = count + 3;
+-    /* Publish only a gain produced by the unchanged original calculator,
+-     * matched to the exact analog/digital pair in this register program.
++    /* Publish only the physical gain from the calculator, matched to the
++     * exact analog/digital pair in this register program.
+      * The old ISP's initial AEC stats can contain zero; never invent 1x.
+      */
+     pthread_mutex_lock(&gain_lock);
+@@ -201,7 +230,7 @@
+     return strcmp(lib->slave.sensor, "mot_imx230") == 0
+         && lib->slave.write_address == 0x20
+         && lib->aec.max_linecount == ORIGINAL_MAX_LINES
+-        && lib->aec.max_gain == 126.78125f && lib->aec.max_analog_gain == 8.0f
++        && lib->aec.max_gain == CLARK_MAX_TOTAL_GAIN && lib->aec.max_analog_gain == 8.0f
+         && lib->exposure_addresses.integration == 0x0202
+         && lib->exposure_addresses.gain == 0x0204
+         && lib->exposure_addresses.margin == 20
+@@ -258,7 +287,10 @@
+     char enabled[PROPERTY_VALUE_MAX];
+     property_get(ENABLE_PROPERTY, enabled, "1");
+     int longexp = strcmp(enabled, "1") == 0;
+-    if (!longexp && !property_get_bool("persist.camera.talkman.pdafprobe", 0)) {
++    char split[PROPERTY_VALUE_MAX];
++    property_get(GAIN_SPLIT_PROPERTY, split, "0");
++    int enable_split = strcmp(split, "1") == 0;
++    if (!longexp && !enable_split && !property_get_bool("persist.camera.talkman.pdafprobe", 0)) {
+         __android_log_print(ANDROID_LOG_INFO, TAG, "Disabled; return original unchanged");
+         return;
+     }
+@@ -269,12 +301,15 @@
+         __android_log_print(ANDROID_LOG_ERROR, TAG, "ABI validation failed; original unchanged");
+         return;
+     }
++    original_calculate = original_library->exposure.calculate;
++    windows_gain_split = enable_split;
+     if (!longexp) {
++        if (windows_gain_split)
++            original_library->exposure.calculate = calculate_split_gain;
+         enable_pdaf_probe(original_library);
+         return;
+     }
+     original_fill = original_library->exposure.fill;
+-    original_calculate = original_library->exposure.calculate;
+     original_library->exposure.calculate = calculate_actual_gain;
+     char geometry[PROPERTY_VALUE_MAX];
+     property_get("persist.camera.talkman.windowsgeometry", geometry, "0");
