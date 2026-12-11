@@ -101,6 +101,6 @@ driver) that you must supply yourself; they will not run as-is.
 
 ## Licence
 
-Proposed (see `LICENSE-NOTES.md`; **pending confirmation by the owner**):
-documentation CC BY 4.0, scripts and tools GPL-2.0-or-later or Apache-2.0
-as marked per file/folder. Third-party snippets keep their own licences.
+See `LICENSE.md`: documentation CC BY 4.0, tools and scripts Apache-2.0, kernel patches
+GPL-2.0, other patches Apache-2.0. Disassembly excerpts are quoted, not relicensed.
+Third-party snippets keep their own licences.
