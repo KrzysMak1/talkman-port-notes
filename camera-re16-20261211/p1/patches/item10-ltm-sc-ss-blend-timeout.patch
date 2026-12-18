@@ -1,0 +1,184 @@
+--- a/windows_gamma/windows_ltm_algo.h
++++ b/windows_gamma/windows_ltm_algo.h
+@@ -3,23 +3,30 @@
+ 
+ #include <stdint.h>
+ 
+-static inline float windows_ltm_strength(float gain, int index, int previous_index,
+-                                         unsigned frames, int settled,
+-                                         float previous_strength, unsigned gts_q8)
++static inline float windows_ltm_strength_params(float gain, int index, int previous_index,
++                                                unsigned frames, int settled,
++                                                float previous_strength, unsigned gts_q8,
++                                                unsigned gain_start_q8, unsigned gain_end_q8,
++                                                int dlux_start, int dlux_end)
+ {
+-    float gain_factor = (16.f - gain) / (16.f - 461.f / 256.f);
+-    if (gain_factor < 0)
+-        gain_factor = 0;
++    float gain_start = (float)gain_start_q8 / 256.f;
++    float gain_end = (float)gain_end_q8 / 256.f;
++    float gain_factor = 0.f;
++    if (gain_end > gain_start) {
++        gain_factor = (gain_end - gain) / (gain_end - gain_start);
++        if (gain_factor < 0.f)
++            gain_factor = 0.f;
++    }
+ 
+     float exposure_factor = 1.f;
+-    if (previous_index > 0) {
++    if (previous_index > 0 && dlux_end > dlux_start) {
+         int delta = index - previous_index;
+         if (delta < 0)
+             delta = -delta;
+-        if (delta > 20)
+-            delta = 20;
+-        if (delta > 5)
+-            exposure_factor = (20 - delta) / 15.f;
++        if (delta > dlux_end)
++            delta = dlux_end;
++        if (delta > dlux_start)
++            exposure_factor = (float)(dlux_end - delta) / (float)(dlux_end - dlux_start);
+     }
+     float factor = gain_factor < exposure_factor ? gain_factor : exposure_factor;
+     float strength = gts_q8 * factor / 256.f;
+@@ -28,6 +35,14 @@
+     return strength;
+ }
+ 
++static inline float windows_ltm_strength(float gain, int index, int previous_index,
++                                         unsigned frames, int settled,
++                                         float previous_strength, unsigned gts_q8)
++{
++    return windows_ltm_strength_params(gain, index, previous_index, frames, settled,
++                                       previous_strength, gts_q8, 461u, 4096u, 5, 20);
++}
++
+ static inline void windows_ltm_pack(uint32_t packed[64], const uint32_t samples[65],
+                                     float strength)
+ {
+--- a/windows_gamma/windows_ltm_hook.c
++++ b/windows_gamma/windows_ltm_hook.c
+@@ -40,6 +40,22 @@
+     return value[0] == '1' && !value[1];
+ }
+ 
++static int re16_ltm_enabled(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get("persist.vendor.camera.talkman.re16.ltm", value);
++    return !(value[0] == '0' && !value[1]);
++}
++
++static int32_t ltm_blend_i32(const void *chroma, unsigned off_a, unsigned off_b, float weight)
++{
++    float fb = 1.f - weight;
++    float fa = 1.f - fb;
++    int32_t a = (int32_t)tone_word(chroma, off_a);
++    int32_t b = (int32_t)tone_word(chroma, off_b);
++    return (int32_t)((float)a * fa + (float)b * fb + .5f);
++}
++
+ static uint64_t now_us(void)
+ {
+     struct timespec stamp;
+@@ -142,7 +158,10 @@
+         }
+     }
+     if (slot && chroma) {
+-        if (slot->chromatix != chroma || slot->session != session || now - slot->time_us > 250000u)
++        int re16 = re16_ltm_enabled();
++        uint64_t stale_us = re16 ? 5000000u : 250000u;
++        if (slot->chromatix != chroma || slot->session != session ||
++            (slot->time_us && now >= slot->time_us && now - slot->time_us > stale_us))
+             *slot = (struct ltm_frame){.context = ctx, .chromatix = chroma,
+                                       .session = session, .restore = slot->restore};
+         if (!slot->frames || (int32_t)(aec.frame - slot->aec.frame) > 0) {
+@@ -151,22 +170,41 @@
+             float weight;
+             memcpy(&weight, (const uint8_t *)chroma + 0xe4c8, sizeof(weight));
+             if (weight >= 0 && weight <= 1) {
+-                unsigned gts = (unsigned)((1.f - (1.f - weight)) * 256 + (1.f - weight) * 320 + .5f);
++                unsigned gts, gain_start, gain_end;
++                int dlux_start, dlux_end;
++                if (re16) {
++                    int32_t bgts = ltm_blend_i32(chroma, 0xe7b0, 0xe4d4, weight);
++                    int32_t bgs = ltm_blend_i32(chroma, 0xe7b4, 0xe4d8, weight);
++                    int32_t bge = ltm_blend_i32(chroma, 0xe7b8, 0xe4dc, weight);
++                    gts = bgts > 0 ? (unsigned)bgts : 0u;
++                    gain_start = bgs > 0 ? (unsigned)bgs : 0u;
++                    gain_end = bge > 0 ? (unsigned)bge : 0u;
++                    dlux_start = ltm_blend_i32(chroma, 0xe7bc, 0xe4e0, weight);
++                    dlux_end = ltm_blend_i32(chroma, 0xe7c0, 0xe4e4, weight);
++                } else {
++                    gts = (unsigned)((1.f - (1.f - weight)) * 256 + (1.f - weight) * 320 + .5f);
++                    gain_start = 461u;
++                    gain_end = 4096u;
++                    dlux_start = 5;
++                    dlux_end = 20;
++                }
+                 float product = ((float)ag * dg) / 65536.f;
+                 float previous = slot->strength;
+                 float previous_tone = slot->tone_strength;
+                 int had_tone = slot->tone.aec_frame && slot->tone.aec_frame == slot->aec.frame;
+-                slot->strength = windows_ltm_strength(product, aec.index, slot->aec.index,
+-                    slot->frames, aec.settled, previous, gts);
++                slot->strength = windows_ltm_strength_params(product, aec.index, slot->aec.index,
++                    slot->frames, aec.settled, previous, gts, gain_start, gain_end,
++                    dlux_start, dlux_end);
+                 if (!tone.epoch) {
+                     slot->tone = tone;
+                     slot->tone_strength = 0;
+                 } else if (tone.epoch != slot->tone.epoch ||
+                            (int32_t)(tone.source_frame - slot->tone.source_frame) > 0) {
+                     int contiguous = tone.epoch == slot->tone.epoch;
+-                    slot->tone_strength = windows_ltm_strength(tone.gain_q8 / 256.f, tone.index,
+-                        contiguous ? slot->tone.index : 0, tone.count, tone.settled,
+-                        contiguous ? previous_tone : 0, gts);
++                    slot->tone_strength = windows_ltm_strength_params(tone.gain_q8 / 256.f,
++                        tone.index, contiguous ? slot->tone.index : 0, tone.count, tone.settled,
++                        contiguous ? previous_tone : 0, gts, gain_start, gain_end,
++                        dlux_start, dlux_end);
+                     slot->tone = tone;
+                 } else if (tone_same_result(&tone, &slot->tone)) {
+                     slot->tone.aec_frame = aec.frame;
+@@ -203,16 +241,23 @@
+         return original(ctx, state);
+ 
+     uint64_t now = now_us();
++    int re16 = re16_ltm_enabled();
++    uint64_t fresh_us = re16 ? 5000000u : 250000u;
+     int replace = enabled("persist.camera.talkman.winltmalgo") &&
+         enabled("persist.camera.talkman.winltm") && frame.time_us &&
+-        now >= frame.time_us && now - frame.time_us <= 250000u &&
++        now >= frame.time_us && now - frame.time_us <= fresh_us &&
+         frame.chromatix && rear_profile(ctx, state) == frame.chromatix;
+     if (!replace && !frame.restore)
+         return original(ctx, state);
+ 
++    /* libmmcamera_isp_ltm44.so:write_lut_to_dmi (0x3594) writes:
++     *   +0x050 -> DMI 0x20/21 (MC), +0x150 -> 0x22/23 (MS),
++     *   +0x250 -> DMI 0x26/27 (SS), +0x350 -> 0x24/25 (SC),
++     *   +0x450 -> DMI 0x28/29 (MASK), +0x550 -> 0x2a/2b (WEIGHT).
++     * Legacy pre-RE16 code swapped SC (+0x350) and SS (+0x250). */
+     uint32_t *mc = (void *)((uint8_t *)state + 0x50);
+-    uint32_t *sc = (void *)((uint8_t *)state + 0x250);
+-    uint32_t *ss = (void *)((uint8_t *)state + 0x350);
++    uint32_t *sc = (void *)((uint8_t *)state + (re16 ? 0x350 : 0x250));
++    uint32_t *ss = (void *)((uint8_t *)state + (re16 ? 0x250 : 0x350));
+     uint32_t saved_mc[64], saved_sc[64], saved_ss[64];
+     struct windows_tone_sample sample;
+     int windows = replace && frame.tone.epoch && frame.tone.aec_frame == frame.aec.frame &&
+@@ -249,10 +294,10 @@
+     }
+     pthread_mutex_unlock(&guard);
+     if (status && replace && (frame.reports < 24 || frame.reports % 60 == 0))
+-        LOG("WINDOWS_LTM_DMI session=%08x aecSof=%u index=%d AG=%u DG=%u settled=%u frames=%u strength=%.6f SC=windows indexSource=%s windowsSourceFrame=%u windowsGainQ8=%u proxyIndex=%d",
++        LOG("WINDOWS_LTM_DMI session=%08x aecSof=%u index=%d AG=%u DG=%u settled=%u frames=%u strength=%.6f SC=windows re16Ltm=%d indexSource=%s windowsSourceFrame=%u windowsGainQ8=%u proxyIndex=%d",
+             frame.session, frame.aec.frame, windows ? frame.tone.index : frame.aec.index,
+             frame.ag, frame.dg, windows ? frame.tone.settled : frame.aec.settled,
+-            windows ? frame.tone.count : frame.frames, strength,
++            windows ? frame.tone.count : frame.frames, strength, re16,
+             windows ? "windows" : "clark", windows ? frame.tone.source_frame : 0,
+             windows ? frame.tone.gain_q8 : 0, frame.aec.index);
+     return status;

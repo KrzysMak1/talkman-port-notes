@@ -1,0 +1,215 @@
+--- a/windows_aec/tone_diag_gate.h
++++ b/windows_aec/tone_diag_gate.h
+@@ -3,11 +3,17 @@
+ 
+ #include <sys/system_properties.h>
+ 
+-static inline int tone_diag_enabled(void)
++static inline int tone_idx_enabled(void)
+ {
+     char value[PROP_VALUE_MAX];
+     return __system_property_get("persist.camera.talkman.wintoneidx", value) == 1 &&
+-        value[0] == '1' &&
++        value[0] == '1';
++}
++
++static inline int tone_diag_enabled(void)
++{
++    char value[PROP_VALUE_MAX];
++    return tone_idx_enabled() &&
+         __system_property_get("persist.camera.talkman.wintoneidxdiag", value) == 1 &&
+         value[0] == '1';
+ }
+--- a/windows_aec/aec_protocol.h
++++ b/windows_aec/aec_protocol.h
+@@ -29,9 +29,11 @@
+  uint64_t epoch;
+  uint8_t original_AE[116],original_WB[112];
+  uint32_t grid_fnv,factory_base_iso,split_gain_q8[2];
++ int32_t tone_index;
++ uint32_t tone_valid;
+  uint32_t reserved;
+ };
+ _Static_assert(sizeof(struct talkman_aec_limits)==48,"AEC actual limits v1");
+ _Static_assert(sizeof(struct talkman_aec_request)==128760,"AEC request v1");
+-_Static_assert(sizeof(struct talkman_aec_reply)==280,"AEC reply v1");
++_Static_assert(sizeof(struct talkman_aec_reply)==288,"AEC reply v1");
+ #endif
+--- a/windows_aec/tone_shadow.h
++++ b/windows_aec/tone_shadow.h
+@@ -1,6 +1,7 @@
+ #ifndef TALKMAN_TONE_SHADOW_H
+ #define TALKMAN_TONE_SHADOW_H
+ 
++#include <math.h>
+ #include <string.h>
+ #include "aec_protocol.h"
+ 
+@@ -52,6 +53,35 @@
+     return match;
+ }
+ 
++/* Continuous WinCore 1.03x extension past row 393 (qccamcore:0x64054c/0x648778):
++ * step = log10(1.03) = 0.012837225, normalized by T_line_cur / T_line_ref. */
++static inline struct tone_row_match tone_match_row_ext(const struct tone_row *rows,
++    uint32_t count, uint32_t gain, uint32_t effective_lines, double line_time_ratio,
++    float *continuous_index)
++{
++    double ratio = (line_time_ratio > 0.05 && line_time_ratio < 20.0) ? line_time_ratio : 1.0;
++    double norm_prod = (double)gain * (double)effective_lines * ratio;
++    double max_prod = (double)rows[count - 1].gain_q8 * (double)rows[count - 1].lines;
++    if (norm_prod <= max_prod) {
++        uint32_t scaled_lines = (uint32_t)((double)effective_lines * ratio + 0.5);
++        if (!scaled_lines)
++            scaled_lines = 1;
++        struct tone_row_match m = tone_match_row(rows, count, gain, scaled_lines);
++        if (continuous_index)
++            *continuous_index = (float)m.index;
++        return m;
++    }
++    struct tone_row_match m = {
++        .index = count - 1,
++        .exact_pairs = 0,
++        .product_ties = 1,
++        .error = (uint64_t)(norm_prod - max_prod),
++    };
++    if (continuous_index)
++        *continuous_index = (float)(count - 1) + (float)(log10(norm_prod / max_prod) / 0.012837225);
++    return m;
++}
++
+ static inline uint32_t tone_combined_gain(uint32_t analog, uint32_t digital)
+ {
+     return (uint32_t)((uint64_t)analog * digital >> 8);
+--- a/windows_aec/original_tone_shadow.h
++++ b/windows_aec/original_tone_shadow.h
+@@ -24,12 +24,14 @@
+ typedef int (*tone_bg_fn)(uint32_t *, uint32_t *, const struct tone_bg_descriptor *, unsigned);
+ 
+ static void original_tone_shadow_frame(struct tone_shadow **slot,
+-    const struct talkman_aec_request *q, const struct talkman_aec_reply *reply)
++    const struct talkman_aec_request *q, struct talkman_aec_reply *reply)
+ {
+     struct tone_shadow *s = *slot;
+-    if (!tone_diag_enabled() || q->locked || q->ev_sixths || reply->status ||
++    reply->tone_index = 0;
++    reply->tone_valid = 0;
++    if (!tone_idx_enabled() || q->profile != 0 || q->locked || q->ev_sixths || reply->status ||
+         q->version != TALKMAN_AEC_VERSION || !q->session ||
+-        q->program.version != 2 || !q->program.coarse_lines || q->program.integration_shift ||
++        q->program.version != 2 || !q->program.coarse_lines || q->program.integration_shift > 7 ||
+         q->statistics.grid.h != 64 || q->statistics.grid.v != 48) {
+         if (s)
+             s->frame = 0;
+@@ -57,8 +59,15 @@
+ 
+     const uint32_t frame = q->statistics.frame;
+     const uint32_t gain = tone_combined_gain(q->statistics.analog_q8, q->statistics.digital_q8);
+-    const struct tone_row_match match = tone_match_row(tone_axis,
+-        sizeof(tone_axis) / sizeof(tone_axis[0]), gain, q->program.coarse_lines);
++    const uint32_t effective_lines = q->program.coarse_lines << q->program.integration_shift;
++    /* Rear 394-row reference table caps at 2116 lines @ 30 fps (T_line_ref = 1/(30*2116) s). */
++    double line_ratio = 1.0;
++    if (q->limits.line_length && q->limits.vt_clock)
++        line_ratio = ((double)q->limits.line_length / (double)q->limits.vt_clock) * (30.0 * 2116.0);
++    float cont_idx = 0.0f;
++    const struct tone_row_match match = tone_match_row_ext(tone_axis,
++        sizeof(tone_axis) / sizeof(tone_axis[0]), gain, effective_lines, line_ratio, &cont_idx);
++    const float ext_delta = cont_idx > (float)match.index ? (cont_idx - (float)match.index) : 0.0f;
+     tone_shadow_begin(s, q);
+     const uint32_t previous = tone_get(s, TONE_ROW);
+     ((uint8_t *)s->qc)[TONE_TARGET] = 50;
+@@ -75,8 +84,14 @@
+     tone_put(s, TONE_HISTORY_DELAY, TONE_DELAY);
+     uint32_t base = match.index;
+     const uint32_t stamp = tone_shadow_lookup(s, frame, &base);
+-    const float delayed = FN(tone_lux_fn, 0x64054c)(s->qc);
++    const float delayed = FN(tone_lux_fn, 0x64054c)(s->qc) + ext_delta;
+     FN(f1, 0x6447f4)((uintptr_t)s->qc);
++    if (delayed >= 0.0f && delayed <= 10000.0f) {
++        reply->tone_index = (int32_t)(delayed + 0.5f);
++        reply->tone_valid = 1u;
++    }
++    if (!tone_diag_enabled())
++        return;
+     TONE_LOG("WIN_TONE_SHADOW profile=%u session=%08x epoch=%llu generation=%u statsFrame=%u statsUs=%llu"
+              " programUs=%llu clock=%u/%u/%u exposureUs=%u lines=%u FLL=%u gainQ8=%u AG=%u sensorDG=%u statsDG=%u"
+              " row=%u donorGain=%u donorLines=%u exactPairs=%u productTies=%u productError=%llu"
+--- a/windows_aec/aec_live.h
++++ b/windows_aec/aec_live.h
+@@ -11,4 +11,6 @@
+  const struct talkman_exposure_program *program,const void *bg,const void *hist);
+ void talkman_windows_aec_native(void *ctx,unsigned type,const void *parameter,void *out,int status);
+ void talkman_windows_aec_close(void *ctx);
++struct windows_tone_sample;
++int talkman_windows_aec_tone_sample_v1(unsigned profile,uint32_t session,uint32_t aec_frame,struct windows_tone_sample *out);
+ #endif
+--- a/windows_aec/aec_live.c
++++ b/windows_aec/aec_live.c
+@@ -21,6 +21,7 @@
+ #include "aec_live.h"
+ #include "physical_timing.h"
+ #include "gain_stats.h"
++#include "../windows_gamma/windows_tone_index.h"
+ #include "../sensors/imx230_long_exposure/native_modes.h"
+ #include "../sensors/imx230_long_exposure/clark_sensor_abi.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsAEC",__VA_ARGS__)
+@@ -41,6 +42,8 @@
+  struct talkman_gain_stats_history gain_stats;
+  uint32_t gain_stats_last_dg;
+  unsigned gain_stats_pending;
++ struct windows_tone_sample tone_cache;
++ uint32_t tone_count;
+ };
+ static struct ae_state state[2];static uint64_t next_epoch;
+ struct fps_input {void *owner;uint32_t min,max;};static struct fps_input fps_inputs[4];
+@@ -54,7 +57,7 @@
+  if(s->owner&&s->active&&!s->manual&&!s->ev&&s->start==start&&s->limits.version==1&&s->limits.profile==profile){*generation=s->generation;status=0;}
+  pthread_mutex_unlock(&guard);return status;
+ }
+-static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;s->gain_stats_pending=0;}
++static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;s->gain_stats_pending=0;s->tone_cache=(struct windows_tone_sample){0};s->tone_count=0;}
+ static int front_face_enabled(void){
+  char value[PROP_VALUE_MAX]={0};
+  __system_property_get("persist.camera.talkman.winfrontface",value);
+@@ -396,6 +399,28 @@
+  uint32_t settled=r->original_AE[0x3a];memcpy(out,&settled,4);
+  memcpy((uint8_t *)ctx+0x12e4,&lines,4);memcpy((uint8_t *)ctx+0x12e8,&gain,4);
+  s->held=*r;s->applied=1;
++ if(r->tone_valid==1&&r->tone_index>=0&&s->received){
++  s->tone_cache=(struct windows_tone_sample){
++   .epoch=r->epoch,.time_us=s->received,.session=s->session,.profile=profile,
++   .aec_frame=get32(out,0x8c),.source_frame=r->frame,.index=r->tone_index,
++   .gain_q8=(uint32_t)((uint64_t)ag*dg>>8),.count=++s->tone_count,.settled=settled};
++ }else{
++  s->tone_cache=(struct windows_tone_sample){0};
++ }
+  if(s->applications++<24||s->applications%100==0)LOG("ORIGINAL_AEC_APPLIED profile=%u sourceFrame=%u nativeFrame=%u targetUs=%u lines=%u gain=%f nativeISO=%u factoryISO=%u converged=%u lock=%d source=original-116-byte-result",profile,r->frame,get32(out,0x8c),us,lines,gain,iso,get32(r->original_AE,0x44),settled,locked);
+  pthread_mutex_unlock(&guard);
+ }
++
++EXPORT int talkman_windows_aec_tone_sample_v1(unsigned profile,uint32_t session,uint32_t aec_frame,struct windows_tone_sample *out){
++ if(profile>1||!session||!aec_frame||!out)return 1;
++ int status=1;
++ pthread_mutex_lock(&guard);
++ const struct ae_state *s=state+profile;
++ if(s->owner&&s->active&&!s->manual&&!s->ev&&s->tone_cache.epoch&&
++    s->tone_cache.session==session&&s->tone_cache.aec_frame==aec_frame){
++  *out=s->tone_cache;
++  status=0;
++ }
++ pthread_mutex_unlock(&guard);
++ return status;
++}
+--- a/windows_awb/original_awb_worker.c
++++ b/windows_awb/original_awb_worker.c
+@@ -86,8 +86,8 @@
+    }else if(size==sizeof(q->ae)&&q->ae.magic==TALKMAN_AEC_MAGIC){
+     if(c->protocol&&c->protocol!=2){close_math_client(c);continue;}c->protocol=2;
+     struct talkman_aec_reply r={.magic=q->ae.magic,.sequence=q->ae.sequence,.frame=q->ae.statistics.frame,.profile=q->ae.profile,.generation=q->ae.generation,.epoch=q->ae.epoch};r.status=original_aec_frame(&c->ae,&q->ae,&r);
++    original_tone_shadow_frame(&c->ae.tone_shadow,&q->ae,&r);
+     if(send(c->fd,&r,sizeof(r),MSG_NOSIGNAL)!=sizeof(r))close_math_client(c);
+-    else original_tone_shadow_frame(&c->ae.tone_shadow,&q->ae,&r);
+    }else close_math_client(c);
+   }
+   if(pollers[0].revents&POLLIN){

@@ -1,0 +1,559 @@
+diff '--color=never' -ruN -x '*.orig' -x __pycache__ a/windows_af/af_live_bridge.c b/windows_af/af_live_bridge.c
+--- a/windows_af/af_live_bridge.c	2026-12-12 14:43:19.884762578 +0100
++++ b/windows_af/af_live_bridge.c	2026-12-12 14:43:19.885896467 +0100
+@@ -56,6 +56,7 @@
+   * cfg_stale/stale_cfg: donor config restored by a timed-out restore (not refreshed since);
+   * wait_timeouts/caf_off: consecutive restore timeouts, Windows CAF disabled for the session. */
+  int roi_why,cfg_stale,wait_timeouts,caf_off;uint8_t stale_cfg[0xf8];
++ unsigned pd_grid_misses;
+ };
+ static struct af_live slots[4];
+ static void (*pack)(void *,void *);static void (*focus_status)(void *,int,int);
+@@ -222,8 +223,10 @@
+   else if(s->legacy_pdaf&&width==4992&&height==3744)
+    layout=pd_win?AF_PD_LAYOUT_FULL_WIN_4992:AF_PD_LAYOUT_FULL; /* v25 mode 0, AF sees the cropped CAMIF view. */
+  }
+- if(q->command==2&&!q->busy&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout!=AF_PD_LAYOUT_LEGACY))&&
++ const int pd_layout_ok=layout==AF_PD_LAYOUT_WIDE||(rdi&&layout!=AF_PD_LAYOUT_LEGACY);
++ if(q->command==2&&!q->busy&&pd_layout_ok&&
+     af_pd_enabled()&&af_measure_attach_pd(s,q->frame,rdi?layout:AF_PD_LAYOUT_LEGACY,&phase)){
++  s->pd_grid_misses=0;
+   /* The normalized Clark position is only a contrast AF seed. An
+    * acknowledged DAC plus the existing frame gate is required for phase. */
+   phase.motor=s->pd_motor&&s->frame_gate&&s->physical_ack;
+@@ -232,6 +235,15 @@
+   sent=sendmsg(s->fd,&message,MSG_NOSIGNAL);
+   wire_bytes+=sizeof(phase);
+  }else{
++  if(q->command==2&&!q->busy&&af_pd_enabled()&&af_pd_property("persist.camera.talkman.pdafgrid")){
++   const unsigned misses=++s->pd_grid_misses;
++   if(misses==1||misses%60==0){
++    const unsigned pd_reports=af_measure_pd_reports(s);
++    const char *reason=!pd_layout_ok?"layout-unsupported":!pd_reports?"no-rdi-divert":"frame-unmatched";
++    LOG("PDAF_GRID_MISS frame=%u layout=%u rdi=%d orient=%d pdReports=%u size=%ux%u reason=%s",
++        q->frame,(unsigned)layout,rdi,af_pd_orient_mode(),pd_reports,width,height,reason);
++   }
++  }
+   sent=send(s->fd,wire,wire_bytes,MSG_NOSIGNAL);
+  }
+  if(sent!=(ssize_t)wire_bytes||recv(s->fd,reply,reply_bytes,MSG_TRUNC)!=(ssize_t)reply_bytes){disconnect_worker(s);return -3;}
+@@ -262,7 +274,7 @@
+  put32(s->object,0xc,(uint32_t)status);focus_status(s->object,status,1);put32(s->object,0x10,(uint32_t)status);pack(s->object,out);
+ }
+ static void restore(struct af_live *s,void *out,const char *reason,uint32_t frame){
+- s->restore_wait=0;s->roi_fallback=0;s->restore_wait_off=!af_default_on("persist.camera.talkman.afrestorewait");
++ s->restore_wait=0;s->roi_fallback=0;s->pd_grid_misses=0;s->restore_wait_off=!af_default_on("persist.camera.talkman.afrestorewait");
+  if(s->caf){s->caf_hold=now_us()+2000000u;s->caf=0;s->caf_locked=0;s->caf_terminal=0;}
+  s->pending_terminal=0;
+  disconnect_worker(s);s->physical_ack=0;s->phase=2;s->frames=s->invalid_frames=0;clear_output(s,out,frame);
+@@ -360,7 +372,7 @@
+  if(af_geometry_make(&g,&r,get32(s->object,0x3b64),get32(s->object,0x3b60),q.frame?q.frame:1)){begin_refused(s,caf,"geometry");disconnect_worker(s);return 0;}
+  s->refusal[0]=0;s->refusal_logged[0]=0;
+  if(!s->phase||s->phase==2)memcpy(s->backup,s->object+0x3c18,0xf8);
+- s->geometry=g;s->phase=1;s->frames=s->invalid_frames=0;s->last_frame=0;s->last_status=~0u;
++ s->geometry=g;s->phase=1;s->frames=s->invalid_frames=0;s->last_frame=0;s->last_status=~0u;s->pd_grid_misses=0;
+  uint64_t start=now_us();s->deadline=start+6000000u;s->search_deadline=caf?0:start+20000000u;
+  s->caf=caf;s->caf_locked=0;s->caf_terminal=0;
+  /* Both opt-in (default off) so each can be A/B tested; single AF never sets them. */
+diff '--color=never' -ruN -x '*.orig' -x __pycache__ a/windows_af/af_measure_event.h b/windows_af/af_measure_event.h
+--- a/windows_af/af_measure_event.h	2026-12-12 14:43:19.884651899 +0100
++++ b/windows_af/af_measure_event.h	2026-12-12 14:43:19.885678619 +0100
+@@ -102,12 +102,16 @@
+          af_pd_compact(compact,raw,AF_PD_PACKED_BYTES)==0;
+  unsigned report=m->pd_reports++;
+  if(report<8||(rdi&&report%120==0)){
+-  unsigned phased=0,confident=0;
+-  if(usable)af_pd_compact_census(compact,&phased,&confident);
++  const unsigned min_conf=af_pd_min_confidence();
++  unsigned phased=0,confident=0,confident_min=0;
++  if(usable){
++   af_pd_compact_census(compact,&phased,&confident);
++   af_pd_compact_census_min(compact,min_conf,&phased,&confident_min);
++  }
+   LOG("PDAF_DIVERT frame=%u type=%u used=%u bytesused=%u capacity=%u usable=%d rdi=%d"
+-      " stride=%u phased=%u confident=%u",
++      " stride=%u phased=%u confident=%u confidentMin=%u minConf=%u",
+       frame,buffer.type,usable?(stride?stride:5)*(1+AF_PD_CELLS):0,used,capacity,usable,rdi,
+-      stride,phased,confident);
++      stride,phased,confident,confident_min,min_conf);
+  }
+  if(report<8&&af_pd_property("persist.camera.talkman.pdafdiag")){
+   LOG("PDAF2_DIVERT id=%08x frame=%u idx=%u memory=%u planes=%u"
+@@ -124,6 +128,13 @@
+  memcpy(sample->data,compact,sizeof(compact));
+  if(rdi&&measure_cond_ok)pthread_cond_broadcast(&measure_ready);
+ }
++static unsigned af_measure_pd_reports(struct af_live *s)
++{
++ pthread_mutex_lock(&measure_guard);
++ unsigned reports=measure_ports[s-slots].pd_reports;
++ pthread_mutex_unlock(&measure_guard);
++ return reports;
++}
+ static int af_measure_attach_pd(struct af_live *s,uint32_t frame,
+                                 enum af_pd_layout layout,struct af_pd_sample *out)
+ {
+diff '--color=never' -ruN -x '*.orig' -x __pycache__ a/windows_af/af_pdaf.h b/windows_af/af_pdaf.h
+--- a/windows_af/af_pdaf.h	2026-12-12 14:43:19.884665719 +0100
++++ b/windows_af/af_pdaf.h	2026-12-12 14:43:19.885701009 +0100
+@@ -16,16 +16,37 @@
+     AF_PD_CLARK_SLOPES = 8 * 6,
+     AF_PD_CLARK_CAL_BYTES = 2 * AF_PD_CLARK_SLOPES,
+     AF_PD_CLARK_X0 = 112,
+-    AF_PD_CLARK_Y0 = 224,
++    /* PD window origin Y in the Clark mode tables (libmmcamera_mot_imx230.so,
++     * regs 0x3152/0x3153): modes 0/1 (full frame 5344x4016) 0x0058 = 88,
++     * modes 2/5 (16:9 WIDE 5344x3006, crop y=504) 0x00e0 = 224, modes 3/6
++     * (0.875 scaled, pitch 280) 0x00c0 = 192. 504 + 224 = 728 = 88 + 2 * 320,
++     * i.e. both lattices coincide on the 8x6 NVM knot grid (408 + 640 * r).
++     * AF_PD_LAYOUT_LEGACY is the non-RDI ISP stats path, which the bridge only
++     * accepts for WIDE frames (af_live_bridge.c pd_layout_ok), so it keeps 224.
++     * AF_PD_CLARK_Y0 stays the historical (WIDE/LEGACY) value. */
++    AF_PD_FULL_Y0 = 88,
++    AF_PD_WIDE_Y0 = 224,
++    AF_PD_CLARK_Y0 = AF_PD_WIDE_Y0,
+     AF_PD_CLARK_PITCH = 320,
+-    /* Clark mode 2/5 (5344x3006): sensor rows 504..3511 (reg 0x346 = 504). Its
+-     * PD ROI (3150..3157 = 0,112,0,224,320,320) is relative to that output,
+-     * 224 + 504 = 728 = 88 + 2 * 320 on the full-frame 320 px lattice. */
+     AF_PD_WIDE_CROP_Y = 504,
+     AF_PD_WIDE_HEIGHT = 3008,
+     AF_PD_SENSOR_WIDTH = 5344,
+     AF_PD_SENSOR_HEIGHT = 4016,
++    /* Windows qccamcore:0x4f1dd4 checks (0xe5 < conf), i.e. conf >= 230, and
++     * takes the MINIMUM defocus over those cells. persist.camera.talkman.pdafconf
++     * (default off -> exact Windows behaviour) lowers the per-cell gate and
++     * replaces "minimum over cells" by a robust consensus (see
++     * af_pd_aggregate_vectors): a lower gate with the stock minimum picks the
++     * most negative outlier and overshoots by +60..+80 DAC on real grids. */
+     AF_PD_NIPS_MIN_CONFIDENCE = 230,
++    AF_PD_OPTIN_MIN_CONFIDENCE = 120,
++    AF_PD_MIN_CONF_FLOOR = 40,
++    /* Consensus gate for pdafconf < 230: at least this many cells, and at least
++     * AF_PD_AGG_SUPPORT_PCT percent of them within +-AF_PD_AGG_BAND defocus
++     * units (~DAC) of the confidence-weighted median. */
++    AF_PD_AGG_MIN_CELLS = 3,
++    AF_PD_AGG_BAND = 60,
++    AF_PD_AGG_SUPPORT_PCT = 50,
+ };
+ 
+ enum af_pd_layout {
+@@ -230,22 +251,50 @@
+     return af_pd_rdi_compact_stride(compact, raw, bytes) != 0;
+ }
+ 
++/* Parse persist.camera.talkman.pdafconf:
++ *   "" / "0"   -> stock Windows threshold (230, default)
++ *   "1"        -> calibrated DCC 12 opt-in threshold (120)
++ *   "40".."230"-> explicit minimum confidence threshold
++ * Any other value safely falls back to AF_PD_NIPS_MIN_CONFIDENCE (230). */
++static inline unsigned af_pd_parse_min_confidence(const char *value)
++{
++    if (!value || !value[0] || (value[0] == '0' && !value[1]))
++        return AF_PD_NIPS_MIN_CONFIDENCE;
++    if (value[0] == '1' && !value[1])
++        return AF_PD_OPTIN_MIN_CONFIDENCE;
++    unsigned parsed = 0;
++    for (unsigned i = 0; value[i]; ++i) {
++        if (value[i] < '0' || value[i] > '9' || parsed > 1000u)
++            return AF_PD_NIPS_MIN_CONFIDENCE;
++        parsed = parsed * 10u + (unsigned)(value[i] - '0');
++    }
++    if (parsed < AF_PD_MIN_CONF_FLOOR || parsed > AF_PD_NIPS_MIN_CONFIDENCE)
++        return AF_PD_NIPS_MIN_CONFIDENCE;
++    return parsed;
++}
++
+ /* Diagnostic: cells that carry a phase (not the invalid code -512) and
+- * cells at or above the NIPS confidence threshold, from compact bytes. */
+-static inline void af_pd_compact_census(const uint8_t *compact, unsigned *phase_cells,
+-                                        unsigned *confident)
++ * cells at or above min_conf, from compact bytes. */
++static inline void af_pd_compact_census_min(const uint8_t *compact, unsigned min_conf,
++                                            unsigned *phase_cells, unsigned *confident)
+ {
+     unsigned phased = 0, strong = 0;
+     for (unsigned i = 1; i <= AF_PD_CELLS; ++i) {
+         const uint8_t *p = compact + 4 * i;
+         const int code = (p[1] << 2) | (p[2] >> 6);
+         phased += code != 512;
+-        strong += code != 512 && p[0] >= AF_PD_NIPS_MIN_CONFIDENCE;
++        strong += code != 512 && p[0] >= min_conf;
+     }
+     *phase_cells = phased;
+     *confident = strong;
+ }
+ 
++static inline void af_pd_compact_census(const uint8_t *compact, unsigned *phase_cells,
++                                        unsigned *confident)
++{
++    af_pd_compact_census_min(compact, AF_PD_NIPS_MIN_CONFIDENCE, phase_cells, confident);
++}
++
+ static inline struct af_pd_cell af_pd_decode_cell(const uint8_t *p)
+ {
+     const int phase = (p[1] << 2) | (p[2] >> 6);
+@@ -361,13 +410,13 @@
+     return raw / 8192 - (raw < 0 && raw % 8192 != 0);
+ }
+ 
+-/* 3152/3153 in the Clark resolution tables. Wide uses the existing
+- * Clark calibration coordinates. Full uses the full-readout ROI origin. */
++/* 3152/3153 in the Clark resolution tables (see AF_PD_FULL_Y0): the full-frame
++ * layouts use y0=88, the WIDE mode and the legacy (WIDE-only) path y0=224. */
+ static inline int af_pd_window_y0(enum af_pd_layout layout)
+ {
+     return (layout == AF_PD_LAYOUT_FULL ||
+             layout == AF_PD_LAYOUT_FULL_WIN_5344 ||
+-            layout == AF_PD_LAYOUT_FULL_WIN_4992) ? 88 : AF_PD_CLARK_Y0;
++            layout == AF_PD_LAYOUT_FULL_WIN_4992) ? AF_PD_FULL_Y0 : AF_PD_WIDE_Y0;
+ }
+ 
+ static inline int af_pd_window_valid(int col, int row, enum af_pd_layout layout)
+@@ -477,26 +526,179 @@
+     af_pd_windows_vectors_at(out, grid, slopes, AF_PD_LAYOUT_LEGACY);
+ }
+ 
++struct af_pd_rep {
++    unsigned col, row;
++    unsigned src_col, src_row;
++    int phase, raw_phase;
++    uint8_t confidence;
++    unsigned tier; /* 1=central 4x4, 2=central 8x6, 3=full 16x12, 0=none */
++};
++
++/* Select a representative valid cell for PDAF_SHADOW diagnostics instead of
++ * reading only cell (8,6), which returns hardware invalid -512 whenever that
++ * single patch falls on a smooth surface. Prefers central 4x4 (c=6..9,r=4..7),
++ * then central 8x6 (c=4..11,r=3..8), then full valid 16x12, maximizing
++ * confidence (tie-breaking on proximity to (8,6)). */
++static inline int af_pd_select_representative(const struct af_pd_grid *grid,
++    enum af_pd_layout layout, int sw_flip180, struct af_pd_rep *out)
++{
++    static const int bounds[3][4] = {
++        { 6, 9, 4, 7 },
++        { 4, 11, 3, 8 },
++        { 0, AF_PD_COLUMNS - 1, 0, AF_PD_ROWS - 1 },
++    };
++    const unsigned def_col = 8, def_row = 6;
++    const unsigned def_sc = sw_flip180 ? (AF_PD_COLUMNS - 1 - def_col) : def_col;
++    const unsigned def_sr = sw_flip180 ? (AF_PD_ROWS - 1 - def_row) : def_row;
++    *out = (struct af_pd_rep){
++        .col = def_col, .row = def_row, .src_col = def_sc, .src_row = def_sr,
++        .phase = -512, .raw_phase = -512, .confidence = 0, .tier = 0
++    };
++    if (!grid)
++        return 0;
++    for (unsigned t = 0; t < 3; ++t) {
++        int found = 0;
++        unsigned best_conf = 0, best_dist = 999u;
++        struct af_pd_rep best = *out;
++        for (int row = bounds[t][2]; row <= bounds[t][3]; ++row) {
++            for (int col = bounds[t][0]; col <= bounds[t][1]; ++col) {
++                const int sc = sw_flip180 ? (AF_PD_COLUMNS - 1 - col) : col;
++                const int sr = sw_flip180 ? (AF_PD_ROWS - 1 - row) : row;
++                if (!af_pd_window_valid(sc, sr, layout))
++                    continue;
++                const struct af_pd_cell *cell = grid->cells + sr * AF_PD_COLUMNS + sc;
++                if (cell->phase == -512)
++                    continue;
++                const unsigned dist = (unsigned)(col >= 8 ? col - 8 : 8 - col) +
++                                      (unsigned)(row >= 6 ? row - 6 : 6 - row);
++                if (!found || cell->confidence > best_conf ||
++                    (cell->confidence == best_conf && dist < best_dist)) {
++                    found = 1;
++                    best_conf = cell->confidence;
++                    best_dist = dist;
++                    best = (struct af_pd_rep){
++                        .col = (unsigned)col, .row = (unsigned)row,
++                        .src_col = (unsigned)sc, .src_row = (unsigned)sr,
++                        .phase = sw_flip180 ? -cell->phase : cell->phase,
++                        .raw_phase = cell->phase,
++                        .confidence = cell->confidence,
++                        .tier = t + 1u,
++                    };
++                }
++            }
++        }
++        if (found) {
++            *out = best;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++struct af_pd_agg {
++    unsigned cells;   /* candidate cells (valid window, conf >= min_conf) */
++    unsigned support; /* candidates within AF_PD_AGG_BAND of the median */
++    int32_t median;   /* confidence-weighted median defocus (valid if accepted) */
++    int accepted;
++};
++
++/* Cell filter shared by the stock and the consensus path: invalid phase code,
++ * window outside the sensor readout, or (unless win_unclamped) a target that
++ * leaves [lens_min, lens_max]. */
++static inline int af_pd_cell_excluded(const struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout,
++    int sw_flip180, int win_unclamped, int col, int row)
++{
++    const int src_col = sw_flip180 ? (AF_PD_COLUMNS - 1 - col) : col;
++    const int src_row = sw_flip180 ? (AF_PD_ROWS - 1 - row) : row;
++    const unsigned i = col * AF_PD_ROWS + row;
++    const int target = (int)physical - vectors->defocus[i];
++    const int out_of_range = !win_unclamped &&
++        (target < (int)talkman_af_lens_min() || target > (int)talkman_af_lens_max());
++    return grid->cells[src_row * AF_PD_COLUMNS + src_col].phase == -512 ||
++           !af_pd_window_valid(src_col, src_row, layout) || out_of_range;
++}
++
++/* pdafconf < 230: reduce the cells with conf >= min_conf to ONE consensus cell
++ * that the unmodified Windows consumer (0x4f1dd4, minimum over conf > 0xe5) then
++ * picks. Real S6/S7/V0 grids: the per-cell target error shrinks monotonically
++ * with the confidence byte (conf >= 230: IQR +-25 DAC, 100..229: +-45, < 100:
++ * +-60 with +-200 tails), so the minimum over many mid-confidence cells is a
++ * biased outlier while their weighted median is not. Returns 1 (usable) or 0. */
++static inline unsigned af_pd_aggregate_vectors(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout,
++    int sw_flip180, int win_unclamped, unsigned min_conf, struct af_pd_agg *info)
++{
++    unsigned idx[AF_PD_CELLS], n = 0;
++    struct af_pd_agg local = {0, 0, 0, 0};
++    for (int col = 0; col < AF_PD_COLUMNS; ++col)
++        for (int row = 0; row < AF_PD_ROWS; ++row) {
++            const unsigned i = col * AF_PD_ROWS + row;
++            if (!af_pd_cell_excluded(vectors, grid, physical, layout, sw_flip180,
++                                     win_unclamped, col, row) &&
++                vectors->confidence[i] >= min_conf)
++                idx[n++] = i;
++        }
++    local.cells = n;
++    /* insertion sort by defocus (n <= 192) */
++    for (unsigned a = 1; a < n; ++a) {
++        const unsigned v = idx[a];
++        unsigned b = a;
++        while (b && vectors->defocus[idx[b - 1]] > vectors->defocus[v]) {
++            idx[b] = idx[b - 1];
++            --b;
++        }
++        idx[b] = v;
++    }
++    unsigned chosen = 0, total = 0, acc = 0;
++    for (unsigned a = 0; a < n; ++a)
++        total += vectors->confidence[idx[a]];
++    for (unsigned a = 0; a < n; ++a) {
++        acc += vectors->confidence[idx[a]];
++        if (2 * acc >= total) {
++            chosen = idx[a];
++            break;
++        }
++    }
++    if (n >= AF_PD_AGG_MIN_CELLS) {
++        local.median = vectors->defocus[chosen];
++        for (unsigned a = 0; a < n; ++a) {
++            const int32_t d = vectors->defocus[idx[a]] - local.median;
++            local.support += (d < 0 ? -d : d) <= AF_PD_AGG_BAND;
++        }
++        local.accepted = local.support >= AF_PD_AGG_MIN_CELLS &&
++            local.support * 100u >= n * AF_PD_AGG_SUPPORT_PCT;
++    }
++    for (unsigned i = 0; i < AF_PD_CELLS; ++i)
++        vectors->confidence[i] = 0;
++    if (local.accepted)
++        vectors->confidence[chosen] = AF_PD_NIPS_MIN_CONFIDENCE;
++    if (info)
++        *info = local;
++    return local.accepted;
++}
++
+ /* Keep NIPS selection, filtering invalid cells. When win_unclamped != 0
+  * (pdafwin=1), do not drop cells whose target = physical - defocus overshoots
+  * [lens_min, lens_max]: Windows MFT 0x10032514 and NIPS 0x4f1dd4 pass all
+- * valid cells and let 0x4e5f48 clamp the final jump target to [far, near]. */
+-static inline unsigned af_pd_limit_vectors_ex(struct af_pd_vectors *vectors,
++ * valid cells and let 0x4e5f48 clamp the final jump target to [far, near].
++ * min_conf == 230 (default) is the unmodified Windows selection; a lower
++ * min_conf (opt-in pdafconf) switches to af_pd_aggregate_vectors(). */
++static inline unsigned af_pd_limit_vectors_conf(struct af_pd_vectors *vectors,
+     const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout,
+-    int sw_flip180, int win_unclamped)
++    int sw_flip180, int win_unclamped, unsigned min_conf)
+ {
++    if (min_conf < AF_PD_MIN_CONF_FLOOR || min_conf > AF_PD_NIPS_MIN_CONFIDENCE)
++        min_conf = AF_PD_NIPS_MIN_CONFIDENCE;
++    if (min_conf < AF_PD_NIPS_MIN_CONFIDENCE)
++        return af_pd_aggregate_vectors(vectors, grid, physical, layout, sw_flip180,
++                                       win_unclamped, min_conf, NULL);
+     unsigned usable = 0;
+     for (int col = 0; col < AF_PD_COLUMNS; ++col) {
+         for (int row = 0; row < AF_PD_ROWS; ++row) {
+-            const int src_col = sw_flip180 ? (AF_PD_COLUMNS - 1 - col) : col;
+-            const int src_row = sw_flip180 ? (AF_PD_ROWS - 1 - row) : row;
+-            unsigned i = col * AF_PD_ROWS + row;
+-            int target = (int)physical - vectors->defocus[i];
+-            int out_of_range = !win_unclamped &&
+-                (target < (int)talkman_af_lens_min() || target > (int)talkman_af_lens_max());
+-            if (grid->cells[src_row * AF_PD_COLUMNS + src_col].phase == -512 ||
+-                !af_pd_window_valid(src_col, src_row, layout) ||
+-                out_of_range)
++            const unsigned i = col * AF_PD_ROWS + row;
++            if (af_pd_cell_excluded(vectors, grid, physical, layout, sw_flip180,
++                                    win_unclamped, col, row))
+                 vectors->confidence[i] = 0;
+             usable += vectors->confidence[i] >= AF_PD_NIPS_MIN_CONFIDENCE;
+         }
+@@ -504,6 +706,14 @@
+     return usable;
+ }
+ 
++static inline unsigned af_pd_limit_vectors_ex(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout,
++    int sw_flip180, int win_unclamped)
++{
++    return af_pd_limit_vectors_conf(vectors, grid, physical, layout, sw_flip180,
++                                    win_unclamped, AF_PD_NIPS_MIN_CONFIDENCE);
++}
++
+ static inline unsigned af_pd_limit_vectors_at(struct af_pd_vectors *vectors,
+     const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout)
+ {
+diff '--color=never' -ruN -x '*.orig' -x __pycache__ a/windows_af/af_pdaf_wire.h b/windows_af/af_pdaf_wire.h
+--- a/windows_af/af_pdaf_wire.h	2026-12-12 14:43:19.884679109 +0100
++++ b/windows_af/af_pdaf_wire.h	2026-12-12 14:43:19.885721289 +0100
+@@ -49,6 +49,13 @@
+     return af_pd_property("persist.camera.talkman.pdafwin");
+ }
+ 
++static inline unsigned af_pd_min_confidence(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get("persist.camera.talkman.pdafconf", value);
++    return af_pd_parse_min_confidence(value);
++}
++
+ static inline int af_pd_orient_mode(void)
+ {
+     char value[PROP_VALUE_MAX] = {0};
+diff '--color=never' -ruN -x '*.orig' -x __pycache__ a/windows_af/original_af_worker.c b/windows_af/original_af_worker.c
+--- a/windows_af/original_af_worker.c	2026-12-12 14:43:19.884782298 +0100
++++ b/windows_af/original_af_worker.c	2026-12-12 14:43:19.885846198 +0100
+@@ -56,7 +56,8 @@
+  const unsigned report=++*reports;
+  const int orient=af_pd_orient_mode();
+  const int pd_win=af_pd_win_enabled();
+- if(report==1&&(orient!=AF_PD_ORIENT_DEFAULT||pd_win)){
++ const unsigned min_conf=af_pd_min_confidence();
++ if(report==1&&(orient!=AF_PD_ORIENT_DEFAULT||pd_win||min_conf!=AF_PD_NIPS_MIN_CONFIDENCE)){
+   if(orient!=AF_PD_ORIENT_DEFAULT)
+    __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+      "PDAF_ORIENT worker=%s sw_flip=%d sw_negate=%d",
+@@ -66,6 +67,10 @@
+    __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+      "PDAF_WIN active=1 unclamped_targets=1 ring_ageout=1 full_crop_offset=1 orient=%d",
+      orient);
++  if(min_conf!=AF_PD_NIPS_MIN_CONFIDENCE)
++   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++     "PDAF_CONF minConf=%u stockThreshold=%u mode=consensus minCells=%u band=%u supportPct=%u",
++     min_conf,AF_PD_NIPS_MIN_CONFIDENCE,AF_PD_AGG_MIN_CELLS,AF_PD_AGG_BAND,AF_PD_AGG_SUPPORT_PCT);
+  }
+  /* RE15 diagnostic: persist.camera.talkman.pdafgrid=1 logs the complete
+   * compact grid (header + 192 cells, 772 B) with the lens DAC of this
+@@ -81,33 +86,37 @@
+    for(unsigned i=0;i<PART;++i){hex[2*i]=digits[data[i]>>4];hex[2*i+1]=digits[data[i]&15];}
+    hex[2*PART]='\0';
+    __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+-     "PDAF_GRID frame=%u dac=%u busy=%u layout=%u part=%u hex=%s",
+-     request->frame,request->physical,request->busy,sample->layout,part,hex);
++     "PDAF_GRID frame=%u dac=%u busy=%u layout=%u part=%u hex=%s orient=%d",
++     request->frame,request->physical,request->busy,sample->layout,part,hex,orient);
+   }
+  }
+  if(report>16&&(sample->layout==AF_PD_LAYOUT_LEGACY||report%30))return;
+  struct af_pd_grid grid;
+  if(af_pd_decode(&grid,sample->data,sizeof(sample->data)))return;
+- uint32_t valid=0,peak=0;
++ uint32_t valid=0,peak=0,confident=0,confident_min=0;
+  for(unsigned i=0;i<AF_PD_CELLS;++i){
+   if(grid.cells[i].phase==-512)continue;
+   ++valid;
+   if(grid.cells[i].confidence>peak)peak=grid.cells[i].confidence;
++  if(grid.cells[i].confidence>=AF_PD_NIPS_MIN_CONFIDENCE)++confident;
++  if(grid.cells[i].confidence>=min_conf)++confident_min;
+  }
+- const unsigned col=8,row=6;
+  const int sw_flip=orient==AF_PD_ORIENT_SW_FLIP180;
+- const unsigned src_col=sw_flip?(AF_PD_COLUMNS-1-col):col;
+- const unsigned src_row=sw_flip?(AF_PD_ROWS-1-row):row;
+- const int raw_phase=grid.cells[src_row*AF_PD_COLUMNS+src_col].phase;
+- const int phase=(sw_flip&&raw_phase!=-512)?-raw_phase:raw_phase;
+- const int calibrated=engine->pd_calibrated&&raw_phase!=-512;
+- const int32_t defocus=calibrated?af_pd_window_defocus_q14_orient(engine->pd_slopes,raw_phase,(int)src_col,(int)src_row,sample->layout,sw_flip):0;
++ const unsigned sc86=sw_flip?(AF_PD_COLUMNS-1-8):8;
++ const unsigned sr86=sw_flip?(AF_PD_ROWS-1-6):6;
++ const int raw86=grid.cells[sr86*AF_PD_COLUMNS+sc86].phase;
++ const int cell86_phase=(sw_flip&&raw86!=-512)?-raw86:raw86;
++ struct af_pd_rep rep;
++ af_pd_select_representative(&grid,sample->layout,sw_flip,&rep);
++ const int calibrated=engine->pd_calibrated&&rep.raw_phase!=-512;
++ const int32_t defocus=calibrated?af_pd_window_defocus_q14_orient(engine->pd_slopes,rep.raw_phase,(int)rep.src_col,(int)rep.src_row,sample->layout,sw_flip):0;
+  __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+-   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d dac=%u layout=%u motor=%u orient=%d win=%d fnv=%08x",
++   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d dac=%u layout=%u motor=%u orient=%d win=%d fnv=%08x cell86Phase=%d centerCell=%u/%u centerConf=%u confident=%u confidentMin=%u minConf=%u",
+    request->frame,sample->identity,grid.header[0],grid.header[1],grid.header[2],
+-   grid.header[3],valid,peak,phase,engine->pd_calibrated,defocus,
++   grid.header[3],valid,peak,rep.phase,engine->pd_calibrated,defocus,
+    af_pd_mft_defocus(defocus),request->physical,sample->layout,sample->motor,
+-   orient,pd_win,fnv(sample->data,sizeof(sample->data)));
++   orient,pd_win,fnv(sample->data,sizeof(sample->data)),
++   cell86_phase,rep.col,rep.row,rep.confidence,confident,confident_min,min_conf);
+  if(report<=16)capture_pdaf(request,sample,report);
+ }
+ static int reset_af(struct original_af_engine *e) {
+@@ -294,10 +303,12 @@
+  }
+  uint8_t *control=(uint8_t *)controls;for(unsigned i=0;i<3;++i)control[i]=!!(q->controls&(1u<<i));
+  unsigned pd_available=0, pd_usable=0;
++ struct af_pd_agg pd_agg={0,0,0,0};
+  int32_t pd_min_defocus=INT32_MAX;
+  const int pd_orient=af_pd_orient_mode();
+  const int pd_sw_flip=pd_orient==AF_PD_ORIENT_SW_FLIP180;
+  const int pd_win=af_pd_win_enabled();
++ const unsigned pd_min_conf=af_pd_min_confidence();
+  *(uint8_t *)(s+0x31c)=0;
+  if(phase&&phase->motor&&q->command==2&&!q->busy&&e->pd_calibrated&&af_pd_motor_enabled()&&
+     (phase->layout!=AF_PD_LAYOUT_LEGACY)==af_pd_rdi_enabled()&&
+@@ -306,7 +317,18 @@
+   struct af_pd_vectors vectors;
+   if(!af_pd_decode(&grid,phase->data,sizeof(phase->data))){
+    af_pd_windows_vectors_orient(&vectors,&grid,e->pd_slopes,phase->layout,pd_sw_flip);
+-   pd_usable=af_pd_limit_vectors_ex(&vectors,&grid,q->physical,phase->layout,pd_sw_flip,pd_win);
++   if(pd_min_conf<AF_PD_NIPS_MIN_CONFIDENCE)
++    pd_usable=af_pd_aggregate_vectors(&vectors,&grid,q->physical,phase->layout,pd_sw_flip,pd_win,pd_min_conf,&pd_agg);
++   else
++    pd_usable=af_pd_limit_vectors_conf(&vectors,&grid,q->physical,phase->layout,pd_sw_flip,pd_win,pd_min_conf);
++   if(pd_min_conf<AF_PD_NIPS_MIN_CONFIDENCE&&!pd_usable){
++    static unsigned rejects;
++    if(rejects++<16||rejects%120==0)
++     __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++       "PDAF_AGG_REJECT frame=%u physical=%u minConf=%u aggCells=%u aggSupport=%u aggMedian=%d reason=%s",
++       q->frame,q->physical,pd_min_conf,pd_agg.cells,pd_agg.support,pd_agg.median,
++       pd_agg.cells<AF_PD_AGG_MIN_CELLS?"too-few-cells":"no-consensus");
++   }
+    if(pd_usable||pd_win){
+     if(pd_usable){
+      for(unsigned i=0;i<AF_PD_CELLS;++i)
+@@ -373,11 +395,12 @@
+                    r->original_result[1]==2))
+   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+       "PDAF_NIPS frame=%u physical=%u confidenceCells=%u minDefocus=%d minDefocusTarget=%d"
+-      " state=%u action=%u resultTarget=%u orient=%d win=%d",
++      " state=%u action=%u resultTarget=%u orient=%d win=%d minConf=%u"
++      " aggCells=%u aggSupport=%u aggMedian=%d",
+       q->frame,q->physical,pd_usable,pd_min_defocus,
+       pd_usable?(int)q->physical-pd_min_defocus:0,
+       r->original_result[0],r->original_result[1],r->original_result[2],
+-      pd_orient,pd_win);
++      pd_orient,pd_win,pd_min_conf,pd_agg.cells,pd_agg.support,pd_agg.accepted?pd_agg.median:0);
+  memcpy(r->window,(const void *)(e->adapter+0x9c),24);
+  memcpy(r->scale_window,(const void *)(e->adapter+0xb8),24);
+  if(!r->h||r->h>18||!r->v||r->v>14)return 6;

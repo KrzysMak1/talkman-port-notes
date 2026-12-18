@@ -1,0 +1,447 @@
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/eis/talkman_wineis_clark.c	2026-12-06 09:58:41.403370601 +0100
++++ android-19/device/msft/talkman/camera/eis/talkman_wineis_clark.c	2026-12-12 19:54:15.658661817 +0100
+@@ -1,6 +1,7 @@
+ /* ARM32 interposition for the Clark builds listed below. No code-page edits. */
+ #define _GNU_SOURCE
+ #include "talkman_wineis_warp.h"
++#include "talkman_wineis_re16.h"
+ 
+ #include <android/log.h>
+ #include <dlfcn.h>
+@@ -151,6 +152,13 @@
+            value[0] == '1';
+ }
+ 
++static bool re16_eis_enabled(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    return __system_property_get(TALKMAN_RE16_EIS_PROPERTY, value) == 1 &&
++           value[0] == '1';
++}
++
+ static uint32_t word(const void *p, size_t offset)
+ {
+     uint32_t value;
+@@ -191,6 +199,7 @@
+ static wineis_state model;
+ static wineis_geometry clark_geometry;
+ static uint64_t previous_sof, previous_3dr;
++static bool session_re16_eis;
+ static wineis_sample gyro[GYRO_CAPACITY];
+ static unsigned gyro_count;
+ static struct candidate pending;
+@@ -226,20 +235,25 @@
+     const wineis_geometry geometry = {
+         word(config, 0), word(config, 4), word(config, 8), word(config, 12)
+     };
++    bool re16_log = false;
+     pthread_mutex_lock(&state_lock);
+     reset(state);
+     model.output_width = 0;
++    session_re16_eis = false;
+     if (!rc && wineis_warp_geometry(&geometry)) {
+         producer_thread = pthread_self();
+-        /* Same explicit virtual margin and gyro assumptions as the v20 model. */
++        session_re16_eis = re16_eis_enabled();
++        re16_log = session_re16_eis;
+         clark_geometry = geometry;
+         wineis_init(&model, geometry.width, geometry.height,
+-                    geometry.input_width, geometry.height == 1080 ? 1188 : 792, 0.);
++                    geometry.input_width, geometry.height == 1080 ? 1188 : 792,
++                    wineis_re16_virtual_margin(session_re16_eis));
+     }
+     pthread_mutex_unlock(&state_lock);
+-    LOG("WINEISWARP_GEOMETRY input=%ux%u output=%ux%u eligible=%d init=%d",
++    LOG("WINEISWARP_GEOMETRY input=%ux%u output=%ux%u eligible=%d init=%d re16Eis=%d vm=%.3f",
+         geometry.input_width, geometry.input_height, geometry.width, geometry.height,
+-        wineis_warp_geometry(&geometry), rc);
++        wineis_warp_geometry(&geometry), rc, re16_log ? 1 : 0,
++        wineis_re16_virtual_margin(re16_log));
+     return rc;
+ }
+ 
+@@ -296,19 +310,23 @@
+         word(port, IS_VFE_HEIGHT) != geometry.input_height) {
+         return "stats_geometry";
+     }
++    const bool re16 = session_re16_eis;
+     if (!identity || !frame || !sof || sof > UINT64_MAX / 1000 - 100000 ||
+-        period < 32000 || period > 35000) {
++        !wineis_re16_period_valid(period, re16)) {
+         return "timing";
+     }
+-    if (previous_sof && (sof <= previous_sof || sof - previous_sof > 70000)) {
++    if (previous_sof && (sof <= previous_sof ||
++                         sof - previous_sof > wineis_re16_max_sof_gap(period, re16))) {
+         reset(state);
+         wineis_init(&model, geometry.width, geometry.height,
+-                    geometry.input_width, geometry.height == 1080 ? 1188 : 792, 0.);
++                    geometry.input_width, geometry.height == 1080 ? 1188 : 792,
++                    wineis_re16_virtual_margin(re16));
+         return "clock_discontinuity";
+     }
+     previous_sof = sof;
++    const uint32_t fps = wineis_re16_fps(period, re16);
+     uint64_t bounds[4];
+-    if (wineis_bounds(sof * 1000, 30, exposure, previous_3dr, bounds) != WINEIS_OK) {
++    if (wineis_bounds(sof * 1000, fps, exposure, previous_3dr, bounds) != WINEIS_OK) {
+         return "timing";
+     }
+     previous_3dr = bounds[3];
+@@ -322,14 +340,15 @@
+         return "clark_no_matrix";
+     }
+     wineis_result result;
+-    if (wineis_frame(&model, counter_before + 1, exposure, &rs, &dr, &result) ||
+-        result.held || !wineis_c2d_matrix(&geometry, result.matrix, pending.windows)) {
++    const int frame_rc = wineis_frame(&model, counter_before + 1, exposure, &rs, &dr, &result);
++    if (!wineis_re16_accept_result(frame_rc, result.held, re16) ||
++        !wineis_c2d_matrix(&geometry, result.matrix, pending.windows)) {
+         return "matrix";
+     }
+ 
+-    LOG("WINEISWARP_READY identity=%#x frame=%u sofUs=%llu periodUs=%llu rs=%u dr=%u",
++    LOG("WINEISWARP_READY identity=%#x frame=%u sofUs=%llu periodUs=%llu fps=%u rs=%u dr=%u held=%d re16=%d",
+         identity, frame, (unsigned long long)sof, (unsigned long long)period,
+-        rs.count, dr.count);
++        fps, rs.count, dr.count, result.held, re16 ? 1 : 0);
+     pending.identity = identity;
+     pending.frame = frame;
+     pending.geometry = geometry;
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_aec/aec_live.c	2026-12-12 16:52:22.122879356 +0100
++++ android-19/device/msft/talkman/camera/windows_aec/aec_live.c	2026-12-12 20:01:57.613708491 +0100
+@@ -24,6 +24,7 @@
+ #include "gain_stats.h"
+ #include "../windows_gamma/gamma_snapshot.h"
+ #include "../windows_gamma/gamma_live_ev.h"
++#include "../windows_gamma/windows_tone_index.h"
+ #include "../sensors/imx230_long_exposure/native_modes.h"
+ #include "../sensors/imx230_long_exposure/clark_sensor_abi.h"
+ #define LOG(...) __android_log_print(4,"TalkmanWindowsAEC",__VA_ARGS__)
+@@ -46,6 +47,10 @@
+  struct talkman_gain_stats_history gain_stats;
+  uint32_t gain_stats_last_dg;
+  unsigned gain_stats_pending;
++ struct windows_tone_sample tone_ring[8];
++ unsigned tone_ring_head;
++ uint32_t tone_count,tone_last_sequence;
++ unsigned tone_reports;
+ };
+ static struct ae_state state[2];static uint64_t next_epoch;
+ struct fps_input {void *owner;uint32_t min,max;};static struct fps_input fps_inputs[4];
+@@ -84,7 +89,8 @@
+  pthread_mutex_unlock(&guard);
+  return status;
+ }
+-static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;s->gain_stats_pending=0;}
++static void tone_cache_clear(struct ae_state *s){memset(s->tone_ring,0,sizeof(s->tone_ring));s->tone_ring_head=0;s->tone_count=0;s->tone_last_sequence=0;}
++static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;s->gain_stats_pending=0;tone_cache_clear(s);s->tone_reports=0;}
+ static int face_enabled(unsigned profile){
+  char value[PROP_VALUE_MAX]={0};
+  __system_property_get(profile?"persist.camera.talkman.winfrontface":
+@@ -278,7 +284,8 @@
+  pthread_cond_signal(&ready);pthread_mutex_unlock(&guard);
+ }
+ static int reply_valid(const struct talkman_aec_request *q,const struct talkman_aec_reply *r){
+- if(r->magic!=q->magic||r->sequence!=q->sequence||r->frame!=q->statistics.frame||r->profile!=q->profile||r->generation!=q->generation||r->epoch!=q->epoch||r->status||r->reserved||r->factory_base_iso!=(q->profile?110u:80u))return 0;
++ const int reserved_ok=tone_re16_live_enabled()?talkman_aec_tone_reserved_valid(r->reserved):(r->reserved==0);
++ if(r->magic!=q->magic||r->sequence!=q->sequence||r->frame!=q->statistics.frame||r->profile!=q->profile||r->generation!=q->generation||r->epoch!=q->epoch||r->status||!reserved_ok||r->factory_base_iso!=(q->profile?110u:80u))return 0;
+  uint32_t time=get32(r->original_AE,0),dg=get32(r->original_AE,0x1c),iso=get32(r->original_AE,0x44);uint16_t ag;memcpy(&ag,r->original_AE+0x12,2);
+  uint64_t gain=(uint64_t)ag*dg;
+  return time>=q->limits.min_exposure_us&&time<=q->limits.max_exposure_us&&ag>=256&&ag<=q->limits.max_analog_q8&&dg>=256&&dg<=65535&&
+@@ -475,7 +482,7 @@
+  int ev=requested_ev(ctx,(int32_t)get32(ctx,0x12c4)),locked=get32(ctx,0x4808)!=0;if(ev< -18||ev>18)return; /* Windows +-3 EV */
+  pthread_mutex_lock(&guard);struct ae_state *s=state+profile;
+  if(s->owner!=ctx||memcmp(&s->limits,&limits,sizeof(limits))){s->owner=ctx;s->limits=limits;s->face=(struct talkman_front_face){0};invalidate(s);}
+- if(s->ev!=ev){s->ev=ev;s->reports=s->applications=0;++s->generation;s->pending=s->have=0;if(!locked)s->applied=0;}
++ if(s->ev!=ev){s->ev=ev;s->reports=s->applications=0;++s->generation;s->pending=s->have=0;tone_cache_clear(s);if(!locked)s->applied=0;}
+  if(s->locked!=locked)s->applications=0;
+  if(s->locked&&!locked)invalidate(s);s->locked=locked;
+  if((type==2||type==35)&&talkman_windows_aec_mode_v1())LOG("ORIGINAL_AEC_CONTROL profile=%u nativeType=%u nativeReturn=%d locked=%d EVsixths=%d",profile,type,status,locked,ev);
+@@ -516,7 +523,46 @@
+     s->gamma.sequence==r->sequence&&s->gamma.frame==r->frame){
+   s->applied_gamma=s->gamma;s->applied_gamma_time=s->received;
+  }else s->applied_gamma_time=0;
++ int32_t tone_idx=0;
++ const uint32_t aec_sof=get32(out,0x8c);
++ const uint32_t tone_gain_q8=(uint32_t)((uint64_t)ag*dg>>8);
++ if(tone_re16_live_enabled()&&profile==0&&r==&s->result&&!s->ev&&!locked&&s->received&&
++    aec_sof&&(int32_t)(aec_sof-r->frame)>=0&&tone_gain_q8>=256u&&tone_gain_q8<=65536u&&
++    talkman_aec_tone_unpack(r->reserved,&tone_idx)){
++  if(r->sequence!=s->tone_last_sequence){
++   ++s->tone_count;
++   s->tone_last_sequence=r->sequence;
++  }
++  s->tone_ring[s->tone_ring_head]=(struct windows_tone_sample){
++   .epoch=r->epoch,.time_us=s->received,.session=s->session,.profile=profile,
++   .aec_frame=aec_sof,.source_frame=r->frame,.index=tone_idx,
++   .gain_q8=tone_gain_q8,.count=s->tone_count,.settled=settled};
++  s->tone_ring_head=(s->tone_ring_head+1u)&7u;
++  if(s->tone_reports++<16||s->tone_reports%120==0)
++   LOG("RE16_TONE_INDEX profile=%u session=%08x epoch=%llu aecSof=%u sourceFrame=%u index=%d gainQ8=%u count=%u settled=%u",
++       profile,s->session,(unsigned long long)r->epoch,aec_sof,r->frame,tone_idx,tone_gain_q8,s->tone_count,settled);
++ }
+  s->held=*r;s->applied=1;
+  if(s->applications++<24||s->applications%100==0)LOG("ORIGINAL_AEC_APPLIED profile=%u sourceFrame=%u nativeFrame=%u targetUs=%u lines=%u gain=%f nativeISO=%u factoryISO=%u converged=%u lock=%d source=original-116-byte-result",profile,r->frame,get32(out,0x8c),us,lines,gain,iso,get32(r->original_AE,0x44),settled,locked);
+  pthread_mutex_unlock(&guard);
+ }
++EXPORT int talkman_windows_aec_tone_sample_v1(unsigned profile,uint32_t session,uint32_t aec_frame,
++ struct windows_tone_sample *out){
++ if(!tone_re16_live_enabled()||profile>1||!session||!aec_frame||!out||talkman_windows_aec_mode_v1()!=2)return 1;
++ int status=1;
++ pthread_mutex_lock(&guard);
++ const struct ae_state *s=state+profile;
++ if(s->owner&&s->active&&!s->manual&&!s->ev&&!s->locked&&!s->fallback){
++  for(unsigned i=0;i<8;++i){
++   const struct windows_tone_sample *c=&s->tone_ring[(s->tone_ring_head+7u-i)&7u];
++   if(c->epoch&&c->epoch==s->epoch&&c->profile==profile&&
++      c->session==session&&c->aec_frame==aec_frame){
++    *out=*c;
++    status=0;
++    break;
++   }
++  }
++ }
++ pthread_mutex_unlock(&guard);
++ return status;
++}
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_aec/aec_live.h	2026-11-14 09:14:32.607751439 +0100
++++ android-19/device/msft/talkman/camera/windows_aec/aec_live.h	2026-12-12 19:48:30.938176661 +0100
+@@ -11,4 +11,6 @@
+  const struct talkman_exposure_program *program,const void *bg,const void *hist);
+ void talkman_windows_aec_native(void *ctx,unsigned type,const void *parameter,void *out,int status);
+ void talkman_windows_aec_close(void *ctx);
++struct windows_tone_sample;
++int talkman_windows_aec_tone_sample_v1(unsigned profile,uint32_t session,uint32_t aec_frame,struct windows_tone_sample *out);
+ #endif
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_aec/aec_protocol.h	2026-12-12 16:47:30.944174878 +0100
++++ android-19/device/msft/talkman/camera/windows_aec/aec_protocol.h	2026-12-12 19:48:30.926176842 +0100
+@@ -31,6 +31,28 @@
+  uint32_t grid_fnv,factory_base_iso,split_gain_q8[2];
+  uint32_t reserved;
+ };
++/* Optional RE16 live WinCore tone index packed into reply.reserved (keeps 280 B ABI). */
++#define TALKMAN_AEC_TONE_VALID_BIT  0x80000000u
++#define TALKMAN_AEC_TONE_INDEX_MASK 0x0000ffffu
++#define TALKMAN_AEC_TONE_MAX_INDEX  10000u
++static inline uint32_t talkman_aec_tone_pack(float delayed_index){
++ if(!(delayed_index>=0.0f&&delayed_index<=(float)TALKMAN_AEC_TONE_MAX_INDEX))return 0u;
++ uint32_t idx=(uint32_t)(delayed_index+0.5f);
++ if(idx>TALKMAN_AEC_TONE_MAX_INDEX)idx=TALKMAN_AEC_TONE_MAX_INDEX;
++ return TALKMAN_AEC_TONE_VALID_BIT|(idx&TALKMAN_AEC_TONE_INDEX_MASK);
++}
++static inline int talkman_aec_tone_reserved_valid(uint32_t reserved){
++ if(!reserved)return 1;
++ return (reserved&~TALKMAN_AEC_TONE_INDEX_MASK)==TALKMAN_AEC_TONE_VALID_BIT&&
++        (reserved&TALKMAN_AEC_TONE_INDEX_MASK)<=TALKMAN_AEC_TONE_MAX_INDEX;
++}
++static inline int talkman_aec_tone_unpack(uint32_t reserved,int32_t *out_index){
++ if((reserved&~TALKMAN_AEC_TONE_INDEX_MASK)!=TALKMAN_AEC_TONE_VALID_BIT)return 0;
++ uint32_t idx=reserved&TALKMAN_AEC_TONE_INDEX_MASK;
++ if(idx>TALKMAN_AEC_TONE_MAX_INDEX)return 0;
++ if(out_index)*out_index=(int32_t)idx;
++ return 1;
++}
+ _Static_assert(sizeof(struct talkman_aec_limits)==48,"AEC actual limits v1");
+ _Static_assert(sizeof(struct talkman_aec_request)==128760,"AEC request v1");
+ _Static_assert(sizeof(struct talkman_aec_reply)==280,"AEC reply v1");
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_aec/original_aec_engine.h	2026-12-12 16:49:38.727444996 +0100
++++ android-19/device/msft/talkman/camera/windows_aec/original_aec_engine.h	2026-12-12 19:50:37.469214739 +0100
+@@ -41,6 +41,11 @@
+  __system_property_get("persist.camera.talkman.run3aglue",value);
+  return !(value[0]=='0'&&!value[1]);
+ }
++static int original_re16_aec_awb_enabled(void){
++ char value[PROP_VALUE_MAX]={0};
++ __system_property_get("persist.vendor.camera.talkman.re16.aecawb",value);
++ return value[0]=='1'&&!value[1];
++}
+ static int original_bracketing_enabled(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.bracketing",v);return v[0]=='1';}
+ static int original_aec_limits_valid(const struct talkman_aec_limits *l){
+  if(l->version!=1||l->profile>1||!l->min_exposure_us||l->min_exposure_us>l->max_exposure_us||
+@@ -95,7 +100,12 @@
+   * this preserves the original physical AG/DG ranges and factory ISP cap. */
+  int32_t bounds[5]={0,-1,-1,-1,(int32_t)((uint64_t)iso*l->max_total_q8/256u)};
+  if(FN(f3,0x48e490)(s,(uintptr_t)bounds,0))return 8;
+- FN(f3,0x48cc5c)(s,0,0);e->limits=*l;e->run3a=original_run3a_enabled();e->configured=1;return 0;
++ FN(f3,0x48cc5c)(s,0,0);e->limits=*l;e->run3a=original_run3a_enabled();
++ e->wb.re16_controls=original_re16_aec_awb_enabled();
++ __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAEC",
++  "RE16_AEC_AWB_CONTROLS profile=%d enabled=%d control0=%u control1=%u aperture=profile-tuning",
++  front_mode,e->wb.re16_controls,e->wb.re16_controls?0u:1u,e->wb.re16_controls?1u:0u);
++ e->configured=1;return 0;
+ }
+ /* NokiaElfsPlugIn::EnableAutomaticAECBracketing53e550 for mode 0 (Auto) and 1 (OFF),
+  * Windows MFT arguments: TAECBracketingMode 1, ints -1 (the constructor defaults). */
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_aec/original_tone_shadow.h	2026-12-06 09:58:41.417565744 +0100
++++ android-19/device/msft/talkman/camera/windows_aec/original_tone_shadow.h	2026-12-12 20:01:57.624708297 +0100
+@@ -24,11 +24,15 @@
+ typedef int (*tone_bg_fn)(uint32_t *, uint32_t *, const struct tone_bg_descriptor *, unsigned);
+ 
+ static void original_tone_shadow_frame(struct tone_shadow **slot,
+-    const struct talkman_aec_request *q, const struct talkman_aec_reply *reply)
++    const struct talkman_aec_request *q, struct talkman_aec_reply *reply)
+ {
+     struct tone_shadow *s = *slot;
+-    if (!tone_diag_enabled() || q->locked || q->ev_sixths || reply->status ||
+-        q->version != TALKMAN_AEC_VERSION || !q->session ||
++    const int live = tone_re16_live_enabled();
++    const int diag = tone_diag_enabled();
++    const int version_ok = q->version == TALKMAN_AEC_VERSION ||
++        (live && q->profile == 0 && q->version == TALKMAN_AEC_FACE_VERSION);
++    if ((!live && !diag) || (!diag && q->profile != 0) || q->locked || q->ev_sixths || reply->status ||
++        !version_ok || !q->session ||
+         q->program.version != 2 || !q->program.coarse_lines || q->program.integration_shift ||
+         q->statistics.grid.h != 64 || q->statistics.grid.v != 48) {
+         if (s)
+@@ -77,6 +81,10 @@
+     const uint32_t stamp = tone_shadow_lookup(s, frame, &base);
+     const float delayed = FN(tone_lux_fn, 0x64054c)(s->qc);
+     FN(f1, 0x6447f4)((uintptr_t)s->qc);
++    if (live && q->profile == 0)
++        reply->reserved = talkman_aec_tone_pack(delayed);
++    if (!diag)
++        return;
+     TONE_LOG("WIN_TONE_SHADOW profile=%u session=%08x epoch=%llu generation=%u statsFrame=%u statsUs=%llu"
+              " programUs=%llu clock=%u/%u/%u exposureUs=%u lines=%u FLL=%u gainQ8=%u AG=%u sensorDG=%u statsDG=%u"
+              " row=%u donorGain=%u donorLines=%u exactPairs=%u productTies=%u productError=%llu"
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_aec/tone_diag_gate.h	2026-12-06 09:58:41.417670063 +0100
++++ android-19/device/msft/talkman/camera/windows_aec/tone_diag_gate.h	2026-12-12 19:48:30.930176782 +0100
+@@ -3,9 +3,18 @@
+ 
+ #include <sys/system_properties.h>
+ 
++#define TALKMAN_RE16_TONE_IDX_PROPERTY "persist.vendor.camera.talkman.re16.toneidx"
++
++static inline int tone_re16_live_enabled(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    return __system_property_get(TALKMAN_RE16_TONE_IDX_PROPERTY, value) == 1 &&
++        value[0] == '1';
++}
++
+ static inline int tone_diag_enabled(void)
+ {
+-    char value[PROP_VALUE_MAX];
++    char value[PROP_VALUE_MAX] = {0};
+     return __system_property_get("persist.camera.talkman.wintoneidx", value) == 1 &&
+         value[0] == '1' &&
+         __system_property_get("persist.camera.talkman.wintoneidxdiag", value) == 1 &&
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/device/msft/talkman/camera/windows_awb/original_awb_worker.c	2026-12-12 16:47:30.944735243 +0100
++++ android-19/device/msft/talkman/camera/windows_awb/original_awb_worker.c	2026-12-12 20:01:57.630708191 +0100
+@@ -108,8 +108,12 @@
+       q->ae.statistics.analog_q8,q->ae.statistics.digital_q8,
+       *(const uint8_t *)(c->ae.wb.statistics+0x6e),0,ev};
+     }
++    const int tone_live=tone_re16_live_enabled();
++    if(tone_live&&!q->ae.tail_reserved)
++     original_tone_shadow_frame(&c->ae.tone_shadow,&q->ae,&r);
+     if(send(c->fd,&r,sizeof(r),MSG_NOSIGNAL)!=sizeof(r))close_math_client(c);
+-    else if(!q->ae.tail_reserved)original_tone_shadow_frame(&c->ae.tone_shadow,&q->ae,&r);
++    else if(!tone_live&&!q->ae.tail_reserved)
++     original_tone_shadow_frame(&c->ae.tone_shadow,&q->ae,&r);
+    }else close_math_client(c);
+   }
+   if(pollers[0].revents&POLLIN){
+--- camera-re16-20261211/rear-fix/neon-p3/orig/android-19/vendor/msft/talkman/talkman_ltm_chromatix.c	2026-11-29 20:33:25.024678252 +0100
++++ android-19/vendor/msft/talkman/talkman_ltm_chromatix.c	2026-12-12 19:52:25.103484988 +0100
+@@ -29,9 +29,44 @@
+     memcpy(talkman_chromatix_data + 0x117b0 - 0x3004, set_a, sizeof(set_a));
+ }
+ 
++static void configure_bpc44(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    if (__system_property_get("persist.vendor.camera.talkman.re16.bpc44", value) != 1 ||
++        value[0] != '1')
++        return;
++
++    /* Verified Windows qccamrearsensor_primarySMIApp8992.sys @ 0x502f8 (59476 B
++     * common ISP Chromatix) + Clark libmmcamera_isp_bpc44.so disassembly:
++     * BPC44 (+0x3c98..+0x3ccf) and paired BCC44 (+0x3cd8..+0x3d0f).
++     * control=1 (gain), gain=4.0..4.2, lux=354..394,
++     * BPC fmin/fmax=[32,96,32,64], BCC fmin/fmax=[32,96,32,96],
++     * normal & lowlight hot/cold offsets=(20,2)x4. */
++    static const uint32_t win_bpc44[14] = {
++        1u, 0x40800000u, 0x40866666u, 354u, 394u,
++        0x40206020u,
++        0x00020014u, 0x00020014u, 0x00020014u, 0x00020014u,
++        0x00020014u, 0x00020014u, 0x00020014u, 0x00020014u,
++    };
++    static const uint32_t win_bcc44[14] = {
++        1u, 0x40800000u, 0x40866666u, 354u, 394u,
++        0x60206020u,
++        0x00020014u, 0x00020014u, 0x00020014u, 0x00020014u,
++        0x00020014u, 0x00020014u, 0x00020014u, 0x00020014u,
++    };
++    memcpy(talkman_chromatix_data + 0x3c98, win_bpc44, sizeof(win_bpc44));
++    memcpy(talkman_chromatix_data + 0x3cd8, win_bcc44, sizeof(win_bcc44));
++}
++
++static void configure_chromatix(void)
++{
++    configure_ltm();
++    configure_bpc44();
++}
++
+ __attribute__((visibility("default")))
+ void *load_chromatix(void)
+ {
+-    pthread_once(&init, configure_ltm);
++    pthread_once(&init, configure_chromatix);
+     return talkman_chromatix_data;
+ }
+--- /dev/null	2026-12-12 18:56:43.186519819 +0100
++++ android-19/device/msft/talkman/camera/eis/talkman_wineis_re16.h	2026-12-12 19:54:06.103821005 +0100
+@@ -0,0 +1,51 @@
++#ifndef TALKMAN_WINEIS_RE16_H
++#define TALKMAN_WINEIS_RE16_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define TALKMAN_RE16_EIS_PROPERTY "persist.vendor.camera.talkman.re16.eis"
++
++/* Windows qccamcore:0x557120 / 0x5578f8 / 0x438304 video EIS parity helpers:
++ * - virtual_margin = 0.025 (vs 0.0 legacy)
++ * - dynamic FPS from frame period (covers 24/25/30/50/60 fps; 15000..67000 us)
++ * - accept held homography on double margin breach (result.held != 0) */
++static inline double wineis_re16_virtual_margin(bool re16)
++{
++    return re16 ? 0.025 : 0.0;
++}
++
++static inline bool wineis_re16_period_valid(uint64_t period_us, bool re16)
++{
++    if (!re16)
++        return period_us >= 32000u && period_us <= 35000u;
++    return period_us >= 15000u && period_us <= 67000u;
++}
++
++static inline uint32_t wineis_re16_fps(uint64_t period_us, bool re16)
++{
++    if (!re16 || !period_us)
++        return 30u;
++    uint64_t fps = (1000000ull + period_us / 2u) / period_us;
++    if (fps < 15u)
++        fps = 15u;
++    else if (fps > 65u)
++        fps = 65u;
++    return (uint32_t)fps;
++}
++
++static inline uint64_t wineis_re16_max_sof_gap(uint64_t period_us, bool re16)
++{
++    if (!re16)
++        return 70000u;
++    return period_us * 2u + 4000u;
++}
++
++static inline bool wineis_re16_accept_result(int frame_rc, int held, bool re16)
++{
++    if (frame_rc != 0)
++        return false;
++    return re16 ? true : (held == 0);
++}
++
++#endif

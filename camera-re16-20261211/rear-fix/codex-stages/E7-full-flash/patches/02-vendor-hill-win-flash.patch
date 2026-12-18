@@ -1,0 +1,419 @@
+--- a/device/msft/talkman/camera/sensors/hill_flash/Android.mk
++++ b/device/msft/talkman/camera/sensors/hill_flash/Android.mk
+@@ -11,3 +11,14 @@
+ LOCAL_MULTILIB := 32
+ LOCAL_CFLAGS := -Wall -Wextra -Werror -fvisibility=hidden
+ include $(BUILD_SHARED_LIBRARY)
++
++# Talkman E7 (LUKA 29): applies the re16.* props to the Hill kernel parameters (init rc + script).
++# Installed only through libmmcamera_mot_imx230_longexp when TALKMAN_HILL_FLASH=true.
++include $(CLEAR_VARS)
++LOCAL_MODULE := talkman-hill-setup
++LOCAL_MODULE_CLASS := EXECUTABLES
++LOCAL_MODULE_SUFFIX := .sh
++LOCAL_SRC_FILES := talkman-hill-setup.sh
++LOCAL_VENDOR_MODULE := true
++LOCAL_INIT_RC := talkman-hill-flash.rc
++include $(BUILD_PREBUILT)
+--- /dev/null
++++ b/device/msft/talkman/camera/sensors/hill_flash/talkman-hill-setup.sh
+@@ -0,0 +1,56 @@
++#!/vendor/bin/sh
++# Talkman E7 (LUKA 29): applies the persist.vendor.camera.talkman.re16.* props to the Hill flash kernel
++# parameters (variant kernel TALKMAN_HILL_FLASH=1).  Started by talkman-hill-flash.rc when
++#   persist.vendor.camera.talkman.re16.hillflash=1   (boot / change)   or   ...re16.hillapply=1
++# Does nothing (exit 0) without the variant kernel or with hillflash!=1.
++# Order matters: stage 0 -> NVM read -> table -> parameters -> stage LAST (nothing may light before).
++P=persist.vendor.camera.talkman.re16
++M=/sys/module/msm_flash/parameters
++H=/sys/module/hill/parameters
++LOCK=/dev/talkman-hill-setup.lock
++L() { /system/bin/log -t talkman-hill "$*"; }
++get() { v=$(getprop $P.$1); if [ -n "$v" ]; then echo "$v"; else echo "$2"; fi; }
++put() { [ -e "$2" ] && echo "$1" > "$2" 2>/dev/null || L "cannot write $1 to $2"; }
++
++[ "$(get hillflash 0)" = 1 ] || exit 0
++[ -e $M/hill_stage ] || { L "variant kernel absent: no $M/hill_stage"; exit 0; }
++mkdir $LOCK 2>/dev/null || { L "another instance is running"; exit 0; }
++trap 'rmdir $LOCK' EXIT
++[ "$(get hillapply 0)" = 1 ] && setprop $P.hillapply 0
++
++# 1. nothing may be lit while we configure
++put 0 $M/hill_stage
++put 0 $M/hill_win_mode
++
++# 2. NVM (Windows reads it at every start, in power-up state; hill_stage must be 0)
++if [ "$(get hillnvm 1)" = 1 ] && [ -e $M/hill_nvm_dump ]; then
++    echo 1 > $M/hill_nvm_dump 2>/dev/null || L "hill_nvm_dump failed"
++    L "nvm: $(cut -c1-40 $M/hill_nvm 2>/dev/null)"
++fi
++
++# 3. B table (generated on the PC by tools/hill_btable.py for THIS unit's NVM; kernel validates it)
++T=$(get flashtable /data/vendor/camera/hill_btable.txt)
++if [ -r "$T" ]; then
++    cat "$T" > $M/hill_win_table 2>/dev/null && L "table loaded from $T" || L "table REJECTED by the kernel ($T)"
++else
++    L "no table file $T (flash profile stays denied)"
++fi
++
++# 4. parameters (defaults = the safe ones)
++put "$(get flashcap 150)" $M/flash_cap_ma_total
++put "$(get flashms 8)" $M/hill_win_ms
++put "$(get torchwin 1)" $M/hill_win_torch_level
++put "$(get flashprime 1)" $M/hill_win_prime
++put "$(get flashsof 0)" $M/flash_sof_sync
++put "$(get torchmax 1)" $H/max_level
++put "$(get flashreqnvm 1)" $M/hill_win_require_nvm
++a=$(get flashack "")
++[ -n "$a" ] && put "$a" $M/hill_win_ack
++put "$(get flashmode 0)" $M/hill_win_mode
++# the only HAL-writable knob: it just selects a table row
++chmod 0666 $M/hill_win_target 2>/dev/null
++
++# 5. stage LAST: 1 = torch (tile) only; 2 = flash too (procedure step)
++put "$(get hillstage 1)" $M/hill_stage
++L "applied: stage=$(cat $M/hill_stage) mode=$(cat $M/hill_win_mode) $(cat $M/hill_win_status 2>/dev/null)"
++exit 0
+--- /dev/null
++++ b/device/msft/talkman/camera/sensors/hill_flash/talkman-hill-flash.rc
+@@ -0,0 +1,6 @@
++# Talkman E7 (LUKA 29): Hill flash setup (variant kernel only; the script exits when it is absent)
++on property:persist.vendor.camera.talkman.re16.hillflash=1
++    exec_background - root root -- /vendor/bin/talkman-hill-setup.sh
++
++on property:persist.vendor.camera.talkman.re16.hillapply=1
++    exec_background - root root -- /vendor/bin/talkman-hill-setup.sh
+--- a/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
++++ b/device/msft/talkman/camera/sensors/imx230_long_exposure/Android.mk
+@@ -12,7 +12,7 @@
+ LOCAL_MODULE_SYMLINKS := libmmcamera_mot_imx230.so
+ # E6 (LUKA 29): the Hill flash library is installed only with the variant.
+ ifeq ($(TALKMAN_HILL_FLASH),true)
+-LOCAL_REQUIRED_MODULES := libflash_hill
++LOCAL_REQUIRED_MODULES := libflash_hill talkman-hill-setup
+ endif
+ include $(BUILD_SHARED_LIBRARY)
+ else
+--- a/device/msft/talkman/camera/QCamera2/util/QCameraTorch.cpp
++++ b/device/msft/talkman/camera/QCamera2/util/QCameraTorch.cpp
+@@ -35,6 +35,7 @@
+ #include <utils/Log.h>
+ 
+ #include "QCameraTorch.h"
++#include "talkman_flash_logic.h"
+ 
+ namespace qcamera {
+ 
+@@ -90,7 +91,11 @@
+     const bool hill = useHillTorch();
+     const char *path = hill ? HILL_BRIGHTNESS : TORCH_BRIGHTNESS;
+     /* Hill: brightness 1 = the lowest level that emits (hill.c maps 1..255 onto levels 1..7). */
+-    int level = on ? (hill ? 1 : readInt(TORCH_MAX_BRIGHTNESS, 255)) : 0;
++    /* E7: level from persist.vendor.camera.talkman.re16.torchlevel (default 1 = brightness 1, as in E6);
++     * the kernel still caps it (hill.max_level, default 1) */
++    int level = on ? (hill ? talkman_flash::torch_brightness_for_level(
++                        property_get_int32("persist.vendor.camera.talkman.re16.torchlevel", 1))
++                    : readInt(TORCH_MAX_BRIGHTNESS, 255)) : 0;
+     int fd = open(path, O_WRONLY | O_CLOEXEC);
+     if (fd < 0) {
+         int err = errno;
+@@ -111,6 +116,36 @@
+     return 0;
+ }
+ 
++static const char HILL_WIN_TARGET[] = "/sys/module/msm_flash/parameters/hill_win_target";
++static const char HILL_WIN_MIX[] = "/sys/module/msm_flash/parameters/hill_win_mix";
++
++int32_t QCameraTorch::setFlashTarget(int rg, int bg)
++{
++    char buf[32];
++    int fd = open(HILL_WIN_TARGET, O_WRONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return -errno;
++    }
++    int len = snprintf(buf, sizeof(buf), "%d %d\n", rg, bg);
++    ssize_t n = write(fd, buf, len);
++    int err = (n < 0) ? errno : 0;
++    close(fd);
++    ALOGI("%s: hill_win_target %d %d -> %s", __func__, rg, bg, err ? strerror(err) : "ok");
++    return err ? -err : 0;
++}
++
++bool QCameraTorch::getFlashMix(int *rg, int *bg)
++{
++    char buf[32] = {0};
++    int fd = open(HILL_WIN_MIX, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        return false;
++    }
++    ssize_t n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    return n > 0 && sscanf(buf, "%d %d", rg, bg) == 2 && *rg > 0 && *bg > 0;
++}
++
+ bool QCameraTorch::isTorchOn()
+ {
+     return readInt(useHillTorch() ? HILL_BRIGHTNESS : TORCH_BRIGHTNESS, 0) > 0;
+--- a/device/msft/talkman/camera/QCamera2/util/QCameraTorch.h
++++ b/device/msft/talkman/camera/QCamera2/util/QCameraTorch.h
+@@ -46,6 +46,11 @@
+     /* 0 on success, -errno on failure */
+     static int32_t setTorch(bool on);
+     static bool isTorchOn();
++    /* E7: ambient (R/G*256, B/G*256) for the Hill flash colour mix; only with the Hill kernel
++     * (hill_win_target). 0 on success, -errno on failure, -ENODEV when the node is absent. */
++    static int32_t setFlashTarget(int rg, int bg);
++    /* E7: (R/G*256, B/G*256) of the last Hill flash mixture, false when unavailable */
++    static bool getFlashMix(int *rg, int *bg);
+ };
+ 
+ }; // namespace qcamera
+--- /dev/null
++++ b/device/msft/talkman/camera/QCamera2/util/talkman_flash_logic.h
+@@ -0,0 +1,84 @@
++/* SPDX-License-Identifier: Apache-2.0
++ * Talkman E7 (LUKA 29): pure helper logic of the Hill flash HAL part.  Header-only, host-tested
++ * (codex-stages/E7-full-flash/tests/flash_logic_test.cpp).  Everything here is used only when
++ * persist.vendor.camera.talkman.re16.<prop> is set (default 0 = unchanged behaviour).
++ *
++ * Provenance / status of each formula (see RAPORT E7):
++ *  - preflash_frame_limit: 1:1 with Windows (qccamcore 0x64469c, E6c: timeout when the frame
++ *    counter exceeds 1.5*preview_fps + 3).
++ *  - auto_dark: Windows AUTO rule (0x63ceb4, E6c): LED lamp when lux_idx >= threshold.
++ *    HYPOTHESIS (not proven): threshold = iFlashUseThreshold = 250.
++ *  - lux_idx_est: NOT 1:1. The HAL has no lux_idx; it is estimated from the AEC exposure
++ *    (E = exp_time * iso/50) with the 1.03 step per index of the Qualcomm exposure table
++ *    (E6c: bias table luma/1.03^dIdx), anchored so that the previous HAL heuristic
++ *    (exp 30 ms at ISO 400) equals index 250.  Heuristic.
++ *  - target (RG,BG) from AWB gains: R/G of the illuminant = g_gain/r_gain (x256), same units as the
++ *    solver 0x42dcfc inputs (E6c).  cct_to_target: 13 points of the Planckian locus as seen
++ *    by the sensor curves of the Windows driver (values of calib/hill-b-*.md), interpolated.
++ */
++#ifndef TALKMAN_FLASH_LOGIC_H
++#define TALKMAN_FLASH_LOGIC_H
++
++#include <math.h>
++
++namespace talkman_flash {
++
++static inline float lux_idx_est(float exp_time_s, int iso)
++{
++    if (!(exp_time_s > 0.0f) || iso <= 0) return 0.0f;
++    const float e = exp_time_s * (float)iso / 50.0f;
++    const float e_anchor = 0.030f * 400.0f / 50.0f;       /* 0.24 */
++    return 250.0f + logf(e / e_anchor) / logf(1.03f);
++}
++
++static inline bool auto_dark(float lux_idx, float thr) { return lux_idx >= thr; }
++
++/* Windows: preflash times out when frames > 1.5*fps+3  ->  first failing frame count */
++static inline int preflash_frame_limit(float fps)
++{
++    if (!(fps > 1.0f)) fps = 30.0f;
++    return (int)floorf(1.5f * fps + 3.0f) + 1;
++}
++
++static inline bool target_from_gains(float r_gain, float g_gain, float b_gain, int *rg, int *bg)
++{
++    if (!(r_gain > 0.01f) || !(g_gain > 0.01f) || !(b_gain > 0.01f)) return false;
++    float a = 256.0f * g_gain / r_gain, b = 256.0f * g_gain / b_gain;
++    if (a < 40.0f || a > 400.0f || b < 40.0f || b > 400.0f) return false;
++    *rg = (int)(a + 0.5f);
++    *bg = (int)(b + 0.5f);
++    return true;
++}
++
++static inline bool target_from_cct(int cct, int *rg, int *bg)
++{
++    static const int T[13]  = {2300, 2500, 2700, 3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500, 7000, 8000};
++    static const int R[13]  = { 270,  248,  230,  208,  183,  166,  155,  146,  139,  134,  130,  126,  121};
++    static const int B[13]  = {  88,   95,  102,  112,  129,  145,  160,  173,  185,  195,  205,  213,  228};
++    if (cct < 1500 || cct > 12000) return false;
++    if (cct <= T[0]) { *rg = R[0]; *bg = B[0]; return true; }
++    for (int i = 1; i < 13; i++) {
++        if (cct <= T[i]) {
++            const float f = (float)(cct - T[i - 1]) / (float)(T[i] - T[i - 1]);
++            *rg = (int)(R[i - 1] + f * (R[i] - R[i - 1]) + 0.5f);
++            *bg = (int)(B[i - 1] + f * (B[i] - B[i - 1]) + 0.5f);
++            return true;
++        }
++    }
++    *rg = R[12]; *bg = B[12];
++    return true;
++}
++
++/* inverse of hill.c hill_level_from_brightness(): level = 1 + (b-1)*6/254 */
++static inline int torch_brightness_for_level(int level)
++{
++    if (level < 1) level = 1;
++    if (level > 7) level = 7;
++    for (int b = 1; b <= 255; b++)
++        if (1 + (b - 1) * 6 / 254 >= level) return b;
++    return 255;
++}
++
++}  // namespace talkman_flash
++
++#endif
+--- a/device/msft/talkman/camera/QCamera2/HAL/QCamera2HWI.cpp
++++ b/device/msft/talkman/camera/QCamera2/HAL/QCamera2HWI.cpp
+@@ -44,6 +44,7 @@
+ #include "QCameraMem.h"
+ #include "QCamera2Factory.h"
+ #include "QCameraTorch.h"
++#include "talkman_flash_logic.h"   /* E7 */
+ #include "TalkmanWindowsSizes.h"
+ 
+ #define MAP_TO_DRIVER_COORDINATE(val, base, scale, offset) \
+@@ -695,6 +696,7 @@
+     /* talkman: flash-mode on/auto on the GPIO LED. Light the scene and let
+      * the AEC settle before any capture frame is requested below. Failure
+      * only means no flash; the capture still goes ahead. */
++    hw->flashTargetWrite();     /* E7: ambient (RG,BG) -> kernel colour-mix table (re16.flashwb) */
+     hw->ledStrobeStart();
+ 
+    /** Added support for Retro-active Frames:
+@@ -3603,8 +3605,20 @@
+         bool dark = mLedStrobe.valid &&
+                 (mLedStrobe.exp_time >= LED_STROBE_AUTO_EXP_TIME) &&
+                 (mLedStrobe.iso >= LED_STROBE_AUTO_ISO);
++        bool autoWin = property_get_bool("persist.vendor.camera.talkman.re16.flashauto", 0) &&
++                mLedStrobe.valid;
++        if (autoWin) {
++            /* E7: Windows AUTO rule: lamp iff lux_idx >= threshold (qccamcore 0x63ceb4).
++             * lux_idx is ESTIMATED from exposure*ISO, threshold 250 is a HYPOTHESIS (E6c). */
++            float lux = talkman_flash::lux_idx_est(mLedStrobe.exp_time, mLedStrobe.iso);
++            float thr = (float)property_get_int32(
++                    "persist.vendor.camera.talkman.re16.flashauto_thr", 250);
++            dark = talkman_flash::auto_dark(lux, thr);
++            ALOGI("TALKMAN_FLASH_AUTO lux_idx_est=%.1f thr=%.0f -> %s", lux, thr,
++                    dark ? "lamp" : "no lamp");
++        }
+         // mFlashNeeded is the daemon AEC's own request (CAM_INTF_META_AEC_INFO)
+-        if (!dark && !mFlashNeeded) {
++        if (!dark && (!mFlashNeeded || autoWin)) {
+             ALOGI("%s: led strobe auto: not needed (exp %.4f s, iso %d, "
+                     "aec valid %d, flash_needed %d)", __func__,
+                     mLedStrobe.exp_time, mLedStrobe.iso, mLedStrobe.valid,
+@@ -3629,6 +3643,14 @@
+     mLedStrobe.stable = false;
+ 
+     int capMs = mParameters.getBurstLEDOnPeriod();
++    /* E7: Windows preflash timeout: frames > 1.5*fps+3 (qccamcore 0x64469c) instead of the fixed ms cap */
++    int capFrames = 0;
++    if (property_get_bool("persist.vendor.camera.talkman.re16.flashpre", 0)) {
++        float fps = mLedStrobe.fps > 1.0f ? mLedStrobe.fps : 30.0f;
++        capFrames = talkman_flash::preflash_frame_limit(fps);
++        capMs = (int)((capFrames + 2) * 1000.0f / fps);
++        ALOGI("TALKMAN_FLASH_PRE fps=%.1f frame_limit=%d cap=%d ms", fps, capFrames, capMs);
++    }
+     ALOGI("%s: led strobe on (mode %d) at frame %u, exp %.4f s, iso %d, "
+             "%d snapshots, wait <= %d ms for AEC", __func__, mode,
+             mLedStrobe.on_frame_idx, mLedStrobe.on_exp_time, mLedStrobe.on_iso,
+@@ -3653,6 +3675,11 @@
+                         mLedStrobe.on_frame_idx + LED_STROBE_MIN_FRAMES) &&
+                 mLedStrobe.reacted && mLedStrobe.stable &&
+                 (mLedStrobe.settled != 0);
++        // E7: Windows "LED pre-flash timeout" (frame counter above the limit)
++        if (capFrames && mLedStrobe.frame_idx >= mLedStrobe.on_frame_idx + (uint32_t)capFrames) {
++            ALOGI("TALKMAN_FLASH_PRE LED pre-flash timeout after %d frames", capFrames);
++            break;
++        }
+         // also leave if something (stopPreview, close) ended the strobe
+         if (converged || (waitRc == ETIMEDOUT) || !mLedStrobe.on) {
+             break;
+@@ -3757,6 +3784,16 @@
+             mLedStrobe.reacted = true;
+         }
+     }
++    {   /* E7: preview fps from the cadence of the AEC reports (one per metadata frame) */
++        nsecs_t now = systemTime(SYSTEM_TIME_MONOTONIC);
++        if (mLedStrobe.last_ns && now > mLedStrobe.last_ns) {
++            float inst = 1e9f / (float)(now - mLedStrobe.last_ns);
++            if (inst > 1.0f && inst < 130.0f) {
++                mLedStrobe.fps = mLedStrobe.fps > 0.0f ? 0.9f * mLedStrobe.fps + 0.1f * inst : inst;
++            }
++        }
++        mLedStrobe.last_ns = now;
++    }
+     mLedStrobe.valid = true;
+     mLedStrobe.frame_idx = frame_idx;
+     mLedStrobe.exp_time = ae.exp_time;
+@@ -3769,6 +3806,39 @@
+ }
+ 
+ /*===========================================================================
++ * FUNCTION   : flashTargetFromAwb / flashTargetWrite   (E7, persist...re16.flashwb)
++ *
++ * DESCRIPTION: ambient colour (R/G*256, B/G*256) from the AWB gains of the preview metadata; at
++ *              take_picture it is written to the Hill kernel table lookup (hill_win_target), which
++ *              picks the 3-LED current mix nearest to it (Windows: algorithm B, 0x42dcfc).
++ *              CCT fallback when the gains are unusable. No-op unless the prop is 1 and the Hill kernel
++ *              node exists. The Windows AWB port has no flash input: the mixture is NOT fed back.
++ *==========================================================================*/
++void QCamera2HardwareInterface::flashTargetFromAwb(const cam_awb_params_t &awb)
++{
++    if (!property_get_bool("persist.vendor.camera.talkman.re16.flashwb", 0)) {
++        return;
++    }
++    int rg = 0, bg = 0;
++    if (talkman_flash::target_from_gains(awb.rgb_gains.r_gain, awb.rgb_gains.g_gain,
++            awb.rgb_gains.b_gain, &rg, &bg) ||
++        talkman_flash::target_from_cct(awb.cct_value, &rg, &bg)) {
++        mFlashTargetRG = rg;
++        mFlashTargetBG = bg;
++    }
++}
++
++void QCamera2HardwareInterface::flashTargetWrite()
++{
++    if (!property_get_bool("persist.vendor.camera.talkman.re16.flashwb", 0)) {
++        return;
++    }
++    if (mFlashTargetRG > 0 && mFlashTargetBG > 0) {
++        QCameraTorch::setFlashTarget(mFlashTargetRG, mFlashTargetBG);
++    }
++}
++
++/*===========================================================================
+  * FUNCTION   : Live_Snapshot_thread
+  *
+  * DESCRIPTION: Seperate thread for taking live snapshot during recording
+--- a/device/msft/talkman/camera/QCamera2/HAL/QCamera2HWI.h
++++ b/device/msft/talkman/camera/QCamera2/HAL/QCamera2HWI.h
+@@ -469,6 +469,8 @@
+     void ledStrobeStop();
+     void ledStrobeFrameReceived();
+     void ledStrobeAecUpdate(uint32_t frame_idx, const cam_3a_params_t &ae);
++    void flashTargetFromAwb(const cam_awb_params_t &awb);   // E7 (re16.flashwb)
++    void flashTargetWrite();                                  // E7 (re16.flashwb)
+ 
+     int32_t getPPConfig(cam_pp_feature_config_t &pp_config, int curCount);
+     static void camEvtHandle(uint32_t camera_handle,
+@@ -588,6 +590,7 @@
+     pthread_t mLiveSnapshotThread;
+     pthread_t mIntPicThread;
+     bool mFlashNeeded;
++    int mFlashTargetRG = 0, mFlashTargetBG = 0;   // E7: ambient (R/G*256, B/G*256), 0 = unknown
+ 
+     // led:flash_torch software strobe state. m_ledStrobeLock guards it: the
+     // metadata callback thread feeds AEC samples while take_picture() waits
+@@ -605,6 +608,8 @@
+         int32_t on_iso;
+         bool reacted;           // AEC changed exposure since the LED went on
+         bool stable;            // exposure unchanged from the previous report
++        nsecs_t last_ns;        // E7: monotonic time of the last AEC report
++        float fps;              // E7: preview frame rate estimated from the report cadence
+     } led_strobe_t;
+     led_strobe_t mLedStrobe;
+     pthread_mutex_t m_ledStrobeLock;
+--- a/device/msft/talkman/camera/QCamera2/HAL/QCamera2HWICallbacks.cpp
++++ b/device/msft/talkman/camera/QCamera2/HAL/QCamera2HWICallbacks.cpp
+@@ -1725,6 +1725,7 @@
+                     awb_params->rgb_gains.r_gain, awb_params->rgb_gains.g_gain,
+                     awb_params->rgb_gains.b_gain);
+         }
++        pme->flashTargetFromAwb(*awb_params);   /* E7: no-op unless re16.flashwb=1 */
+         CDBG_HIGH("%s, metadata for awb params.", __func__);
+         qcamera_sm_internal_evt_payload_t *payload =
+                 (qcamera_sm_internal_evt_payload_t *)

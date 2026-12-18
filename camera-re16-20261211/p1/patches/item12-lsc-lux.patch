@@ -1,0 +1,141 @@
+--- a/windows_lsc/lsc_protocol.h
++++ b/windows_lsc/lsc_protocol.h
+@@ -20,6 +20,9 @@
+ #define COLOR_SRGB_STILL_MAGIC 0x33534343U
+ #define LSC_ORIGINAL_CCT_MAGIC 0x314f534cU
+ #define LSC_ORIGINAL_CCT_META_MAGIC 0x324f534cU
++/* Same 20-byte lsc_request layout; blue_q8 carries IEEE-754 float scene lux. */
++#define LSC_ORIGINAL_CCT_LUX_MAGIC 0x334f534cU
++#define LSC_ORIGINAL_CCT_LUX_META_MAGIC 0x344f534cU
+ struct color_original_request {uint32_t magic,sequence,analog_q8,digital_q8;uint8_t original_awb[112];};
+ _Static_assert(sizeof(struct color_original_request)==128,"original AWB color input");
+ struct color_request {uint32_t magic,sequence,response_q8,analog_q8,digital_q8;};
+--- a/windows_lsc/lsc_client.c
++++ b/windows_lsc/lsc_client.c
+@@ -70,8 +70,16 @@
+   if(!isfinite(output->gains[i])||output->gains[i]<.99f||output->gains[i]>=8.0f)return -1;
+  return 0;
+ }
+-int talkman_lsc_query_sensor(unsigned sensor,const struct lsc_request *input,struct lsc_reply *output){return query_lsc(sensor,input,output,input&&(input->magic==LSC_ORIGINAL_CCT_MAGIC||input->magic==LSC_ORIGINAL_CCT_META_MAGIC)?LSC_ORIGINAL_CCT_MAGIC:LSC_MAGIC);}
+-int talkman_lsc_metadata_query(unsigned sensor,const struct lsc_request *input,struct lsc_reply *output){return query_lsc(sensor,input,output,input&&(input->magic==LSC_ORIGINAL_CCT_MAGIC||input->magic==LSC_ORIGINAL_CCT_META_MAGIC)?LSC_ORIGINAL_CCT_META_MAGIC:LSC_META_MAGIC);}
++static uint32_t lsc_wire_magic(const struct lsc_request *input,int meta) {
++ if(!input)return meta?LSC_META_MAGIC:LSC_MAGIC;
++ if(input->magic==LSC_ORIGINAL_CCT_LUX_MAGIC||input->magic==LSC_ORIGINAL_CCT_LUX_META_MAGIC)
++  return meta?LSC_ORIGINAL_CCT_LUX_META_MAGIC:LSC_ORIGINAL_CCT_LUX_MAGIC;
++ if(input->magic==LSC_ORIGINAL_CCT_MAGIC||input->magic==LSC_ORIGINAL_CCT_META_MAGIC)
++  return meta?LSC_ORIGINAL_CCT_META_MAGIC:LSC_ORIGINAL_CCT_MAGIC;
++ return meta?LSC_META_MAGIC:LSC_MAGIC;
++}
++int talkman_lsc_query_sensor(unsigned sensor,const struct lsc_request *input,struct lsc_reply *output){return query_lsc(sensor,input,output,lsc_wire_magic(input,0));}
++int talkman_lsc_metadata_query(unsigned sensor,const struct lsc_request *input,struct lsc_reply *output){return query_lsc(sensor,input,output,lsc_wire_magic(input,1));}
+ int talkman_lsc_query(const struct lsc_request *input,struct lsc_reply *output){return talkman_lsc_query_sensor(0,input,output);}
+ __attribute__((visibility("default")))
+ int talkman_color_query(unsigned sensor,const struct color_request *input,struct color_reply *output){
+--- a/windows_lsc/lsc_isp_bridge.c
++++ b/windows_lsc/lsc_isp_bridge.c
+@@ -19,7 +19,7 @@
+  const void *context;void *private_state;
+  uint32_t fingerprint;
+  float awb_gains[3];
+- int awb_valid,original_cct_valid;uint32_t original_cct;
++ int awb_valid,original_cct_valid,original_lux_valid;uint32_t original_cct;float original_lux;
+  unsigned reports;
+  uint32_t last_programmed_gain;
+  int metadata_valid;
+@@ -33,6 +33,10 @@
+  char value[PROP_VALUE_MAX]={0};__system_property_get(name,value);
+  return value[0]=='1'&&!value[1];
+ }
++static int re16_lsclux_enabled(void) {
++ char value[PROP_VALUE_MAX]={0};__system_property_get("persist.vendor.camera.talkman.re16.lsclux",value);
++ return !(value[0]=='0'&&!value[1]);
++}
+ static uint32_t measured_gain_q8(unsigned sensor,int *windows_used) {
+  if(windows_used)*windows_used=0;
+  void *handle=dlopen(sensor?"/vendor/lib/libmmcamera_ducati.so":"/vendor/lib/libmmcamera_mot_imx230_longexp.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
+@@ -95,13 +99,15 @@
+   pthread_mutex_lock(&guard);struct state *s=find_context(ctx);uint32_t fp=s?s->fingerprint:0;pthread_mutex_unlock(&guard);
+   unsigned front=fp==0xcb872a85||fp==0xa0973fbe;uint32_t cct;memcpy(&cct,(uint8_t *)data+20,4);
+   struct talkman_applied_wb applied={0};int direct=valid&&!talkman_awb_applied_lookup(front,0,gains,cct,&applied)&&applied.version==1&&cct>=1000&&cct<=20000;
++  float applied_lux=-1.0f;int lux_valid=0;
++  if(direct){memcpy(&applied_lux,applied.original_output+72,sizeof(applied_lux));if(isfinite(applied_lux)&&applied_lux>=0.0f&&applied_lux<=1e7f)lux_valid=1;}
+   pthread_mutex_lock(&guard);s=find_context(ctx);
+   int supported=0;
+   /* Some manual-AE updates contain no AWB measurement (three zeroes).
+    * Preserve the last measured WB until a new valid measurement arrives.
+    * Chromatix registration resets the cache for a new sensor session.
+    */
+-  if(s){if(valid){memcpy(s->awb_gains,gains,sizeof(gains));s->awb_valid=1;s->original_cct_valid=direct;s->original_cct=direct?cct:0;}supported=s->fingerprint==0x352a339e||s->fingerprint==0x519d04c0||((s->fingerprint==0xcb872a85||s->fingerprint==0xa0973fbe)&&prop("persist.camera.talkman.winfrontlsc"));}
++  if(s){if(valid){memcpy(s->awb_gains,gains,sizeof(gains));s->awb_valid=1;s->original_cct_valid=direct;s->original_cct=direct?cct:0;s->original_lux_valid=lux_valid;s->original_lux=lux_valid?applied_lux:-1.0f;}supported=s->fingerprint==0x352a339e||s->fingerprint==0x519d04c0||((s->fingerprint==0xcb872a85||s->fingerprint==0xa0973fbe)&&prop("persist.camera.talkman.winfrontlsc"));}
+   pthread_mutex_unlock(&guard);
+   if(supported&&valid&&prop("persist.camera.talkman.winlsc")) {
+    pthread_mutex_lock((pthread_mutex_t *)((uint8_t *)ctx+0x10));
+@@ -230,7 +236,17 @@
+  float bb=256.f*snapshot.awb_gains[1]/snapshot.awb_gains[2];
+  if(!isfinite(gain)||gain<1.f||gain>255.f||(!snapshot.original_cct_valid&&(rr<31.5f||rr>=512.5f||bb<31.5f||bb>=512.5f))){original(native,command);return;}
+  struct lsc_request request={LSC_MAGIC,0,(unsigned)(rr+.5f),(unsigned)(bb+.5f),(unsigned)(gain*256.f+.5f)};
+- if(snapshot.original_cct_valid){request.magic=LSC_ORIGINAL_CCT_MAGIC;request.red_q8=snapshot.original_cct;request.blue_q8=0;}
++ int use_lux=0;float sent_lux=-1.0f;
++ if(snapshot.original_cct_valid){
++  request.red_q8=snapshot.original_cct;
++  if(re16_lsclux_enabled()&&snapshot.original_lux_valid){
++   request.magic=LSC_ORIGINAL_CCT_LUX_MAGIC;
++   memcpy(&request.blue_q8,&snapshot.original_lux,sizeof(request.blue_q8));
++   use_lux=1;sent_lux=snapshot.original_lux;
++  } else {
++   request.magic=LSC_ORIGINAL_CCT_MAGIC;request.blue_q8=0;
++  }
++ }
+  struct lsc_reply reply,metadata_reply;
+  if(talkman_lsc_query_sensor(front,&request,&reply)){original(native,command);return;}
+  if(talkman_lsc_metadata_query(front,&request,&metadata_reply)){original(native,command);return;}
+@@ -251,6 +267,6 @@
+  if(windows_gain&&(snapshot.reports<24||prop("persist.camera.talkman.lscdiag")))
+   LOG("LSC_GAIN_INPUT sensor=0 source=windows-q8-product gainQ8=%u",request.gain_q8);
+  if(snapshot.reports<24||prop("persist.camera.talkman.lscdiag"))
+-  LOG("CONSUMED_STOCK_LSC sensor=%u WindowsCCT=%u response=%u/%u sensorGainQ8=%u strength=%.6f geometry=%ux%u/%u/%u scale=%u; nativeScaler and realISP44 pack",
+-      front,reply.cct,(unsigned)(rr+.5f),(unsigned)(bb+.5f),request.gain_q8,reply.strength,out_w,out_h,x,y,scale);
++  LOG("CONSUMED_STOCK_LSC sensor=%u WindowsCCT=%u response=%u/%u sensorGainQ8=%u lux=%.2f useLux=%d strength=%.6f geometry=%ux%u/%u/%u scale=%u; nativeScaler and realISP44 pack",
++      front,reply.cct,(unsigned)(rr+.5f),(unsigned)(bb+.5f),request.gain_q8,sent_lux,use_lux,reply.strength,out_w,out_h,x,y,scale);
+ }
+--- a/windows_lsc/full_wb_worker.c
++++ b/windows_lsc/full_wb_worker.c
+@@ -7,11 +7,19 @@
+ #include <android/log.h>
+ #include "original_color_math.h"
+ static int calculate_full_lsc(const struct lsc_request *request,struct lsc_reply *reply) {
+- int direct=request->magic==LSC_ORIGINAL_CCT_MAGIC||request->magic==LSC_ORIGINAL_CCT_META_MAGIC;
++ int direct_lux=request->magic==LSC_ORIGINAL_CCT_LUX_MAGIC||request->magic==LSC_ORIGINAL_CCT_LUX_META_MAGIC;
++ int direct=direct_lux||request->magic==LSC_ORIGINAL_CCT_MAGIC||request->magic==LSC_ORIGINAL_CCT_META_MAGIC;
+  if((!direct&&request->magic!=LSC_MAGIC&&request->magic!=LSC_META_MAGIC)||request->gain_q8<256||request->gain_q8>65535)return 1;
+  int16_t cct=-1;
+- if(direct){if(request->red_q8<1000||request->red_q8>20000||request->blue_q8)return 2;cct=(int16_t)request->red_q8;}
+- else {
++ float lux=-1.0f;
++ if(direct){
++  if(request->red_q8<1000||request->red_q8>20000)return 2;
++  if(direct_lux){
++   memcpy(&lux,&request->blue_q8,sizeof(lux));
++   if(!isfinite(lux)||lux<0.0f||lux>1e7f)return 2;
++  } else if(request->blue_q8)return 2;
++  cct=(int16_t)request->red_q8;
++ } else {
+   if(request->red_q8<32||request->red_q8>512||request->blue_q8<32||request->blue_q8>512)return 1;
+   int16_t response[2]={(int16_t)request->red_q8,(int16_t)request->blue_q8};uint32_t projection[5]={0xffff,0,0,0,0};
+   FN(f3,0x4a785c)((uintptr_t)response,(uintptr_t)projection,awb+0x3a4);
+@@ -19,11 +27,10 @@
+   if(FN(f10,0x4a8048)((uintptr_t)lut,28,256,response[0],256,response[1],~0u,~0u,(uintptr_t)&cct,0))return 2;
+   if(cct<1000||cct>20000)return 3;
+  }
+- /* Native Qualcomm lux_idx is NOT illuminance in lux. Use the original,
+-  * explicitly supported gain-based fallback, never mislabel lux_idx as lux.
+-  */
+- uintptr_t selected=(request->magic==LSC_META_MAGIC||request->magic==LSC_ORIGINAL_CCT_META_MAGIC)?metadata_core:core;
+- if(FN(lsc_frame_fn,0x4d5420)(selected,-1.0f,(uint32_t)cct,request->gain_q8,0,0,
++ /* Real NIPS scene illuminance (LuxLevelFloat from AWB+0x48) activates the
++  * priority-1 DCC 0006/03 lux table in 0x4d5420; -1.0f keeps gain fallback. */
++ uintptr_t selected=(request->magic==LSC_META_MAGIC||request->magic==LSC_ORIGINAL_CCT_META_MAGIC||request->magic==LSC_ORIGINAL_CCT_LUX_META_MAGIC)?metadata_core:core;
++ if(FN(lsc_frame_fn,0x4d5420)(selected,lux,(uint32_t)cct,request->gain_q8,0,0,
+                    (uintptr_t)empty_analysis,0,0,0,0))return 4;
+  const uint8_t *r=(const uint8_t *)(selected+0x5c);
+  if(!r[0x14]||*(uint32_t *)(r+0xc)!=17||*(uint32_t *)(r+0x10)!=13)return 5;

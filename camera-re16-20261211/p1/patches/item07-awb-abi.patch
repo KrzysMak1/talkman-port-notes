@@ -1,0 +1,37 @@
+--- a/windows_awb/windows_awb_bridge.c
++++ b/windows_awb/windows_awb_bridge.c
+@@ -89,6 +89,7 @@
+ }
+ static uint64_t now_us(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return(uint64_t)t.tv_sec*1000000u+t.tv_nsec/1000u;}
+ static int mode(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.windowsawb",v);return v[0]>='1'&&v[0]<='2'&&!v[1]?v[0]-'0':0;}
++static int re16_awb_enabled(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.vendor.camera.talkman.re16.awb",v);return !(v[0]=='0'&&!v[1]);}
+ static int windows_mode(int native){
+  /* Actual Clark cam_wb_mode_type and the original NIPS preset branches.
+   * Custom RGB/OFF, warm fluorescent, twilight/shade and native manual
+@@ -228,7 +229,7 @@
+  if(!bg||!hist||word(bg,0x3cc24))return 5;
+  struct talkman_awb_request q={.magic=TALKMAN_AWB_MAGIC,.version=wb==6?3:TALKMAN_AWB_VERSION,.sequence=++s->sequence,.frame=frame,
+   .exposure_us=exposure_us,.analog_q8=gain.analog_q8,.digital_q8=gain.digital_q8,
+-  .preview_control=1,.gain_cap_q8=256,.windows_mode=wb<0?0u:(uint32_t)wb,.kelvin=wb==6?s->kelvin:0};
++  .preview_control=(uint32_t)(re16_awb_enabled()?0:1),.gain_cap_q8=256,.windows_mode=wb<0?0u:(uint32_t)wb,.kelvin=wb==6?s->kelvin:0};
+  struct talkman_aec_timing timing={0};uint32_t actual_us=0;
+  if(s->ae_manual){
+   if(physical_timing(s->profile,s->start,now,gain.lines,1,&timing))return 13;
+--- a/windows_awb/original_awb_engine.h
++++ b/windows_awb/original_awb_engine.h
+@@ -61,8 +61,13 @@
+ static int original_awb_frame(struct original_awb_engine *e,const struct talkman_awb_request *q,struct talkman_awb_reply *r){
+  int status=original_awb_statistics(e,q);if(status)return status;
+  const struct talkman_awb_grid *g=&q->grid;uintptr_t s=e->statistics;
+- uint64_t effective=(uint64_t)q->exposure_us*q->analog_q8*q->digital_q8/65536u;
+- uint32_t exposure[2]={0,(uint32_t)effective},controls[4]={q->preview_control,0,0,0};
++ /* 0x4977b8 reads exposure[0] as centi-F-number (<=0 uses DCC aperture at
++  * adapter+0x364: 1.90 rear / 2.40 front, matching Windows Run3A) and never
++  * reads exposure[1]. controls[0]==0 (Windows C3AControl+0x18 in VF) enables
++  * NIPS temporal IIR (0x4b99d8) and +0xc8=+0xb8; controls[1]=1 avoids stuck
++  * 21-frame skipping while input+0x13c is unwired. Legacy preview_control=1
++  * keeps {1,0,0,0} for A/B toggle and windows_aec compatibility. */
++ uint32_t exposure[2]={0,0},controls[4]={q->preview_control,q->preview_control==0?1u:0u,0,0};
+  uintptr_t input=FN(f1,0x4942ac)(s);
+  /* Original settings ABI: AWB mode at+ac, Kelvin at+b0. Modes1..5
+   * execute the original factory preset responses. Mode6 original

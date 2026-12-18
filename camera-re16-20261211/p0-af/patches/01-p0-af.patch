@@ -1,0 +1,114 @@
+--- a/windows_af/af_posture.h
++++ b/windows_af/af_posture.h
+@@ -51,11 +51,15 @@
+     if (!isfinite(magnitude_squared) || magnitude_squared < 0.8f * 0.8f ||
+         magnitude_squared > 1.2f * 1.2f)
+         return 0;
+-    /* Experimental device-axis mapping. NIPS consumes Z; screen-up is +Z
+-     * in Android, hence a rear lens pointing up supplies negative Z. */
+-    xyz[0] = x;
+-    xyz[1] = y;
+-    xyz[2] = z;
++    /* NIPS (0x4e6348) adds span * clamp(Z) to the anchor DAC and the NVM span
++     * (1190 -> 1300 on the owner's module) is, by VCM physics, the rear lens
++     * pointing UP: gravity pulls the lens toward the sensor, so more current.
++     * Windows sensors report gravity, not acceleration: screen-down (rear lens up) is +1 on Z, while Android's
++     * accelerometer gives -g there. Negate all axes to the Windows
++     * convention (only Z is consumed). */
++    xyz[0] = 0.0f - x; /* not -x: keep +0.0 bytes for a level axis */
++    xyz[1] = 0.0f - y;
++    xyz[2] = 0.0f - z;
+     return 1;
+ }
+ 
+--- a/windows_af/af_pdaf.h
++++ b/windows_af/af_pdaf.h
+@@ -18,6 +18,11 @@
+     AF_PD_CLARK_X0 = 112,
+     AF_PD_CLARK_Y0 = 224,
+     AF_PD_CLARK_PITCH = 320,
++    /* Clark mode 2/5 (5344x3006): sensor rows 504..3511 (reg 0x346 = 504). Its
++     * PD ROI (3150..3157 = 0,112,0,224,320,320) is relative to that output,
++     * 224 + 504 = 728 = 88 + 2 * 320 on the full-frame 320 px lattice. */
++    AF_PD_WIDE_CROP_Y = 504,
++    AF_PD_WIDE_HEIGHT = 3008,
+     AF_PD_SENSOR_WIDTH = 5344,
+     AF_PD_SENSOR_HEIGHT = 4016,
+     AF_PD_NIPS_MIN_CONFIDENCE = 230,
+@@ -341,6 +346,8 @@
+     const struct talkman_native_mode *mode = af_pd_layout_mode(layout);
+     if (mode)
+         return af_pd_native_cell_valid(mode, af_pd_native_geometry(mode), col, row);
++    if (layout == AF_PD_LAYOUT_WIDE)
++        return af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_WIDE_HEIGHT;
+     return af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT;
+ }
+ 
+@@ -355,7 +362,10 @@
+         return af_pd_clark_defocus(slopes, phase, x, y);
+     }
+     const int x = AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
+-    const int y = af_pd_window_y0(layout) + row * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
++    /* The calibration knots are in full-sensor pixels, the PD windows in
++     * output pixels: WIDE is a vertical crop. FULL/LEGACY have no crop. */
++    const int y = (layout == AF_PD_LAYOUT_WIDE ? AF_PD_WIDE_CROP_Y : 0) +
++        af_pd_window_y0(layout) + row * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
+     return af_pd_clark_defocus(slopes, phase, x, y);
+ }
+ 
+--- a/windows_af/af_live_bridge.c
++++ b/windows_af/af_live_bridge.c
+@@ -25,6 +25,7 @@
+ #include "af_lens_command.h"
+ #include "af_lens_frame.h"
+ #include "af_bf_hpf.h"
++#include "af_caf_controls.h"
+ #include "af_measure_cache.h"
+ #include "af_rgb_cache.h"
+ #include "original_af_ae.h"
+@@ -279,7 +280,7 @@
+   s->physical=s->native_modes?
+       talkman_af_dac_from_index(index):talkman_af_range_dac_from_index_legacy(index);
+  struct af_request q={.command=1,.mode=caf?1u:0u,
+-  .controls=caf&&s->runmode==2&&af_video_enabled()?4u:0u};struct af_reply r={0};q.frame=get32(s->object,0x5984);
++  .controls=caf?af_caf_controls(s->runmode,af_video_enabled()):0u};struct af_reply r={0};q.frame=get32(s->object,0x5984);
+  if(exchange(s,&q,&r))return 0;
+  struct af_geometry g;
+  /* Config IDs are the requesting SOF, not arbitrary generation numbers.
+@@ -301,7 +302,7 @@
+  if(move(s,&r,q.frame)){restore(s,out,"initial-actuator-ACK",q.frame);return 1;}
+  publish(s,out,3);
+  if(s->roi_extended)LOG("ORIGINAL_AF_EXTENDED_ROI crop=%d rect=%u/%u/%u/%u",s->cropped,s->roi.x,s->roi.y,s->roi.width,s->roi.height);
+- LOG("ORIGINAL_AF_BEGIN mode=%s controls=%u frame=%u physical=%u ROI=%u/%u/%u/%u grid=%ux%u pixels=%u generation=%u touch=%d requested=%u/%u/%u/%u aux=measured-global-histogram-when-matched",caf?"continuous":"single",caf?(s->runmode==2?4u:0u):1u,q.frame,s->physical,g.left,g.top,g.width,g.height,g.h,g.v,g.pixels,g.generation,s->roi_active,s->roi.x,s->roi.y,s->roi.width,s->roi.height);return 1;
++ LOG("ORIGINAL_AF_BEGIN mode=%s controls=%u frame=%u physical=%u ROI=%u/%u/%u/%u grid=%ux%u pixels=%u generation=%u touch=%d requested=%u/%u/%u/%u aux=measured-global-histogram-when-matched",caf?"continuous":"single",caf?q.controls:1u,q.frame,s->physical,g.left,g.top,g.width,g.height,g.h,g.v,g.pixels,g.generation,s->roi_active,s->roi.x,s->roi.y,s->roi.width,s->roi.height);return 1;
+ }
+ __attribute__((visibility("default")))
+ int talkman_af_set(void *parameter,void *out,void *obj,set_fn original){
+@@ -510,7 +511,7 @@
+  }
+  struct af_request q={.command=2,.frame=frame,.pixels=s->geometry.pixels,.controls=1};struct af_reply r={0};
+  memcpy(&q.bf,bf,sizeof(q.bf));
+- if(s->caf){q.mode=1;q.controls=s->runmode==2?4u:0u;}
++ if(s->caf){q.mode=1;q.controls=af_caf_controls(s->runmode,af_video_enabled());}
+  if(af_measure_attach_hist(s,&q)<0){pthread_mutex_unlock(&guard);return;}
+  if(s->caf&&(!s->rgb_wire||s->rgb_wire->rgb.frame!=frame)){
+   /* Original CAF scene/stability logic needs the same-frame RGB grid. */
+--- /dev/null
++++ b/windows_af/af_caf_controls.h
+@@ -0,0 +1,16 @@
++#ifndef TALKMAN_AF_CAF_CONTROLS_H
++#define TALKMAN_AF_CAF_CONTROLS_H
++
++#include <stdint.h>
++
++/* NIPS3A control bytes (Run3A 0x4526e6..0x452716 from config+0x3c): bit0
++ * HalfPress, bit1 FullPress, bit2 VideoCapture, mutually exclusive. Continuous
++ * AF only ever reports VideoCapture, and only while the opt-in video CAF
++ * (persist.camera.talkman.afvideocaf) is on; begin() and every BF frame must
++ * agree, or the controller sees a mode change mid-session. */
++static inline uint32_t af_caf_controls(uint32_t runmode, int video_enabled)
++{
++    return runmode == 2 && video_enabled ? 4u : 0u;
++}
++
++#endif

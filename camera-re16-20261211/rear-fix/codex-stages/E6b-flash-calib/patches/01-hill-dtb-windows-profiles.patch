@@ -1,0 +1,79 @@
+--- a/kernel/mmo/msm8994/arch/arm64/boot/dts/mmo/compat/make-talkman-hill-dtb.py
++++ b/kernel/mmo/msm8994/arch/arm64/boot/dts/mmo/compat/make-talkman-hill-dtb.py
+@@ -6,6 +6,18 @@
+ GPL-2.0) and for what is the port's own choice (lowest operating points).
+ usage: make-talkman-hill-dtb.py <dtc> <in.dtb> <out.dtb>
+ Environment: TALKMAN_HILL_LOW_LEVEL (default 1), TALKMAN_HILL_HIGH_LEVEL (default 2), 1..7.
++
++E6b (optional, OFF by default): TALKMAN_HILL_PROFILE selects how the LOW/HIGH register tables are built.
++  levels         (default) exactly the E6 behaviour above; the output is byte-identical to the E6 DTB.
++  windows-torch  LOW = the Windows 10 Mobile "assist light" bytes (qccamflash8992.sys 0x409a00, emulated):
++                 02..04=0xC0 (torch level 6), 05=0x19, 06=0, 07=0, 08=0x06.  Brighter than the E6 levels 1/2
++                 and than the upstream torch level 4: NOT a safe default.  HIGH stays as in "levels".
++  windows-flash  HIGH = the Windows main-flash programming (qccamflash8992.sys 0x409b10, emulated):
++                 02..04 = per-LED current in units of 50 mA (TALKMAN_HILL_FLASH_COUNT, 1..24, sum <= 48),
++                 05=0xD9, 06 = droop tier, 07 = safety-timer code from TALKMAN_HILL_FLASH_MS, 08=0xE7.
++                 UNVERIFIED on hardware (flash mode, E0 bits of 08, and the part's reaction are untested here).
++Any profile other than "levels" also requires TALKMAN_HILL_WINDOWS_ACK=1 (deliberate opt-in).
++Provenance of every number: E6b-flash-calib/calib/hill-windows.json.
+ """
+ import os, re, subprocess, sys
+ 
+@@ -16,6 +28,21 @@
+     if not 1 <= lv <= 7:
+         sys.exit("level must be 1..7: %d" % lv)
+ 
++profile = os.environ.get("TALKMAN_HILL_PROFILE", "levels")
++if profile not in ("levels", "windows-torch", "windows-flash"):
++    sys.exit("TALKMAN_HILL_PROFILE must be levels|windows-torch|windows-flash: %s" % profile)
++if profile != "levels" and os.environ.get("TALKMAN_HILL_WINDOWS_ACK") != "1":
++    sys.exit("profile %s needs TALKMAN_HILL_WINDOWS_ACK=1 (values are not calibrated for this unit)" % profile)
++fcount = int(os.environ.get("TALKMAN_HILL_FLASH_COUNT", "1"))
++fms = int(os.environ.get("TALKMAN_HILL_FLASH_MS", "8"))
++if profile == "windows-flash":
++    if not 1 <= fcount <= 24:
++        sys.exit("TALKMAN_HILL_FLASH_COUNT must be 1..24 (Windows per-LED limit 0x18): %d" % fcount)
++    if 3 * fcount > 48:
++        sys.exit("3 x TALKMAN_HILL_FLASH_COUNT exceeds the Windows total limit 0x30")
++    if not 5 <= fms <= 127:
++        sys.exit("TALKMAN_HILL_FLASH_MS must be 5..127 (Windows: below 5 ms the timer code is 0, 128+ saturates at 0x1f): %d" % fms)
++
+ text = subprocess.run([dtc, "-q", "-I", "dtb", "-O", "dts", src],
+                       check=True, stdout=subprocess.PIPE).stdout.decode()
+ 
+@@ -58,6 +85,24 @@
+ 
+ L, H = reg(low), reg(high)
+ seq = lambda cur, en: [(2, cur), (3, cur), (4, cur), (5, 0x19), (6, 0), (7, 0), (8, en)]
++def win_tier(total_mA):
++    # qccamflash8992.sys 0x409c8c..0x409d24 (main flash: droop base 0x58 applies to the pre-flash phase only)
++    if total_mA <= 250: return 0
++    if total_mA <= 1750: return 0
++    if total_mA <= 1900: return 2
++    if total_mA <= 2050: return 4
++    return 6
++
++if profile == "windows-torch":
++    low_seq = [(2, 0xC0), (3, 0xC0), (4, 0xC0), (5, 0x19), (6, 0), (7, 0), (8, 6)]
++else:
++    low_seq = seq(L, 6)
++if profile == "windows-flash":
++    code = ((fms - 4) // 4) + 1 if fms >= 5 else 0
++    code = min(code, 0x1f)
++    high_seq = [(2, fcount), (3, fcount), (4, fcount), (5, 0xD9), (6, win_tier(3 * fcount * 50)), (7, code), (8, 0xE7)]
++else:
++    high_seq = seq(H, 6)
+ props = [
+     "qcom,cci-master = <0x00>;",
+     "qcom,flash-slave-addr = <0x60>;",
+@@ -71,8 +116,8 @@
+     'qcom,gpio-req-tbl-label = "CAM_FLASH_EN";',
+     "qcom,flash-init-setting = /bits/ 16 <0x05 0x00>;",
+     "qcom,flash-off-setting = /bits/ 16 <0x08 0x03 0x05 0x04>;",
+-    "qcom,flash-low-setting = /bits/ 16 <%s>;" % " ".join("0x%02x 0x%02x" % t for t in seq(L, 6)),
+-    "qcom,flash-high-setting = /bits/ 16 <%s>;" % " ".join("0x%02x 0x%02x" % t for t in seq(H, 6)),
++    "qcom,flash-low-setting = /bits/ 16 <%s>;" % " ".join("0x%02x 0x%02x" % t for t in low_seq),
++    "qcom,flash-high-setting = /bits/ 16 <%s>;" % " ".join("0x%02x 0x%02x" % t for t in high_seq),
+ ]
+ new_body = "".join("\t\t\t%s\n" % p for p in props) + body
+ text = text[:m.start(2)] + new_body + text[m.end(2):]
