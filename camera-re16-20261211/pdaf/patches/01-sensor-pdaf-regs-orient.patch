@@ -1,0 +1,381 @@
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/pdaf_sensor_regs.h
+@@ -0,0 +1,200 @@
++/* Optional, default-OFF IMX230 PDAF register/orientation overrides derived from
++ * Windows 0AEACA05.dcc (block 0x0000 / 0xff00..0xff11) and qccamrearsensor
++ * (0x408528 -> 0x411064) vs Clark libmmcamera_mot_imx230.so (RE16 v2).
++ *
++ * Keep plain value tables without pointer relocations so this header remains
++ * safe in both Android shared objects and -nostdlib ARM32 replay probes.
++ */
++#ifndef TALKMAN_PDAF_SENSOR_REGS_H
++#define TALKMAN_PDAF_SENSOR_REGS_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include "clark_sensor_abi.h"
++
++#define TALKMAN_PDAF_ORIENT_PROP      "persist.camera.talkman.pdaforient"
++#define TALKMAN_PDAF_DCCREGS_PROP     "persist.camera.talkman.pdafdccregs"
++#define TALKMAN_PDAF_NOCLARKREGS_PROP "persist.camera.talkman.pdafnoclarkregs"
++
++enum {
++    TALKMAN_PDAF_ORIENT_OFF = 0,
++    TALKMAN_PDAF_ORIENT_HW  = 1, /* write 0x0101=0x03 + output.bayer=0 (BGGR) */
++    TALKMAN_PDAF_ORIENT_SW  = 2, /* sensor unchanged (0x00 RGGB); SW flip/negate in AF */
++};
++
++/* Proven from libmmcamera2_sensor_modules.so:sensor_util_get_fourcc_format (0x6d24):
++ * 0=BGGR (BA81/BG10/bBA8), 1=GBRG, 2=GRBG, 3=RGGB (RGGB/RG10/bRA8). */
++enum {
++    TALKMAN_IMX230_BAYER_BGGR = 0,
++    TALKMAN_IMX230_BAYER_RGGB = 3,
++};
++
++struct talkman_pdaf_reg_kv {
++    uint16_t address;
++    uint16_t value;
++};
++
++/* Windows 0AEACA05.dcc block 0x0000 [351..379] registers absent or differing
++ * in Clark init[0..1] / mode[0..4]. Order preserves Windows block-0 order. */
++static const struct talkman_pdaf_reg_kv talkman_pdaf_dcc_block0_regs[] = {
++    /* Readout / binning / PD block 0x3a21..0x3a39 (absent in Clark) */
++    {0x3a27, 0x01},
++    {0x3a28, 0x01},
++    {0x3a29, 0x00},
++    {0x3a2a, 0x01},
++    {0x3a2b, 0x01},
++    {0x3a2c, 0x01},
++    {0x3a2d, 0x00},
++    {0x3a2e, 0x00},
++    /* 0x6914 toggles 1:1 with 0x31e0 across Windows 0xff00..0xff11 */
++    {0x6914, 0x01},
++    {0x3050, 0x00},
++    {0x6902, 0x00},
++    {0x6915, 0x01},
++    /* Mode control interleaved with 0x3121/0x3123 in Windows block 0 */
++    {0x3000, 0x64},
++    {0x3001, 0x01},
++    {0x3004, 0x00},
++    {0x30a2, 0x00},
++};
++enum {
++    TALKMAN_PDAF_DCC_BLOCK0_COUNT =
++        sizeof(talkman_pdaf_dcc_block0_regs) / sizeof(talkman_pdaf_dcc_block0_regs[0])
++};
++
++/* Non-HDR mode-level overrides so Clark mode[0..4] does not overwrite
++ * 0x3000=0x64 / 0x3001=0x01 / 0x3013=0x00 back to 0x74 / 0x00 / 0x01,
++ * and sets 0x6914=0x01 matching 0x31e0=0x03 in Windows 0xff00..0xff10. */
++static const struct talkman_pdaf_reg_kv talkman_pdaf_dcc_mode_regs[] = {
++    {0x3000, 0x64},
++    {0x3001, 0x01},
++    {0x3013, 0x00},
++    {0x6914, 0x01},
++};
++enum {
++    TALKMAN_PDAF_DCC_MODE_COUNT =
++        sizeof(talkman_pdaf_dcc_mode_regs) / sizeof(talkman_pdaf_dcc_mode_regs[0])
++};
++
++static inline int talkman_pdaf_parse_orient(const char *value)
++{
++    if (!value || value[1] != '\0')
++        return TALKMAN_PDAF_ORIENT_OFF;
++    if (value[0] == '1')
++        return TALKMAN_PDAF_ORIENT_HW;
++    if (value[0] == '2')
++        return TALKMAN_PDAF_ORIENT_SW;
++    return TALKMAN_PDAF_ORIENT_OFF;
++}
++
++/* Seven Clark-only registers in init[1] (0x31a4..0x31a7, 0x31ac..0x31ae) that
++ * never appear in Windows 0AEACA05.dcc or qccamrearsensor_primarySMIApp8992. */
++static inline int talkman_pdaf_is_clark_only_reg(uint16_t address)
++{
++    return (address >= 0x31a4 && address <= 0x31a7) ||
++           (address >= 0x31ac && address <= 0x31ae);
++}
++
++static inline int talkman_pdaf_find_reg(const struct ducati_setting *table, uint16_t address)
++{
++    if (!table || !table->regs)
++        return -1;
++    for (unsigned i = 0; i < table->size; ++i)
++        if (table->regs[i].address == address)
++            return table->regs[i].value;
++    return -1;
++}
++
++static inline int talkman_pdaf_set_reg(struct ducati_setting *table, uint16_t max_entries,
++                                       uint16_t address, uint16_t value)
++{
++    if (!table || !table->regs)
++        return -1;
++    for (unsigned i = 0; i < table->size; ++i) {
++        if (table->regs[i].address == address) {
++            table->regs[i].value = value;
++            return 0;
++        }
++    }
++    if (table->size >= max_entries)
++        return -1;
++    table->regs[table->size++] = (struct ducati_reg){address, value, 0};
++    return 0;
++}
++
++static inline int talkman_pdaf_mode_already_patched(const struct ducati_setting *table,
++                                                    int dcc_regs, int orient_hw)
++{
++    if (dcc_regs) {
++        for (unsigned i = 0; i < TALKMAN_PDAF_DCC_MODE_COUNT; ++i)
++            if (talkman_pdaf_find_reg(table, talkman_pdaf_dcc_mode_regs[i].address) !=
++                (int)talkman_pdaf_dcc_mode_regs[i].value)
++                return 0;
++    }
++    if (orient_hw && talkman_pdaf_find_reg(table, 0x0101) != 0x03)
++        return 0;
++    return 1;
++}
++
++static inline int talkman_pdaf_apply_mode_regs(struct ducati_setting *table, uint16_t max_entries,
++                                               int dcc_regs, int orient_hw)
++{
++    if (dcc_regs) {
++        for (unsigned i = 0; i < TALKMAN_PDAF_DCC_MODE_COUNT; ++i)
++            if (talkman_pdaf_set_reg(table, max_entries,
++                    talkman_pdaf_dcc_mode_regs[i].address,
++                    talkman_pdaf_dcc_mode_regs[i].value))
++                return -1;
++    }
++    if (orient_hw) {
++        if (talkman_pdaf_set_reg(table, max_entries, 0x0101, 0x03))
++            return -1;
++    }
++    return 0;
++}
++
++static inline int talkman_pdaf_apply_init0(struct ducati_setting *table, uint16_t max_entries,
++                                           int dcc_regs, int orient_hw, unsigned *dcc_written)
++{
++    if (dcc_written)
++        *dcc_written = 0;
++    if (dcc_regs) {
++        for (unsigned i = 0; i < TALKMAN_PDAF_DCC_BLOCK0_COUNT; ++i)
++            if (talkman_pdaf_set_reg(table, max_entries,
++                    talkman_pdaf_dcc_block0_regs[i].address,
++                    talkman_pdaf_dcc_block0_regs[i].value))
++                return -1;
++        if (dcc_written)
++            *dcc_written = TALKMAN_PDAF_DCC_BLOCK0_COUNT;
++    }
++    if (orient_hw) {
++        if (talkman_pdaf_set_reg(table, max_entries, 0x0101, 0x03))
++            return -1;
++    }
++    return 0;
++}
++
++static inline int talkman_pdaf_filter_init1(struct ducati_reg *dst, uint16_t max_entries,
++                                            const struct ducati_setting *src,
++                                            uint16_t *out_size, unsigned *skipped)
++{
++    if (!dst || !src || !src->regs || !out_size)
++        return -1;
++    uint16_t count = 0;
++    unsigned dropped = 0;
++    for (unsigned i = 0; i < src->size; ++i) {
++        if (talkman_pdaf_is_clark_only_reg(src->regs[i].address)) {
++            ++dropped;
++            continue;
++        }
++        if (count >= max_entries)
++            return -1;
++        dst[count++] = src->regs[i];
++    }
++    *out_size = count;
++    if (skipped)
++        *skipped = dropped;
++    return 0;
++}
++
++#endif
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/imx230_longexp_wrapper.c
+@@ -14,6 +14,7 @@
+ #include "clark_sensor_abi.h"
+ #include "native_modes.h"
+ #include "gain_snapshot.h"
++#include "pdaf_sensor_regs.h"
+ 
+ #define TAG "TalkmanLongExp"
+ #define ORIGINAL_PATH "/vendor/lib/libmmcamera_mot_imx230_clark.so"
+@@ -369,6 +370,112 @@
+     }
+ }
+ 
++/* Optional default-OFF PDAF sensor register / orientation overrides for phone
++ * A/B testing. Runs last in initialize() so every existing ABI/geometry check
++ * sees the untouched Clark/Windows tables, and preserves native_regs[] pointers
++ * already registered with libtalkman_sensor_ack.so. */
++static void apply_pdaf_sensor_overrides(struct ducati_sensor_lib *lib)
++{
++    enum { INIT0_CAP = 400, INIT1_CAP = 32, MODE_CAP = 256, MAX_MODES = 10 };
++    static struct ducati_reg pdaf_init0_regs[INIT0_CAP];
++    static struct ducati_reg pdaf_init1_regs[INIT1_CAP];
++    static struct ducati_reg pdaf_mode_regs[MAX_MODES][MODE_CAP];
++
++    char orient_str[PROPERTY_VALUE_MAX];
++    property_get(TALKMAN_PDAF_ORIENT_PROP, orient_str, "0");
++    const int orient = talkman_pdaf_parse_orient(orient_str);
++    const int dcc_regs = property_get_bool(TALKMAN_PDAF_DCCREGS_PROP, 0);
++    const int no_clark = property_get_bool(TALKMAN_PDAF_NOCLARKREGS_PROP, 0);
++    if (!orient && !dcc_regs && !no_clark)
++        return;
++
++    if (orient == TALKMAN_PDAF_ORIENT_SW)
++        __android_log_print(ANDROID_LOG_INFO, TAG,
++                "PDAF_ORIENT mode=sw_only reg0101=unchanged bayer=%u(RGGB)",
++                lib->output.bayer);
++
++    const int orient_hw = orient == TALKMAN_PDAF_ORIENT_HW;
++    if (dcc_regs || orient_hw) {
++        int init0_ok = 0;
++        unsigned init0_dcc = 0;
++        if (lib->init.count >= 1) {
++            struct ducati_setting s0 = lib->init.setting[0];
++            if (s0.regs && s0.size && s0.size + TALKMAN_PDAF_DCC_BLOCK0_COUNT + 1 <= INIT0_CAP &&
++                    s0.addr_type == 2 && s0.data_type == 1) {
++                memcpy(pdaf_init0_regs, s0.regs, s0.size * sizeof(pdaf_init0_regs[0]));
++                s0.regs = pdaf_init0_regs;
++                if (!talkman_pdaf_apply_init0(&s0, INIT0_CAP, dcc_regs, orient_hw, &init0_dcc)) {
++                    lib->init.setting[0] = s0;
++                    init0_ok = 1;
++                }
++            }
++        }
++        unsigned modes_updated = 0;
++        const unsigned count = lib->resolutions.count <= MAX_MODES ? lib->resolutions.count : MAX_MODES;
++        for (unsigned i = 0; i < count; ++i) {
++            struct ducati_setting *orig = &lib->resolutions.setting[i];
++            if (!orig->regs || !orig->size || orig->size > MODE_CAP ||
++                    orig->addr_type != 2 || orig->data_type != 1)
++                continue;
++            /* Keep HDR modes (Clark mode 5/6 with 0x3000=0x65) untouched for dcc_regs. */
++            const int is_hdr = talkman_pdaf_find_reg(orig, 0x3000) == 0x65;
++            const int apply_dcc_here = dcc_regs && !is_hdr;
++            if (!apply_dcc_here && !orient_hw)
++                continue;
++            /* Native modes already had these regs merged inside native_regs[] so
++             * their pointer identity for sensor_ack roi_tables stays intact. */
++            if (talkman_pdaf_mode_already_patched(orig, apply_dcc_here, orient_hw)) {
++                ++modes_updated;
++                continue;
++            }
++            struct ducati_setting copy = *orig;
++            memcpy(pdaf_mode_regs[i], orig->regs, orig->size * sizeof(pdaf_mode_regs[i][0]));
++            copy.regs = pdaf_mode_regs[i];
++            if (!talkman_pdaf_apply_mode_regs(&copy, MODE_CAP, apply_dcc_here, orient_hw)) {
++                *orig = copy;
++                ++modes_updated;
++            }
++        }
++        if (orient_hw) {
++            const uint32_t prev_bayer = lib->output.bayer;
++            if (init0_ok)
++                lib->output.bayer = TALKMAN_IMX230_BAYER_BGGR;
++            __android_log_print(init0_ok ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG,
++                    "PDAF_ORIENT mode=hw reg0101=0x03 bayer=%u(%s) prev_bayer=%u init0=%d modes=%u",
++                    lib->output.bayer,
++                    lib->output.bayer == TALKMAN_IMX230_BAYER_BGGR ? "BGGR" : "UNCHANGED",
++                    prev_bayer, init0_ok, modes_updated);
++        }
++        if (dcc_regs) {
++            __android_log_print(init0_ok ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG,
++                    "PDAF_REG applied=dcc_block0 init0_ok=%d init0_added=%u modes_updated=%u"
++                    " regs=3a27..3a2e,3000=64,3001=01,3004/50/a2=00,3013=00,6902=00,6914/15=01",
++                    init0_ok, init0_dcc, modes_updated);
++        }
++    }
++
++    if (no_clark) {
++        int ok = 0;
++        unsigned skipped = 0;
++        uint16_t orig_size = 0, new_size = 0;
++        if (lib->init.count >= 2) {
++            struct ducati_setting s1 = lib->init.setting[1];
++            orig_size = s1.size;
++            if (s1.regs && s1.size && s1.size <= INIT1_CAP &&
++                    s1.addr_type == 2 && s1.data_type == 1 &&
++                    !talkman_pdaf_filter_init1(pdaf_init1_regs, INIT1_CAP, &s1, &new_size, &skipped)) {
++                s1.regs = pdaf_init1_regs;
++                s1.size = new_size;
++                lib->init.setting[1] = s1;
++                ok = 1;
++            }
++        }
++        __android_log_print(ok ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, TAG,
++                "PDAF_REG applied=noclark_31a4_ae ok=%d skipped=%u init1=%u->%u",
++                ok, skipped, orig_size, new_size);
++    }
++}
++
+ static void initialize(void)
+ {
+     original_handle = dlopen(ORIGINAL_PATH, RTLD_NOW | RTLD_LOCAL);
+@@ -418,7 +525,13 @@
+                 probe, bottom, property_get_bool("persist.camera.talkman.pdaf", 0),
+                 property_get_bool("persist.camera.pdaf.enable", 0));
+     const int native = property_get_bool(TALKMAN_NATIVE_MODES_PROP, 0);
+-    if (!longexp && !enable_split && !probe && !diag && !native) {
++    char pdaf_orient[PROPERTY_VALUE_MAX];
++    property_get(TALKMAN_PDAF_ORIENT_PROP, pdaf_orient, "0");
++    const int pdaf_reg_overrides =
++            talkman_pdaf_parse_orient(pdaf_orient) != TALKMAN_PDAF_ORIENT_OFF ||
++            property_get_bool(TALKMAN_PDAF_DCCREGS_PROP, 0) ||
++            property_get_bool(TALKMAN_PDAF_NOCLARKREGS_PROP, 0);
++    if (!longexp && !enable_split && !probe && !diag && !native && !pdaf_reg_overrides) {
+         __android_log_print(ANDROID_LOG_INFO, TAG, "Disabled; return original unchanged");
+         return;
+     }
+@@ -434,6 +547,7 @@
+             talkman_apply_windows_geometry(original_library);
+             talkman_winmodes_install(original_library, (uintptr_t)info.dli_fbase);
+         }
++        apply_pdaf_sensor_overrides(original_library);
+         return;
+     }
+     original_fill = original_library->exposure.fill;
+@@ -458,6 +572,7 @@
+             "Enabled max_linecount=%u; validated 21MP exposures through4s",
+             EXPERIMENTAL_MAX_LINES);
+     talkman_winmodes_install(original_library, (uintptr_t)info.dli_fbase);
++    apply_pdaf_sensor_overrides(original_library);
+ }
+ 
+ __attribute__((visibility("default"))) void *sensor_open_lib(void)
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes_native.inc
+@@ -15,6 +15,7 @@
+ #include "../../windows_af/af_pdaf.h"
+ #include "native_guard.h"
+ #include "native_ready.h"
++#include "pdaf_sensor_regs.h"
+ 
+ static struct ducati_reg native_regs[TALKMAN_NATIVE_MODE_COUNT][256];
+ static int native_modes_installed;
+@@ -159,6 +160,13 @@
+             native_word(table, 0x3156, g.dy))
+             return -1;
+     }
++    const int dcc_regs = property_get_bool(TALKMAN_PDAF_DCCREGS_PROP, 0);
++    char orient_val[PROPERTY_VALUE_MAX];
++    property_get(TALKMAN_PDAF_ORIENT_PROP, orient_val, "0");
++    const int orient_hw = talkman_pdaf_parse_orient(orient_val) == TALKMAN_PDAF_ORIENT_HW;
++    if ((dcc_regs || orient_hw) &&
++        talkman_pdaf_apply_mode_regs(table, 256, dcc_regs, orient_hw))
++        return -1;
+     return 0;
+ }
+ 

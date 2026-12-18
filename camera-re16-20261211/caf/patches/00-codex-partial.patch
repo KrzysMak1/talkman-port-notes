@@ -1,0 +1,238 @@
+diff --color -ruN orig/af_live_bridge.c src/af_live_bridge.c
+--- orig/af_live_bridge.c	2026-12-12 11:45:37.982714833 +0100
++++ src/af_live_bridge.c	2026-12-12 12:10:26.446237001 +0100
+@@ -44,11 +44,11 @@
+  struct af_rgb_request *rgb_wire;unsigned rgb_reports;
+  /* Continuous AF (native mode3): original NIPS mode1, controls0 preview /4
+   * video run mode (native type22 value2). caf_terminal is the last original
+-  * terminal state (4 focused /5 failed) for monitor state6 and locks. */
++  * terminal state (4 focused /5 failed) for public state6 and locks. */
+  struct af_lens_frame lens_frame;
+  int frame_gate,windows_hpf,pd_motor,physical_ack,native_pdaf,native_modes,legacy_pdaf;uint32_t pending_terminal;
+  struct af_region viewport;int cropped,roi_extended;
+- int caf,caf_locked;uint32_t runmode,caf_terminal;uint64_t caf_hold;
++ int caf,caf_locked,caf_busy;uint32_t runmode,caf_terminal;uint64_t caf_hold;
+ };
+ static struct af_live slots[4];
+ static void (*pack)(void *,void *);static void (*focus_status)(void *,int,int);
+@@ -180,7 +180,7 @@
+   else if(s->legacy_pdaf&&width==4992&&height==3744)
+    layout=pd_win?AF_PD_LAYOUT_FULL_WIN_4992:AF_PD_LAYOUT_FULL; /* v25 mode 0, AF sees the cropped CAMIF view. */
+  }
+- if(q->command==2&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout!=AF_PD_LAYOUT_LEGACY))&&
++ if(q->command==2&&!q->busy&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout!=AF_PD_LAYOUT_LEGACY))&&
+     af_pd_enabled()&&af_measure_attach_pd(s,q->frame,rdi?layout:AF_PD_LAYOUT_LEGACY,&phase)){
+   /* The normalized Clark position is only a contrast AF seed. An
+    * acknowledged DAC plus the existing frame gate is required for phase. */
+@@ -292,6 +292,7 @@
+  s->geometry=g;s->phase=1;s->frames=s->invalid_frames=0;s->last_frame=0;s->last_status=~0u;
+  uint64_t start=now_us();s->deadline=start+6000000u;s->search_deadline=caf?0:start+20000000u;
+  s->caf=caf;s->caf_locked=0;s->caf_terminal=0;
++ s->caf_busy=caf&&af_opt_in("persist.camera.talkman.cafbusy");
+  char frame_gate[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.afframe",frame_gate);
+  s->frame_gate=!strcmp(frame_gate,"1");s->pending_terminal=0;
+  s->pd_motor=s->frame_gate&&af_pd_motor_enabled();
+@@ -481,7 +482,7 @@
+  const int motor_ready=now_us()>=s->settling&&
+      (!s->frame_gate||af_lens_frame_accept(&s->lens_frame,frame));
+  const int new_frame=!s->last_frame||(int32_t)(frame-s->last_frame)>0;
+- if(!window_ready||!motor_ready||!new_frame){
++ if(!window_ready||(!motor_ready&&!s->caf_busy)||!new_frame){
+   if(++s->invalid_frames>90)restore(s,out,"configuration-or-statistics-timeout",frame);
+   else{
+    if((s->frames<=3||s->frames%30==0)&&have_bf){
+@@ -503,7 +504,7 @@
+   pthread_mutex_unlock(&guard);return;
+  }
+  s->last_frame=frame;
+- if(s->pending_terminal){
++ if(s->pending_terminal&&motor_ready&&(!s->caf_busy||s->caf_locked)){
+   uint32_t state=s->pending_terminal;s->pending_terminal=0;
+   s->invalid_frames=0;s->deadline=now_us()+6000000u;
+   LOG("ORIGINAL_AF_SETTLED frame=%u discardedThrough=%u physical=%u",
+@@ -513,6 +514,7 @@
+  struct af_request q={.command=2,.frame=frame,.pixels=s->geometry.pixels,.controls=1};struct af_reply r={0};
+  memcpy(&q.bf,bf,sizeof(q.bf));
+  if(s->caf){q.mode=1;q.controls=af_caf_controls(s->runmode,af_video_enabled());}
++ if(s->caf_busy){q.flags|=TALKMAN_AF_CAF_SCENE;q.busy=!motor_ready;}
+  if(af_measure_attach_hist(s,&q)<0){pthread_mutex_unlock(&guard);return;}
+  if(s->caf&&(!s->rgb_wire||s->rgb_wire->rgb.frame!=frame)){
+   /* Original CAF scene/stability logic needs the same-frame RGB grid. */
+@@ -524,11 +526,15 @@
+   restore(s,out,exchanged==-7?"posture-source-lost":"original-worker-input",frame);
+   pthread_mutex_unlock(&guard);return;
+  }
+- /* A valid original input is forward progress. Slow real exposure plus a
+-  * complete calibrated lens scan can exceed six seconds. Bound missing
+-  * input separately from the total search, without forcing a focus success.
++ /* A valid settled input is forward progress. Slow real exposure plus a
++  * calibrated lens scan can exceed six seconds. Busy inputs update the
++  * engine but cannot extend the missing-progress watchdog.
+   */
+- s->invalid_frames=0;s->deadline=now_us()+6000000u;
++ if(q.busy){
++  if(++s->invalid_frames>90){restore(s,out,"CAF-motor-not-ready",frame);pthread_mutex_unlock(&guard);return;}
++ }else{
++  s->invalid_frames=0;s->deadline=now_us()+6000000u;
++ }
+  if(q.flags&32u){
+   if(!r.reserved){restore(s,out,"original-analysis-result",frame);pthread_mutex_unlock(&guard);return;}
+   if(s->analysis_reports<8){LOG("ORIGINAL_AF_BRIGHTNESS frame=%u bfFrame=%u WBQ8=%u/%u analysisFnv=%08x source=real-global-BHIST wb=latest-measured-session-update",frame,q.frame,q.histogram.response_red,q.histogram.response_blue,r.reserved);++s->analysis_reports;}
+@@ -538,8 +544,19 @@
+   restore(s,out,"original-window",frame);pthread_mutex_unlock(&guard);return;
+  }
+  if(memcmp(&next,&s->geometry,sizeof(next))){next.generation=frame?frame:1;s->geometry=next;af_geometry_config(&next,s->object+0x3c18);config_output(s);LOG("ORIGINAL_AF_WINDOW frame=%u ROI=%u/%u/%u/%u grid=%ux%u pixels=%u generation=%u",frame,next.left,next.top,next.width,next.height,next.h,next.v,next.pixels,next.generation);}
+- if(move(s,&r,frame)){restore(s,out,"actuator-ACK",frame);pthread_mutex_unlock(&guard);return;}
+  uint32_t state=r.original_result[0];
++ if(q.busy){
++  /* NIPS consumes scene history during motion. Keep the outstanding motor
++   * command and defer the public terminal decision until a settled frame. */
++  if(!s->pending_terminal&&(state==4||state==5))s->pending_terminal=state;
++  if(af_opt_in("persist.camera.talkman.afdiag"))
++   LOG("ORIGINAL_CAF_BUSY frame=%u busy=1 state=%u physical=%u",frame,state,q.physical);
++  publish(s,out,3);pthread_mutex_unlock(&guard);return;
++ }
++ if(s->caf_busy&&s->pending_terminal){
++  s->caf_terminal=s->pending_terminal;s->pending_terminal=0;
++ }
++ if(move(s,&r,frame)){restore(s,out,"actuator-ACK",frame);pthread_mutex_unlock(&guard);return;}
+  if(s->frame_gate&&s->lens_frame.waiting_for_sof&&(state==4||state==5)){
+   s->pending_terminal=state;publish(s,out,3);
+  }else publish_result(s,out,frame,state);
+diff --color -ruN orig/af_protocol.h src/af_protocol.h
+--- orig/af_protocol.h	2026-12-12 11:45:37.982714833 +0100
++++ src/af_protocol.h	2026-12-12 12:05:24.490564376 +0100
+@@ -7,6 +7,7 @@
+ #define TALKMAN_AF_VERSION 4u
+ #define TALKMAN_AF_ACCEL_VALID 8u
+ #define TALKMAN_AF_POSTURE_LOST 15u
++#define TALKMAN_AF_CAF_SCENE 128u /* CAF RGB planes and busy-frame delivery */
+ /* Explicit original-domain inputs. Unknown optional inputs use the original
+  * constructor defaults, never fabricated measurements or native lux_idx as lux.
+  * This wire format is private, versioned and has no kernel/hardware operations.
+diff --color -ruN orig/original_af_rgb.h src/original_af_rgb.h
+--- orig/original_af_rgb.h	2026-12-12 11:45:37.982714833 +0100
++++ src/original_af_rgb.h	2026-12-12 12:06:15.863168399 +0100
+@@ -1,8 +1,14 @@
+ #ifndef TALKMAN_ORIGINAL_AF_RGB_H
+ #define TALKMAN_ORIGINAL_AF_RGB_H
+ #include "af_rgb_protocol.h"
++static inline uintptr_t original_af_rgb_planes(uintptr_t statistics,int caf_scene){
++ /* 493368 writes RGB at +0x110. GetAFInputData (4943e8) uses the separate
++  * +0x12c planes for Windows AWB/CCM output. CAF can use the normalized
++  * planes with unity colour gains when no Windows AWB/CCM result is fed. */
++ return statistics+(caf_scene?0x110:0x12c);
++}
+ static int original_af_rgb_bind(struct original_af_engine *e,const struct af_rgb_payload *p,
+- struct af_rgb_reply *r){
++ struct af_rgb_reply *r,int caf_scene){
+  const struct talkman_awb_grid *g=&p->grid;
+  uint32_t descriptor[0xc0/4]={0};descriptor[8/4]=1;descriptor[0x38/4]=1;descriptor[0x3c/4]=8;
+  descriptor[0x68/4]=1;descriptor[0x6c/4]=2;
+@@ -14,8 +20,9 @@
+  r->h=*(uint16_t *)(e->statistics+0x15e);r->v=*(uint16_t *)(e->statistics+0x160);
+  if(r->h!=g->h||r->v!=g->v)return 1;
+  uint32_t hash=2166136261u;
++ const uintptr_t planes=original_af_rgb_planes(e->statistics,caf_scene);
+  for(unsigned c=0;c<3;c++){
+-  const uint8_t *plane=*(const uint8_t **)(e->statistics+0x12c+4*c);if(!plane)return 2;
++  const uint8_t *plane=*(const uint8_t **)(planes+4*c);if(!plane)return 2;
+   for(unsigned i=0;i<r->h*r->v;i++)hash=(hash^plane[i])*16777619u;
+  }
+  r->version=TALKMAN_AF_RGB_VERSION;r->source_frame=p->frame;r->identity=p->identity;r->normalized_fnv=hash;
+diff --color -ruN orig/original_af_worker.c src/original_af_worker.c
+--- orig/original_af_worker.c	2026-12-12 11:45:37.982714833 +0100
++++ src/original_af_worker.c	2026-12-12 12:09:45.798550292 +0100
+@@ -30,7 +30,8 @@
+  char path[180];snprintf(path,sizeof(path),"/data/vendor/camera/afrgb-%s-%02u.bin",token,count+1);
+  FILE *f=fopen(path,"wbx");if(!f)return;
+  int ok=fwrite(header,sizeof(header),1,f)==1&&fwrite(q,request_bytes,1,f)==1&&fwrite(r,reply_bytes,1,f)==1;
+- if(ok&&planes)for(unsigned c=0;c<3;c++)if(fwrite(*(const void **)(e->rgb_statistics+0x12c+4*c),3072,1,f)!=1)ok=0;
++ const uintptr_t rgb=original_af_rgb_planes(e->rgb_statistics,q->base.flags&TALKMAN_AF_CAF_SCENE);
++ if(ok&&planes)for(unsigned c=0;c<3;c++)if(fwrite(*(const void **)(rgb+4*c),3072,1,f)!=1)ok=0;
+  if(fclose(f))ok=0;if(ok)count++;
+ }
+ static void capture_pdaf(const struct af_request *request,const struct af_pd_sample *sample,
+@@ -174,11 +175,39 @@
+  return af_posture_lost(mode,session->last_applied_us,now)?TALKMAN_AF_POSTURE_LOST:0;
+ }
+ 
++static void log_caf_retrigger(const struct original_af_engine *e,const struct af_request *q,
++ const struct af_reply *r,uint32_t lux){
++ const uintptr_t controller=*(uintptr_t *)(e->adapter+4);
++ const uintptr_t sm=*(uintptr_t *)(controller+4);
++ const uintptr_t caf=*(uintptr_t *)(controller+8);
++ const uintptr_t rgb=*(uintptr_t *)(caf+0x18);
++ const uintptr_t ring=*(uintptr_t *)(rgb+0x18);
++ const float fv=*(float *)(caf+0x1c);
++ const float threshold=*(float *)(caf+((q->controls&4u)?0x68:0x60));
++ /* 4f26f0 writes the mean short RGB shift at the ring head. 4e41ec
++  * permits a search on low RGB motion or high BF similarity. */
++ const float *history=*(const float **)(ring+0x10);
++ const float motion=history[*(uint32_t *)(ring+0xc)];
++ const char *reason="unknown";
++ if(!(q->controls&2u)&&*(uint32_t *)(sm+0x34)==0x13&&*(uint32_t *)(sm+0x30)==10){
++  const int motion_ok=motion<threshold;
++  const int fv_ok=fv>0.83f;
++  if(motion_ok)reason=fv_ok?"motion+fv":"motion";
++  else if(fv_ok)reason="fv";
++ }
++ __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++   "ORIGINAL_CAF_RETRIGGER frame=%u state=%u reason=%s busy=%u physical=%u"
++   " rgbMotion=%.3f rgbLimit=%.3f fvSimilarity=%.3f lux=%u luxMeasured=%u",
++   q->frame,r->original_result[0],reason,q->busy,q->physical,motion,threshold,fv,lux,r->lux_valid);
++}
++
+ static int process_af_inner(struct original_af_engine *e,struct original_histogram_engine *hist,struct af_request *q,struct af_reply *r,
+  const struct af_rgb_payload *rgb,struct af_rgb_reply *full,const struct af_pd_sample *phase,
+  struct af_posture_session *posture_session) {
++ const int caf_scene=!!(q->flags&TALKMAN_AF_CAF_SCENE);
+  if(q->magic!=TALKMAN_AF_MAGIC||q->version!=(rgb?TALKMAN_AF_RGB_VERSION:TALKMAN_AF_VERSION)||q->command>2||q->mode>2||q->range>4||
+- q->flags&~127u||((q->flags&34u)==34u)||((q->flags&32u)&&q->command!=2)||q->controls&~7u||q->roi_type||!talkman_af_dac_in_range(q->physical)||q->busy>1||
++ q->flags&~(127u|TALKMAN_AF_CAF_SCENE)||(caf_scene&&(!rgb||q->command!=2||q->mode!=1))||
++ ((q->flags&34u)==34u)||((q->flags&32u)&&q->command!=2)||q->controls&~7u||q->roi_type||!talkman_af_dac_in_range(q->physical)||q->busy>1||
+  ((q->flags&64u)?((q->flags&36u)!=36u||!q->reserved[0]||q->reserved[0]>0x7fffffffu):q->reserved[0]!=0)||
+  q->reserved[1]||q->reserved[2]||q->pad||!rectangle(q->viewport)||
+  !isfinite(q->zoom)||q->zoom<1||q->zoom>16||((q->flags&1)&&!rectangle(q->roi)))return 1;
+@@ -198,16 +227,18 @@
+   if(posture_status)return (int)posture_status;
+  }
+  const int live_accel=!accel_supplied&&(q->flags&TALKMAN_AF_ACCEL_VALID);
+- if(posture_session&&posture_session->requested_sensor)
++ if(q->mode!=1&&posture_session&&posture_session->requested_sensor)
+   af_posture_write_settings((uint8_t *)e->settings,live_accel,q->motion[0]);
+- if(rgb&&original_af_rgb_bind(e,rgb,full))return 13;
++ if(rgb&&original_af_rgb_bind(e,rgb,full,caf_scene))return 13;
+  uintptr_t settings=e->settings+0xbc,s=e->statistics;
+  *(uint32_t *)settings=q->mode;*(uint32_t *)(settings+4)=q->range;
+  *(uint8_t *)(settings+0x30)=!!(q->flags&1);
+  if(q->flags&1)memcpy((void *)(settings+0x18),q->roi,16);
+  memcpy((void *)(e->settings+0x338),q->viewport,16);memcpy((void *)(e->settings+0x348),&q->zoom,4);
+- for(unsigned k=0;k<2;++k){*(uint8_t *)(settings+0x54+k*0x10)=!!(q->flags&(8u<<k));
+-  if(q->flags&(8u<<k))memcpy((void *)(settings+0x58+k*0x10),q->motion[k],12);}
++ /* 48d610 replaces derived motion fields with CSettings source fields. */
++ const uintptr_t motion=q->mode==1?e->settings+0x358:settings+0x54;
++ for(unsigned k=0;k<2;++k){*(uint8_t *)(motion+k*0x10)=!!(q->flags&(8u<<k));
++  if(q->flags&(8u<<k))memcpy((void *)(motion+4+k*0x10),q->motion[k],12);}
+  *(uint32_t *)(s+0x2dc)=q->physical;*(uint8_t *)(s+0x2e0)=(uint8_t)q->busy;
+  *(uint8_t *)(s+0x2e4)=0;
+  /* Original4b6318 checks channel pointers/counts, not input.valid. Without
+@@ -265,6 +296,8 @@
+   }
+  }
+  uintptr_t input=FN(f1,0x4943e8)(s),config=FN(f1,0x48d610)(e->settings);
++ if(caf_scene)memcpy((void *)(input+0x50),(const void *)original_af_rgb_planes(s,1),3*sizeof(uint32_t));
++ const uint32_t previous=*(uint32_t *)(e->adapter+0x7c);
+  FN(lsc_f8,0x48b500)(e->adapter,q->command==2,input,pd_available,config,(uintptr_t)ae,(uintptr_t)controls,(uintptr_t)&analysis);
+  if(live_accel&&
+     (posture_session->reports<=12||posture_session->reports%30==0)){
+@@ -278,6 +311,9 @@
+  r->input_accepted=!!*(uint8_t *)(*(uintptr_t *)(e->adapter+8)+0x14);
+  FN(af_f2,0x48b9d8)(e->adapter,config);
+  memcpy(r->original_result,(const void *)(e->adapter+0x7c),32);
++ if(posture_session&&q->mode==1&&q->command==2&&previous==6&&
++    (r->original_result[0]==1||r->original_result[0]==2))
++  log_caf_retrigger(e,q,r,ae[0]);
+  /* RE15 diagnostic: persist.camera.talkman.pdafsweep=1 replaces the lens
+   * command with a triangle 650..1400..650 DAC, 25 DAC per 3 frames
+   * (~6 s per direction at 30 fps), for phase/DAC fitting with PDAF_GRID.

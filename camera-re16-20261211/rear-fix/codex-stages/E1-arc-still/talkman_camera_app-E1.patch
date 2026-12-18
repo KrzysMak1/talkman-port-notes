@@ -1,0 +1,210 @@
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -56,6 +56,8 @@
+     private static final Map<byte[], Long> burstJpegs = Collections.synchronizedMap(new IdentityHashMap<>());
+ 
+     private static final class Packet {
++        long exposureNs;
++        int sensitivity;
+         FileDescriptor fd;
+         int bytes, camera, width, height, orientation;
+         boolean failed, flashFired, requireFired;
+@@ -93,6 +95,18 @@
+     public static void offerRaw(Image image, CaptureResult result, String cameraId) {
+         long s;
+         synchronized (lock) { s = serial; }
++        Long timestamp = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
++        if (timestamp == null || timestamp <= 0 || timestamp != image.getTimestamp()) {
++            Log.w(TAG, "ARC_RAW_UNMATCHED capture=" + s + " image_ns=" + image.getTimestamp()
++                    + " result_ns=" + timestamp);
++            Packet rejected = new Packet();
++            rejected.failed = true;
++            synchronized (lock) {
++                close(packets.put(s, rejected));
++                lock.notifyAll();
++            }
++            return;
++        }
+         Packet p = makePacket(image, result, cameraId, s);
+         synchronized (lock) {
+             packets.put(s, p);
+@@ -191,6 +205,8 @@
+                     Log.i(TAG, "ARC_EXIF_FLASH capture=" + s + " state=" + flash
+                             + " ae=" + ae + " mode=" + mode + " value=" + p.exifFlash);
+             }
++            p.exposureNs = exposure;
++            p.sensitivity = iso;
+             p.camera = camera; p.width = w; p.height = h; p.orientation = orientation != null ? orientation : 0;
+             p.zoom = zoomOf(result, w, h);
+             Log.i(TAG, "ARC_RAW_QUEUED capture=" + s + " camera=" + camera + " exposure_ns=" + exposure + " iso=" + iso + " flash=" + p.flashFired);
+@@ -274,6 +290,8 @@
+         planSinceUs = Long.MAX_VALUE;
+     }
+ 
++    public static volatile boolean rearStillEnabled;
++
+     public static void queryWindowsFlashAsync(java.util.function.Consumer<Boolean> result) {
+         strictModeExecutor.execute(() -> result.accept(queryWindowsFlash()));
+     }
+@@ -286,6 +304,7 @@
+ 
+     // The vendor property is readable by the camera service, not by an app UID.
+     private static boolean queryWindowsFlash() {
++        rearStillEnabled = false;
+         try (LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_SEQPACKET)) {
+             socket.connect(new LocalSocketAddress("talkman_arc", LocalSocketAddress.Namespace.ABSTRACT));
+             socket.setSoTimeout(250);
+@@ -297,8 +316,10 @@
+             byte[] reply = new byte[32];
+             if (socket.getInputStream().read(reply) != 32) return false;
+             ByteBuffer r = ByteBuffer.wrap(reply).order(ByteOrder.LITTLE_ENDIAN);
+-            return r.getInt(0) == 0x43524154 && r.getInt(4) == 6 && r.getInt(8) == seq
+-                    && r.getInt(12) == 0 && r.getInt(16) == 1;
++            boolean valid = r.getInt(0) == 0x43524154 && r.getInt(4) == 6
++                    && r.getInt(8) == seq && r.getInt(12) == 0;
++            rearStillEnabled = valid && (r.getInt(20) & 8) != 0;
++            return valid && r.getInt(16) == 1;
+         } catch (Exception e) {
+             return false;
+         }
+@@ -586,12 +607,12 @@
+             // FnF contains an ambient reference and the flashed still at index 1.
+             int flash = mode == 2 ? frames[1].exifFlash : ref.exifFlash;
+             byte[] result = encodeWindow(context, out, ref.width, ref.height, win, jw, jh, 0,
+-                    baseJpeg, source, rotated ? ref.orientation : 0, flash, fast, s, what);
++                    baseJpeg, source, rotated ? ref.orientation : 0, flash, fast, s, what, null);
+             if (artistic) {
+                 long size = Os.fstat(out).st_size;
+                 if (size == 2L * outBytes) {
+                     byte[] art = encodeWindow(context, out, ref.width, ref.height, win, jw, jh, outBytes,
+-                            baseJpeg, source, rotated ? ref.orientation : 0, flash, fast, s, "Artistic");
++                            baseJpeg, source, rotated ? ref.orientation : 0, flash, fast, s, "Artistic", null);
+                     artisticOf.put(result, art);
+                     Log.i(TAG, "HDR_ARTISTIC capture=" + s + " bytes=" + art.length);
+                 } else Log.i(TAG, "HDR_ARTISTIC capture=" + s + " none (service returned Natural only)");
+@@ -610,14 +631,14 @@
+     private static byte[] encodeWindow(Context context, FileDescriptor out, int width, int height,
+                                        Rect win, int tw, int th, long offset, byte[] baseJpeg,
+                                        ExifInterface source, int rotation, int flash, String fast, long capture,
+-                                       String render) throws Exception {
++                                       String render, Packet raw) throws Exception {
+         if ("verify2".equals(fast)) {
+             byte[] baseline = encodeWindow(context, out, width, height, win, tw, th, offset,
+-                    baseJpeg, null, rotation, flash, "0", capture, render);
++                    baseJpeg, null, rotation, flash, "0", capture, render, raw);
+             byte[] candidate;
+             try {
+                 candidate = encodeWindow(context, out, width, height, win, tw, th, offset,
+-                        baseJpeg, source, rotation, flash, "2", capture, render);
++                        baseJpeg, source, rotation, flash, "2", capture, render, raw);
+             } catch (Exception e) {
+                 Log.w(TAG, "ARC_APP_VERIFY capture=" + capture + " render=" + render + " failed", e);
+                 return baseline;
+@@ -654,14 +675,15 @@
+         started = stageStart(fast);
+         if (source != null) {
+             try {
+-                byte[] result = LumiaArcJpeg.writeExif(source, encoded, rotation, flash);
++                byte[] result = LumiaArcJpeg.writeExif(source, encoded, rotation, flash,
++                        raw == null ? 0 : raw.exposureNs, raw == null ? 0 : raw.sensitivity);
+                 stage(started, capture, render, "exif_memory");
+                 return result;
+             } catch (Exception e) {
+                 Log.w(TAG, "ARC_APP_EXIF_FALLBACK capture=" + capture + " render=" + render, e);
+             }
+         }
+-        byte[] result = copyExif(context, baseJpeg, encoded, rotation, flash);
++        byte[] result = copyExif(context, baseJpeg, encoded, rotation, flash, raw);
+         stage(started, capture, render, "exif_file");
+         return result;
+     }
+@@ -960,7 +982,7 @@
+             win = arcZoom ? new Rect(0, 0, ow, oh) : zoomWindow(win, p.zoom);
+             if (status != 0) { Log.w(TAG, "ARC_FALLBACK capture=" + s + " service status " + status + (windowIn ? " window16x9" : "") + (arcZoom ? " arczoom" : "")); return jpeg; }
+             byte[] result = encodeWindow(context, out, ow, oh, win, jw, jh, 0,
+-                    jpeg, exifSource(jpeg, fast, s, "ARC"), rotated ? p.orientation : 0, p.exifFlash, fast, s, "ARC");
++                    jpeg, exifSource(jpeg, fast, s, "ARC"), rotated ? p.orientation : 0, p.exifFlash, fast, s, "ARC", p);
+             Log.i(TAG, "ARC_APPLIED capture=" + s + " camera=" + p.camera + " zoom=" + p.zoom + (windowIn ? " input=5344x3008" : "") + (arcZoom ? " arc_scaler=" + ow + "x" + oh : "") + " window=" + win.toShortString()
+                     + " bytes=" + result.length + " ms=" + (System.currentTimeMillis() - start));
+             return result;
+@@ -1062,13 +1084,14 @@
+ 
+     /** All EXIF tags of the original JPEG on the Windows JPEG; orientation set
+      *  when the original pixels were rotated by the encoder. */
+-    private static byte[] copyExif(Context context, byte[] original, byte[] encoded, int rotation, int flash) throws Exception {
++    private static byte[] copyExif(Context context, byte[] original, byte[] encoded, int rotation, int flash, Packet raw) throws Exception {
+         File tmp = File.createTempFile("lumia-arc", ".jpg", context.getCacheDir());
+         try {
+             try (FileOutputStream f = new FileOutputStream(tmp)) { f.write(encoded); }
+             ExifInterface src = new ExifInterface(new ByteArrayInputStream(original));
+             ExifInterface dst = new ExifInterface(tmp.getPath());
+-            LumiaArcJpeg.copyTags(src, dst, rotation, flash);
++            LumiaArcJpeg.copyTags(src, dst, rotation, flash,
++                    raw == null ? 0 : raw.exposureNs, raw == null ? 0 : raw.sensitivity);
+             dst.saveAttributes();
+             byte[] all = new byte[(int) tmp.length()];
+             try (FileInputStream in = new FileInputStream(tmp)) {
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaArcJpeg.java
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaArcJpeg.java
+@@ -61,7 +61,8 @@
+         }
+     }
+ 
+-    static void copyTags(ExifInterface src, ExifInterface dst, int rotation, int flash)
++    static void copyTags(ExifInterface src, ExifInterface dst, int rotation, int flash,
++                         long exposureNs, int sensitivity)
+             throws IllegalAccessException {
+         for (Field field : ExifInterface.class.getFields()) {
+             if (!field.getName().startsWith("TAG_") || field.getType() != String.class) continue;
+@@ -89,6 +90,13 @@
+                 rotation != 0 || srcOrientation == null ? String.valueOf(o) : srcOrientation);
+         if (flash >= 0)
+             dst.setAttribute(ExifInterface.TAG_FLASH, Integer.toString(flash));
++        if (exposureNs > 0 && sensitivity > 0) {
++            double seconds = exposureNs / 1e9;
++            dst.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, Double.toString(seconds));
++            long apex = Math.round(-Math.log(seconds) / Math.log(2.0) * 1000000);
++            dst.setAttribute(ExifInterface.TAG_SHUTTER_SPEED_VALUE, apex + "/1000000");
++            dst.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, Integer.toString(sensitivity));
++        }
+         dst.setAttribute(ExifInterface.TAG_SOFTWARE, "Aparat Lumia / Windows ARC");
+     }
+ 
+@@ -96,11 +104,12 @@
+      * saveAttributes(). Fresh YuvImage/Bitmap JPEGs have no EXIF thumbnail
+      * to cache before serialization. The caller uses saveAttributes() if
+      * the dependency's private method is missing or fails. */
+-    static byte[] writeExif(ExifInterface src, byte[] encoded, int rotation, int flash) throws Exception {
++    static byte[] writeExif(ExifInterface src, byte[] encoded, int rotation, int flash,
++                         long exposureNs, int sensitivity) throws Exception {
+         ByteArrayInputStream pixels = new ByteArrayInputStream(encoded);
+         ExifInterface dst = new ExifInterface(pixels);
+         if (dst.hasThumbnail()) throw new IOException("unexpected ARC JPEG thumbnail");
+-        copyTags(src, dst, rotation, flash);
++        copyTags(src, dst, rotation, flash, exposureNs, sensitivity);
+         pixels.reset();
+         ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length + 4096);
+         Method writer = ExifInterface.class.getDeclaredMethod(
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+@@ -6764,6 +6764,20 @@
+                         Log.d(TAG, "CONTROL_ENABLE_ZSL: " + (zsl==null ? "null" : zsl));
+                     }
+                 }
++                if (LumiaWindowsArc.rearStillEnabled && talkman && "0".equals(cameraIdS)
++                        && !previewIsVideoMode && imageReaderRaw != null && raw_todo
++                        && sessionType == SessionType.SESSIONTYPE_NORMAL && !camera_settings.has_iso
++                        && !(use_fake_precapture_mode && fake_precapture_torch_performed)
++                        && ("flash_off".equals(camera_settings.flash_value)
++                            || ("flash_auto".equals(camera_settings.flash_value)
++                                && lumia_skip_auto_flash && !lumiaFreshFlashStill
++                                && capture_result_ae != null
++                                && capture_result_ae == CaptureResult.CONTROL_AE_STATE_CONVERGED))) {
++                    stillBuilder.set(CaptureRequest.CONTROL_ENABLE_ZSL, false);
++                    stillBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
++                    stillBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
++                    Log.i(TAG, "RE16_REAR_STILL_REQUEST_APP flash=" + camera_settings.flash_value);
++                }
+                 clearPending();
+                 // shouldn't add preview surface as a target - no known benefit to doing so
+                 stillBuilder.addTarget(imageReader.getSurface());

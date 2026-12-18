@@ -1,0 +1,133 @@
+--- a/windows_aec/gain_stats.h
++++ b/windows_aec/gain_stats.h
+@@ -47,4 +47,42 @@
+     return history->consecutive == 3 ? (uint32_t)(isp_gain * 256.f + .5f) : 0;
+ }
+ 
++
++/* Windows ConvertExposureStatsToNokiaStats (qccamcore 0x539028) forces
++ * LastExposurePending to FALSE once m_framePendingCounter exceeds 10 (log
++ * "NokiaElfsPlugIn: m_framePendingCounter > 10"), so NIPS is never starved by
++ * a permanently pending frame. Android has no per-frame embedded exposure to
++ * compare, only the PROGRAM filter above; on the phone that filter stayed
++ * "unsettled" in steady state (the ISP program is re-queued every frame), so
++ * the original AEC got almost no statistics. This opt-in watchdog
++ * (persist.camera.talkman.wingainstatswd=1, default off) mirrors the Windows
++ * counter: after TALKMAN_GAIN_STATS_PENDING_MAX consecutive rejected frames the
++ * next frame is accepted in the ISP-effective domain (sensor DG 1x, ISP
++ * residual 1.0, finite effective gain), exactly the domain the filter would
++ * have returned. Returns the Q8 digital gain, or 0 to keep skipping the frame.
++ * `digital_q8` is the result of talkman_gain_stats_update(). */
++#define TALKMAN_GAIN_STATS_PENDING_MAX 10u
++static inline uint32_t talkman_gain_stats_watchdog(unsigned *pending, uint32_t digital_q8,
++    const struct talkman_gain_snapshot *gain, const struct talkman_isp_program_snapshot *isp)
++{
++    if (!pending)
++        return digital_q8;
++    if (digital_q8 || !isp) {
++        *pending = 0;
++        return digital_q8;
++    }
++    if (++*pending <= TALKMAN_GAIN_STATS_PENDING_MAX)
++        return 0;
++    *pending = 0; /* Windows: m_framePendingCounter = 0 together with the forced FALSE */
++    if (!isp->generation || !isp->last_submit_us || gain->version != 1 ||
++        gain->analog_q8 < 256 || gain->analog_q8 > 2048 || gain->digital_q8 != 256 ||
++        isp->residual_bits != 0x3f800000u)
++        return 0;
++    float isp_gain;
++    memcpy(&isp_gain, &isp->effective_bits, sizeof(isp_gain));
++    if (!(isp_gain >= 1.f && isp_gain <= 16.f))
++        return 0;
++    return (uint32_t)(isp_gain * 256.f + .5f);
++}
++
+ #endif
+--- a/windows_aec/aec_live.c
++++ b/windows_aec/aec_live.c
+@@ -40,6 +40,7 @@
+  unsigned face_submitted,face_calculated;
+  struct talkman_gain_stats_history gain_stats;
+  uint32_t gain_stats_last_dg;
++ unsigned gain_stats_pending;
+ };
+ static struct ae_state state[2];static uint64_t next_epoch;
+ struct fps_input {void *owner;uint32_t min,max;};static struct fps_input fps_inputs[4];
+@@ -53,7 +54,7 @@
+  if(s->owner&&s->active&&!s->manual&&!s->ev&&s->start==start&&s->limits.version==1&&s->limits.profile==profile){*generation=s->generation;status=0;}
+  pthread_mutex_unlock(&guard);return status;
+ }
+-static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;}
++static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;s->gain_stats_pending=0;}
+ static int front_face_enabled(void){
+  char value[PROP_VALUE_MAX]={0};
+  __system_property_get("persist.camera.talkman.winfrontface",value);
+@@ -127,6 +128,11 @@
+  dlclose(h);
+  return enabled;
+ }
++static int gain_stats_watchdog_enabled(void){
++ char value[PROP_VALUE_MAX]={0};
++ __system_property_get("persist.camera.talkman.wingainstatswd",value);
++ return value[0]=='1'&&!value[1];
++}
+ static int gain_stats_observe(uint32_t session,uint64_t start,uint64_t now,
+  struct talkman_isp_program_snapshot *isp){
+  void *h=dlopen("/vendor/lib/libtalkman_windows_gamma.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
+@@ -192,11 +198,15 @@
+   struct talkman_isp_program_snapshot isp={0};
+   const int missing=gain_stats_observe(s->session,start,now,&isp);
+   digital_q8=talkman_gain_stats_update(&s->gain_stats,frame,&program->gain,missing?NULL:&isp);
++  const int settled=digital_q8!=0;
++  if(gain_stats_watchdog_enabled())
++   digital_q8=talkman_gain_stats_watchdog(&s->gain_stats_pending,digital_q8,&program->gain,missing?NULL:&isp);
++  else s->gain_stats_pending=0;
+   if((diag[0]=='1'&&!diag[1])||digital_q8!=s->gain_stats_last_dg||frame%30==0)
+    LOG("WIN_GAIN_STATS session=%08x frame=%u requestedQ8=%u analogQ8=%u sensorDgQ8=%u ispBits=%08x ispGen=%u ispSeq=%u submitUs=%llu digitalQ8=%u status=%s physical_frame_bound=false",
+        s->session,frame,program->gain.requested_q8,program->gain.analog_q8,program->gain.digital_q8,
+        isp.effective_bits,isp.generation,isp.sequence,(unsigned long long)isp.last_submit_us,digital_q8,
+-       digital_q8?"accepted":missing?"isp-unavailable":"unsettled");
++       digital_q8?settled?"accepted":"watchdog":missing?"isp-unavailable":"unsettled");
+   s->gain_stats_last_dg=digital_q8;
+   if(!digital_q8){
+    /* Skip the mixed-domain frame. The existing result age limit
+--- a/windows_aec/original_aec_engine.h
++++ b/windows_aec/original_aec_engine.h
+@@ -162,10 +162,15 @@
+   * settings offsets4438dc/e0/e4; native input is the measured n/6 control. */
+  float ev=(float)q->ev_sixths/6.f;memcpy((void *)(s+0x10),&ev,4);memcpy((void *)(s+0x1a0),&ev,4);memcpy((void *)(s+0x150),&ev,4);
+  ae_w8(d,0xaa,1);ae_w8(d,0xab,1);ae_w8(d,0xac,0);
+- const unsigned counters[]={0x54,0x58,0x90,0x94};for(unsigned i=0;i<4;++i)ae_w32(d,counters[i],ae_u32(d,counters[i])+1);
++ /* CNips3A::Run3A 452100:50-84: d+0x54/58/88/8c/90/94/98/9c advance once per frame; d+0xb2/0xb6 take
++  * aStatistics+0x145 (LastExposurePending) and +0x146 (flash). Pending frames never reach this engine
++  * (gain_stats skips them) and flash uses the native route, so both are 0. */
++ const unsigned counters[]={0x54,0x58,0x88,0x8c,0x90,0x94,0x98,0x9c};for(unsigned i=0;i<8;++i)ae_w32(d,counters[i],ae_u32(d,counters[i])+1);
++ ae_w8(d,0xb2,0);ae_w8(d,0xb6,0);
+  FN(f3,0x4960f0)(d,r+8,0);FN(f3,0x48efa4)(r,e->wb.adapter+8,0);
+  uint8_t skip=*(uint8_t *)(e->wb.adapter+0x78);ae_w8(d,0xb7,skip);
+- if(!skip){ae_w32(d,0x74,ae_u32(d,0x74)+1);ae_w32(d,0x90,0);ae_w8(d,0xb4,0);}
++ /* Run3A never clears d+0xb4 here: it is the previous AE pass's aec+0x16c, written after AE below. */
++ if(!skip){ae_w32(d,0x74,ae_u32(d,0x74)+1);ae_w32(d,0x90,0);}
+  FN(f3,0x4960f0)(d,r+8,0);
+  if(*(uint8_t *)(d+0xa4)&&ae_u32(d,0x4c)!=5&&!q->locked){
+   FN(f3,0x48cc5c)(s,ae_u32(d,0x3c),0);
+@@ -174,8 +179,18 @@
+   ae_w32(d,0xc,ae_u32(d,0x3c));uint32_t stage=ae_u32(d,0x4c);ae_w8(d,0x15,stage==3||stage==4||stage==5);
+   if(*(uint8_t *)(d+0xb5))ae_w8(d,0x14,1);
+   FN(f6,0x4891b0)(e->aec,input,s+4,previous,d+8,e->commands+0xa4);
+-  uint32_t cap=ae_u32(s,*(uint8_t *)(s+0x328)?0x394:0x38c);
++  /* Run3A 452100:222-241: ISP DG cap by 3A stage d+0x3c (viewfinder 0/1/3 uses s+0x3a0). */
++  uint32_t cap,mode=ae_u32(d,0x3c);
++  if(mode==0||mode==1||mode==3)cap=ae_u32(s,0x3a0);
++  else if(mode==2||mode==4||mode==6||mode==7)cap=ae_u32(s,*(uint8_t *)(s+0x328)?0x394:0x38c);
++  else cap=ae_u32(s,0x39c);
+   FN(f3,0x48ee84)(r,e->aec+0x120,cap);ae_w32(d,0x5c,ae_u32(d,0x5c)+1);ae_w8(d,0xae,0);
++  /* Run3A 452100:236-258 post-AE bookkeeping (0x4929b4 zone feedback and the 0x9c9 flag have no consumer here). */
++  if(*(uint8_t *)(d+0x35))ae_w8(d,0x13,0);
++  ae_w8(d,0xaf,0);ae_w32(d,0x88,0);ae_w32(d,0x6c,ae_u32(d,0x6c)+1);
++  if(*(uint8_t *)(d+0xb4))ae_w32(d,0x84,ae_u32(d,0x84)+1);
++  ae_w8(d,0xb4,*(uint8_t *)(e->aec+0x16c));
++  FN(f3,0x4960f0)(d,r+8,0);
+  }
+  if(ae_u32(ae_u32(e->aec,8),4))return 3;
+  if(ae_u32(e->commands,0x6c)){

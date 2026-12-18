@@ -1,0 +1,57 @@
+diff -ruN orig/af_live_bridge.c src/af_live_bridge.c
+--- orig/af_live_bridge.c	2026-12-12 11:45:37.986889221 +0100
++++ src/af_live_bridge.c	2026-12-12 11:48:49.060246205 +0100
+@@ -94,6 +94,31 @@
+ static struct af_region af_sensor_view(const struct af_live *s){
+  return (struct af_region){0,0,get32(s->object,0x3b64),get32(s->object,0x3b60)};
+ }
++/* Windows touch/face AF window: 20% x 35% of the viewport (DCC 0AEACA05 AF
++ * block), centred on the touch rectangle and shifted to stay inside the view.
++ * Same normalized centre/size convention as struct af_reply.window. The
++ * engine itself produces this window, but only after its first measured
++ * frame; a command-1 reset reply still carries the 55%x55% default, so the
++ * single-AF BF window must be seeded from the touch here (see begin()). */
++#define AF_TOUCH_WINDOW_W 0.20f
++#define AF_TOUCH_WINDOW_H 0.35f
++static int af_touch_window(const struct af_live *s,float window[4]){
++ if(!s->roi_active)return 0;
++ const struct af_region sensor=af_sensor_view(s);
++ if(!sensor.width||!sensor.height)return 0;
++ struct af_region view=sensor;
++ if(s->cropped&&af_regions_enabled())view=s->viewport;
++ const struct af_region roi=af_region_clip(s->roi,view);
++ if(!roi.width||!roi.height)return 0;
++ const float w=AF_TOUCH_WINDOW_W*((float)view.width/sensor.width),h=AF_TOUCH_WINDOW_H*((float)view.height/sensor.height);
++ const float left=(float)view.x/sensor.width,top=(float)view.y/sensor.height;
++ const float right=left+(float)view.width/sensor.width,bottom=top+(float)view.height/sensor.height;
++ float cx=((float)roi.x+roi.width*.5f)/sensor.width,cy=((float)roi.y+roi.height*.5f)/sensor.height;
++ if(cx<left+w*.5f)cx=left+w*.5f;else if(cx>right-w*.5f)cx=right-w*.5f;
++ if(cy<top+h*.5f)cy=top+h*.5f;else if(cy>bottom-h*.5f)cy=bottom-h*.5f;
++ window[0]=cx;window[1]=cy;window[2]=w;window[3]=h;
++ return 1;
++}
+ static struct af_live *find(void *obj,int create){
+  for(unsigned i=0;i<4;++i)if(slots[i].object==obj)return slots+i;
+  if(create)for(unsigned i=0;i<4;++i)if(!slots[i].object){slots[i].object=obj;slots[i].fd=-1;return slots+i;}
+@@ -284,6 +309,13 @@
+   .controls=caf?af_caf_controls(s->runmode,af_video_enabled()):0u};struct af_reply r={0};q.frame=get32(s->object,0x5984);
+  if(exchange(s,&q,&r))return 0;
+  struct af_geometry g;
++ /* Single AF after a tap: the command-1 reply is the engine's default
++  * centred window (the touch window only appears after its first measured
++  * frame), so seed the very first BF configuration from the touch window.
++  * Continuous AF already receives it from the engine; no touch = unchanged. */
++ float touch[4];
++ const int touched=!caf&&af_touch_window(s,touch);
++ if(touched)memcpy(r.window,touch,sizeof(touch));
+  /* Config IDs are the requesting SOF, not arbitrary generation numbers.
+   * The real AF port also uses this field as skip-until-frame scheduling.
+   */
+@@ -302,6 +334,7 @@
+  clear_output(s,out,q.frame);af_geometry_config(&g,s->object+0x3c18);config_output(s);
+  if(move(s,&r,q.frame)){restore(s,out,"initial-actuator-ACK",q.frame);return 1;}
+  publish(s,out,3);
++ if(touched)LOG("ORIGINAL_AF_TOUCH_WINDOW mode=single window=%.4f/%.4f/%.4f/%.4f",touch[0],touch[1],touch[2],touch[3]);
+  if(s->roi_extended)LOG("ORIGINAL_AF_EXTENDED_ROI crop=%d rect=%u/%u/%u/%u",s->cropped,s->roi.x,s->roi.y,s->roi.width,s->roi.height);
+  LOG("ORIGINAL_AF_BEGIN mode=%s controls=%u frame=%u physical=%u ROI=%u/%u/%u/%u grid=%ux%u pixels=%u generation=%u touch=%d requested=%u/%u/%u/%u aux=measured-global-histogram-when-matched",caf?"continuous":"single",caf?q.controls:1u,q.frame,s->physical,g.left,g.top,g.width,g.height,g.h,g.v,g.pixels,g.generation,s->roi_active,s->roi.x,s->roi.y,s->roi.width,s->roi.height);return 1;
+ }

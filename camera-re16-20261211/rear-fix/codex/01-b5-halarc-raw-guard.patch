@@ -1,0 +1,38 @@
+--- a/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -8041,6 +8041,14 @@
+     return needRotationReprocess();
+ }
+ 
++bool QCamera3HardwareInterface::talkmanHalArcEnabled() const
++{
++    // Camera2 RAW goes to the client. Only the internal RAW dump channel
++    // supplies the same-frame RAW cache used by the HAL ARC renderer.
++    return talkmanArcEnabled() && (mRawDumpChannel != NULL ||
++            !property_get_bool("persist.camera.talkman.halarcrawguard", false));
++}
++
+ bool QCamera3HardwareInterface::talkmanFullFieldOfView(metadata_buffer_t *metadata)
+ {
+     if (metadata == NULL) return false;
+--- a/QCamera2/HAL3/QCamera3HWI.h
++++ b/QCamera2/HAL3/QCamera3HWI.h
+@@ -183,6 +183,7 @@
+     bool needRotationReprocess();
+     bool needReprocess(uint32_t postprocess_mask);
+     bool needJpegRotation();
++    bool talkmanHalArcEnabled() const;
+     /* R02: true when the still crop (sensor output coords) maps to the whole
+      * active array, i.e. no digital zoom. */
+     bool talkmanFullFieldOfView(metadata_buffer_t *metadata);
+--- a/QCamera2/HAL3/QCamera3PostProc.cpp
++++ b/QCamera2/HAL3/QCamera3PostProc.cpp
+@@ -1264,7 +1264,7 @@
+     /* R02: original Windows ARC still image replaces the ISP snapshot YUV for
+      * full-FOV 4:3 stills when its same-frame RAW is available; any failure
+      * keeps the native snapshot unchanged. */
+-    if (talkmanArcEnabled() && main_stream->getMyType() == CAM_STREAM_TYPE_SNAPSHOT &&
++    if (hal_obj->talkmanHalArcEnabled() && main_stream->getMyType() == CAM_STREAM_TYPE_SNAPSHOT &&
+             metadata != NULL) {
+         cam_format_t fmt = CAM_FORMAT_MAX;
+         main_stream->getFormat(fmt);

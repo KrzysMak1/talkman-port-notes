@@ -1,0 +1,1169 @@
+--- a/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/Makefile
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/Makefile
+@@ -13,6 +13,6 @@
+ # Off unless the kernel is built with TALKMAN_HILL_FLASH=1; the default build
+ # compiles exactly the objects above and ignores msm_flash_hill.[ch] and hill.c.
+ ifeq ($(TALKMAN_HILL_FLASH),1)
+-msm_flash-y := msm_flash_hill.o hill_nvm.o
++msm_flash-y := msm_flash_hill.o hill_nvm.o hill_win.o
+ obj-$(CONFIG_MSMB_CAMERA) += hill.o
+ endif
+--- a/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash_hill.c
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/msm_flash_hill.c
+@@ -42,6 +42,7 @@
+ #include "msm_camera_dt_util.h"
+ #include "msm_cci.h"
+ #include "../../msm_flash_sync.h"
++#include "hill_win.h"	/* TALKMAN E7 */
+ 
+ /* talkman (Lumia 950 RM-1104): the camera flash LEDs are switched by TORCH_EN
+  * GPIO 12 (gpio-leds "led:flash_torch", DT default trigger
+@@ -541,6 +542,12 @@
+ 	return true;
+ }
+ 
++/* TALKMAN E7: the E6 bucket, used by hill_win.c as a second, stricter cooldown */
++bool talkman_hill_e6_charge(int ms)
++{
++	return msm_flash_load_charge(ms);
++}
++
+ static struct msm_camera_i2c_reg_setting_array flash_rep_setting;
+ static bool flash_rep_valid;
+ static unsigned long flash_rep_deadline;
+@@ -603,6 +610,7 @@
+ static inline void msm_flash_wd_cancel(void)
+ {
+ 	hill_wd_retries = 0;	/* TALKMAN E6 */
++	hill_win_cancel();	/* TALKMAN E7: preflash train */
+ 	cancel_delayed_work(&flash_wd_work);
+ 	cancel_delayed_work(&flash_rep_work);
+ 	cancel_delayed_work(&flash_sync_fb_work);
+@@ -1325,6 +1333,16 @@
+ 	}
+ 	hill_dirty = true;
+ 
++	/* TALKMAN E7: Windows flash/torch profile (hill_win_mode, default 0 = E6) */
++	{
++		int hrc;
++
++		if (hill_win_cfg(flash_ctrl, cfg_type, &hrc)) {
++			rc = hrc;
++			goto release;
++		}
++	}
++
+ 	if (!flash_data->cfg.settings ||
+ 	    (hill_dt_only && cfg_type <= CFG_FLASH_HIGH &&
+ 	     flash_ctrl->dt_setting_valid[cfg_type])) {
+--- a/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/hill_nvm.c
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/hill_nvm.c
+@@ -13,6 +13,7 @@
+ #include "msm_flash_hill.h"
+ #include "msm_camera_dt_util.h"
+ #include "msm_cci.h"
++#include "hill_win.h"	/* TALKMAN E7 */
+ 
+ /* msm_flash_hill.c (TALKMAN E6 / E6d) */
+ extern int talkman_hill_stage;
+@@ -343,6 +344,8 @@
+ 		f->flash_i2c_client.i2c_func_tbl->i2c_util(
+ 			&f->flash_i2c_client, MSM_CCI_RELEASE);
+ 	hill_nvm_rc = sbrc ? sbrc : rc;
++	/* TALKMAN E7: hand the NVM to the Windows flash profile (validated there) */
++	hill_win_nvm_update(hill_nvm_buf, (!hill_nvm_rc ? hill_nvm_mask : 0), hill_nvm_nibble);
+ 	pr_info("TALKMAN_HILL_NVM_DONE rc=%d pages=0x%x nibble=%s standby=%s\n",
+ 		hill_nvm_rc, hill_nvm_mask,
+ 		hill_nvm_nibble < 0 ? "n/a" : (hill_nvm_nibble ? "ok" : "BAD"),
+--- /dev/null
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/hill_win.c
+@@ -0,0 +1,534 @@
++/* Copyright (c) 2026 the Talkman port authors.  GPL-2.0 only.
++ *
++ * hill_win.c -- Hill "Windows flash" profile (Talkman E7, LUKA 29).
++ * Part of the TALKMAN_HILL_FLASH=1 variant only; own code, no code of Microsoft.
++ * Logic in hill_win_core.h (host-tested against the Windows driver emulation).
++ *
++ * Off by default: hill_win_mode=0 leaves the E6 sequences untouched.
++ *
++ *   hill_win_mode   bit0 (1) CFG LOW   = Windows torch encoding, level hill_win_torch_level
++ *                   bit1 (2) CFG HIGH  = Windows flash: per-LED currents from the table
++ *                                        (nearest (RG,BG) to hill_win_target), 02..08 as
++ *                                        qccamflash8992.sys 0x409b10, then 08=03 after the pulse
++ *                   bit2 (4) CFG LOW   = preflash pulse train with the SAME currents
++ *                                        (experimental, NOT 1:1: Windows preflash is per frame)
++ *   flash_cap_ma_total  default 150, hard maximum 600 mA unless hill_win_ack
++ *   hill_win_ack        write "WINDOWS-2400-ACK": cap may exceed 600 mA (<= 2400), torch levels > 2
++ *   hill_win_table      write-only, text table from tools/hill_btable.py (validated)
++ *   hill_win_target     "rg bg" (R/G*256, B/G*256) of the ambient light; "0 0" = Windows default row
++ *   hill_win_status     read-only
++ *
++ * Safety (all NOT in Windows unless stated): table must belong to the NVM read this
++ * boot (hill_nvm_dump, stage 0) or be the Windows-default-NVM table when the NVM nibble is
++ * bad (Windows: built-in default NVM); total cap; battery budget and 420 ms/14.8 s cooldown
++ * (Windows) AND the stricter E6 bucket; software OFF after every pulse; watchdogs of E6.
++ */
++
++#define pr_fmt(fmt) "%s:%d " fmt, __func__, __LINE__
++
++#include <linux/module.h>
++#include <linux/delay.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <linux/workqueue.h>
++#include "msm_camera_dt_util.h"
++#include "msm_cci.h"
++#include "hill_win.h"
++#include "hill_win_core.h"
++
++extern int talkman_hill_stage;
++extern struct msm_flash_ctrl_t *talkman_hill_ctrl;
++
++static int hill_win_mode;
++module_param(hill_win_mode, int, 0644);
++MODULE_PARM_DESC(hill_win_mode, "bit0 torch Windows regs, bit1 flash Windows (HIGH), bit2 preflash train (0 = E6)");
++
++static int flash_cap_ma_total = 150;
++module_param(flash_cap_ma_total, int, 0644);
++MODULE_PARM_DESC(flash_cap_ma_total, "total LED current cap in mA (default 150, max 600 without ack)");
++
++static int hill_win_ms = 8;
++module_param(hill_win_ms, int, 0644);
++MODULE_PARM_DESC(hill_win_ms, "main flash pulse length ms (4..80)");
++
++static int hill_win_prime = 1;
++module_param(hill_win_prime, int, 0644);
++MODULE_PARM_DESC(hill_win_prime, "1 = torch-mode level 0 write before 08=E7 (not Windows)");
++
++static int hill_win_batt = 1;
++module_param(hill_win_batt, int, 0644);
++MODULE_PARM_DESC(hill_win_batt, "1 = Windows battery budget");
++
++static int hill_win_therm = 1;
++module_param(hill_win_therm, int, 0644);
++MODULE_PARM_DESC(hill_win_therm, "1 = Windows leaky bucket cooldown (420 ms/event, 14.8 s)");
++
++static int hill_win_torch_level = 1;
++module_param(hill_win_torch_level, int, 0644);
++MODULE_PARM_DESC(hill_win_torch_level, "torch level 1..7 for bit0 (Windows = 6, needs ack above 2)");
++
++static int hill_win_require_nvm = 1;
++module_param(hill_win_require_nvm, int, 0644);
++MODULE_PARM_DESC(hill_win_require_nvm, "1 = table must match the NVM read this boot");
++
++static int hill_pre_ms = 8;
++module_param(hill_pre_ms, int, 0644);
++static int hill_pre_period_ms = 66;
++module_param(hill_pre_period_ms, int, 0644);
++static int hill_pre_frames = 49;	/* Windows 0x64469c: 1.5*30+3 -> 49 frames */
++module_param(hill_pre_frames, int, 0644);
++MODULE_PARM_DESC(hill_pre_frames, "preflash train length in ticks (Windows timeout 1.5*fps+3)");
++
++static DEFINE_MUTEX(hw_lock);
++static struct hw_table hw_tab;	/* guarded by hw_lock */
++static struct hw_batt hw_bat;
++static struct hw_leaky hw_therm;
++static int hw_ack;
++static int hw_trg_rg, hw_trg_bg;
++static u8 hw_nvm[64];
++static int hw_nvm_state;	/* 0 unknown, 1 valid (nibble ok), -1 bad nibble */
++static u32 hw_nvm_crc;
++/* last event, for the status file */
++static int hw_last_row = -1, hw_last_code, hw_last_total_ma, hw_last_rg, hw_last_bg;
++static u8 hw_last_c[3];
++static int hw_fired, hw_denied;
++
++static struct msm_flash_ctrl_t *hw_pre_ctrl;
++static bool hw_pre_active;
++static int hw_pre_ticks;
++static void hw_pre_tick(struct work_struct *w);
++static DECLARE_DELAYED_WORK(hw_pre_work, hw_pre_tick);
++
++static s64 hw_now_ms(void)
++{
++	return ktime_to_ms(ktime_get()) + 1;
++}
++
++static int hw_wr(struct msm_flash_ctrl_t *f, u8 reg, u8 val)
++{
++	int rc = -EIO, t;
++
++	for (t = 0; t < 3; t++) {
++		rc = f->flash_i2c_client.i2c_func_tbl->i2c_write(
++			&f->flash_i2c_client, reg, val, MSM_CAMERA_I2C_BYTE_DATA);
++		if (rc >= 0)
++			return 0;
++		usleep_range(1000, 1500);
++	}
++	return rc < 0 ? rc : -EIO;
++}
++
++static int hw_seq(struct msm_flash_ctrl_t *f, const struct hw_reg *r, int n)
++{
++	int i, rc;
++
++	for (i = 0; i < n; i++) {
++		rc = hw_wr(f, r[i].reg, r[i].val);
++		if (rc)
++			return rc;
++	}
++	return 0;
++}
++
++/* standby; the part has no hardware auto-off.  Always tried, 3 times. */
++static int hw_off(struct msm_flash_ctrl_t *f)
++{
++	int rc = hw_wr(f, 0x08, 0x03);
++
++	if (rc)
++		pr_err("TALKMAN_HILL_OFF_FAULT win pulse end rc %d (watchdog will retry)\n", rc);
++	return rc;
++}
++
++static int hw_batt_sample_ma(void)
++{
++	struct power_supply *psy = power_supply_get_by_name("battery");
++	union power_supply_propval v;
++
++	if (psy && psy->get_property &&
++	    !psy->get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &v)) {
++		int ma = v.intval / 1000;
++
++		return ma < 0 ? -ma : ma;
++	}
++	return -1;
++}
++
++/* returns NULL when the table may be used with the NVM state, else the reason */
++static const char *hw_check_table(void)
++{
++	if (hw_tab.n < 1)
++		return "no-table";
++	if (!READ_ONCE(hill_win_require_nvm))
++		return NULL;
++	if (hw_nvm_state == 0)
++		return "nvm-unknown (hill_nvm_dump at stage 0 first)";
++	if (hw_nvm_state > 0)
++		return (!hw_tab.nvm_default && hw_tab.nvm_crc == hw_nvm_crc) ?
++			NULL : "table-nvm-mismatch";
++	/* bad nibble: Windows uses its built-in default NVM */
++	return hw_tab.nvm_default ? NULL : "nvm-bad-needs-default-table";
++}
++
++/*
++ * One flash pulse with the Windows registers.  flash_mutex held.
++ * pre: preflash tick (no thermal charge: the train is charged once at its start).
++ * Returns 0 when it fired, or a negative errno; a denial (policy) is rc 0, fired=false.
++ */
++static int hw_flash_pulse(struct msm_flash_ctrl_t *f, bool pre, bool charge_therm,
++	bool first)
++{
++	struct hw_reg r[16];
++	const char *why;
++	u8 c[3];
++	int row, n, rc, code = 0, ma, cap, ms, trg_rg, trg_bg, total, ack;
++	bool pulse;
++
++	mutex_lock(&hw_lock);
++	why = hw_check_table();
++	if (why) {
++		pr_info("TALKMAN_HILL_WIN_DENY reason=%s\n", why);
++		goto deny;
++	}
++	trg_rg = hw_trg_rg;
++	trg_bg = hw_trg_bg;
++	ack = hw_ack;
++	row = hw_pick(&hw_tab, trg_rg, trg_bg);
++	if (row < 0) {
++		why = "empty-table";
++		goto deny;
++	}
++	memcpy(c, hw_tab.e[row].c, 3);
++
++	/* Windows battery budget: one fuel-gauge sample per event */
++	if (READ_ONCE(hill_win_batt)) {
++		ma = hw_batt_sample_ma();
++		if (ma >= 0)
++			hw_batt_add(&hw_bat, ma);
++		/* no gauge: no sample -> history stays empty -> Windows start fallback 250 mA */
++		code = hw_batt_apply(&hw_bat, c, 1);
++		if (code == HW_BATT_BLOCK) {
++			pr_info("TALKMAN_HILL_WIN_DENY reason=battery-block (load sample %d mA >= 5000)\n", ma);
++			why = "battery-block";
++			goto deny;
++		}
++	}
++
++	/* our total cap is the last word */
++	cap = hw_cap_ma(READ_ONCE(flash_cap_ma_total), ack);
++	hw_cap_counts(c, cap / HW_MA_PER_COUNT);
++	total = (c[0] + c[1] + c[2]) * HW_MA_PER_COUNT;
++	if (!total) {
++		why = "zero-after-cap";
++		goto deny;
++	}
++
++	if (charge_therm) {
++		ms = READ_ONCE(hill_win_ms);
++		if (READ_ONCE(hill_win_therm) &&
++		    !hw_leaky_charge(&hw_therm, hw_now_ms(), 420, 14000)) {
++			why = "windows-cooldown";
++			goto deny;
++		}
++		if (!talkman_hill_e6_charge((pre ? READ_ONCE(hill_pre_ms) : ms) + 4)) {
++			why = "e6-cooldown";
++			goto deny;
++		}
++	}
++	hw_last_row = row;
++	hw_last_rg = hw_tab.e[row].rg;
++	hw_last_bg = hw_tab.e[row].bg;
++	hw_last_code = code;
++	hw_last_total_ma = total;
++	memcpy(hw_last_c, c, 3);
++	mutex_unlock(&hw_lock);
++
++	ms = pre ? READ_ONCE(hill_pre_ms) : READ_ONCE(hill_win_ms);
++	if (ms < 4)
++		ms = 4;
++	if (ms > 80)
++		ms = 80;
++
++	/* 1. prime (not Windows), 2. the Windows write 02..08 ending with 08=E7 */
++	rc = 0;
++	pulse = true;		/* from the first write on the part may be armed: always end in standby */
++	if (READ_ONCE(hill_win_prime)) {
++		n = hw_build_prime(r);
++		rc = hw_seq(f, r, n);
++	}
++	if (!rc) {
++		n = hw_build_flash(r, c, ms, 0, pre && first);
++		rc = hw_seq(f, r, n);
++	}
++	if (pulse) {
++		if (!rc)
++			msleep(ms + 2);
++		hw_off(f);
++	}
++	pr_info("TALKMAN_HILL_WIN %s c02=%d c03=%d c04=%d total=%dmA cap=%dmA ms=%d row=%d target=%d,%d batt_code=%d rc=%d\n",
++		pre ? "preflash" : "flash", c[0], c[1], c[2], total, cap, ms,
++		row, trg_rg, trg_bg, code, rc);
++	if (!rc)
++		hw_fired++;
++	return rc;
++
++deny:
++	hw_denied++;
++	mutex_unlock(&hw_lock);
++	pr_info("TALKMAN_HILL_WIN_DENY reason=%s\n", why ? why : "?");
++	return 0;
++}
++
++static void hw_pre_tick(struct work_struct *w)
++{
++	struct msm_flash_ctrl_t *f = hw_pre_ctrl;
++
++	if (!f)
++		return;
++	mutex_lock(f->flash_mutex);
++	if (hw_pre_active && f->flash_state == MSM_CAMERA_FLASH_INIT) {
++		if (hw_pre_ticks >= READ_ONCE(hill_pre_frames)) {
++			hw_pre_active = false;
++			pr_info("TALKMAN_HILL_WIN preflash timeout after %d ticks (Windows 1.5*fps+3 frames)\n",
++				hw_pre_ticks);
++		} else {
++			hw_pre_ticks++;
++			if (hw_flash_pulse(f, true, false, false) < 0)
++				hw_pre_active = false;
++			else
++				mod_delayed_work(system_wq, &hw_pre_work,
++					msecs_to_jiffies(
++					  clamp(READ_ONCE(hill_pre_period_ms), 20, 500)));
++		}
++	}
++	mutex_unlock(f->flash_mutex);
++}
++
++void hill_win_cancel(void)
++{
++	hw_pre_active = false;
++	cancel_delayed_work(&hw_pre_work);
++}
++
++int hill_win_cfg(struct msm_flash_ctrl_t *f, uint32_t cfg_type, int *rc)
++{
++	int mode = READ_ONCE(hill_win_mode);
++
++	if (cfg_type == CFG_FLASH_HIGH && (mode & 2)) {
++		hill_win_cancel();
++		*rc = hw_flash_pulse(f, false, true, true);
++		return 1;
++	}
++	if (cfg_type == CFG_FLASH_LOW && (mode & 4)) {
++		hill_win_cancel();
++		hw_pre_ctrl = f;
++		hw_pre_ticks = 1;
++		*rc = hw_flash_pulse(f, true, true, true);
++		if (*rc >= 0) {
++			hw_pre_active = true;
++			mod_delayed_work(system_wq, &hw_pre_work,
++				msecs_to_jiffies(clamp(READ_ONCE(hill_pre_period_ms), 20, 500)));
++		}
++		return 1;
++	}
++	if (cfg_type == CFG_FLASH_LOW && (mode & 1)) {
++		struct hw_reg r[8];
++		int lvl = READ_ONCE(hill_win_torch_level), n;
++
++		mutex_lock(&hw_lock);
++		if (lvl > HW_TORCH_NOACK_LEVEL && !hw_ack)
++			lvl = HW_TORCH_NOACK_LEVEL;
++		mutex_unlock(&hw_lock);
++		n = hw_build_torch(r, lvl);
++		*rc = hw_seq(f, r, n);
++		pr_info("TALKMAN_HILL_WIN torch level=%d rc=%d\n", lvl, *rc);
++		return 1;
++	}
++	return 0;
++}
++
++/* ---------------------------------------------------------------- NVM */
++void hill_win_nvm_update(const u8 *nvm, unsigned int mask, int nibble)
++{
++	mutex_lock(&hw_lock);
++	if (mask == 0xf && nibble >= 0) {
++		memcpy(hw_nvm, nvm, 64);
++		hw_nvm_crc = hw_crc32(hw_nvm, 64);
++		hw_nvm_state = nibble ? 1 : -1;
++	} else {
++		hw_nvm_state = 0;
++	}
++	pr_info("TALKMAN_HILL_WIN nvm state=%d crc=%08x\n", hw_nvm_state, hw_nvm_crc);
++	mutex_unlock(&hw_lock);
++}
++
++/* ------------------------------------------------------------- params */
++static int hw_table_set(const char *val, const struct kernel_param *kp)
++{
++	static struct hw_table tmp;	/* guarded by hw_lock */
++	int rc;
++
++	mutex_lock(&hw_lock);
++	rc = hw_table_parse(&tmp, val, strlen(val));
++	if (rc) {
++		pr_err("TALKMAN_HILL_WIN table rejected rc=%d (table unchanged)\n", rc);
++		mutex_unlock(&hw_lock);
++		return -EINVAL;
++	}
++	hw_tab = tmp;
++	pr_info("TALKMAN_HILL_WIN table loaded n=%d nvm=%s%08x\n", hw_tab.n,
++		hw_tab.nvm_default ? "DEFAULT" : "", hw_tab.nvm_default ? 0 : hw_tab.nvm_crc);
++	mutex_unlock(&hw_lock);
++	return 0;
++}
++static const struct kernel_param_ops hw_table_ops = { .set = hw_table_set };
++module_param_cb(hill_win_table, &hw_table_ops, NULL, 0200);
++
++static int hw_target_set(const char *val, const struct kernel_param *kp)
++{
++	int rg, bg;
++
++	if (sscanf(val, "%d %d", &rg, &bg) != 2 || rg < 0 || rg > 1023 || bg < 0 || bg > 1023)
++		return -EINVAL;
++	hw_trg_rg = rg;
++	hw_trg_bg = bg;
++	return 0;
++}
++static int hw_target_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d %d\n", hw_trg_rg, hw_trg_bg);
++}
++static const struct kernel_param_ops hw_target_ops = {
++	.set = hw_target_set, .get = hw_target_get };
++module_param_cb(hill_win_target, &hw_target_ops, NULL, 0644);
++
++static int hw_ack_set(const char *val, const struct kernel_param *kp)
++{
++	hw_ack = !strncmp(val, "WINDOWS-2400-ACK", 16);
++	pr_info("TALKMAN_HILL_WIN ack=%d\n", hw_ack);
++	return 0;
++}
++static int hw_ack_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", hw_ack);
++}
++static const struct kernel_param_ops hw_ack_ops = {
++	.set = hw_ack_set, .get = hw_ack_get };
++module_param_cb(hill_win_ack, &hw_ack_ops, NULL, 0644);
++
++/* (RG,BG) of the last mixture, R/G*256 and B/G*256 of the table row (for AWB) */
++static int hw_mix_get(char *buf, const struct kernel_param *kp)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d %d\n", hw_last_rg, hw_last_bg);
++}
++static const struct kernel_param_ops hw_mix_ops = { .get = hw_mix_get };
++module_param_cb(hill_win_mix, &hw_mix_ops, NULL, 0444);
++
++static int hw_status_get(char *buf, const struct kernel_param *kp)
++{
++	int n;
++
++	mutex_lock(&hw_lock);
++	n = scnprintf(buf, PAGE_SIZE,
++		"mode=%d stage=%d table_n=%d table_nvm=%s%08x nvm_state=%d nvm_crc=%08x ack=%d cap_ma=%d "
++		"target=%d,%d batt_samples=%d therm_load_ms=%lld therm_latched=%d fired=%d denied=%d "
++		"last_row=%d last_c=%d/%d/%d last_total_ma=%d last_batt_code=%d\n",
++		READ_ONCE(hill_win_mode), talkman_hill_stage, hw_tab.n,
++		hw_tab.nvm_default ? "DEFAULT" : "", hw_tab.nvm_default ? 0 : hw_tab.nvm_crc,
++		hw_nvm_state, hw_nvm_crc, hw_ack,
++		hw_cap_ma(READ_ONCE(flash_cap_ma_total), hw_ack), hw_trg_rg, hw_trg_bg,
++		hw_bat.n, (long long)hw_therm.load, hw_therm.latched, hw_fired, hw_denied,
++		hw_last_row, hw_last_c[0], hw_last_c[1], hw_last_c[2], hw_last_total_ma,
++		hw_last_code);
++	mutex_unlock(&hw_lock);
++	return n;
++}
++static const struct kernel_param_ops hw_status_ops = { .get = hw_status_get };
++module_param_cb(hill_win_status, &hw_status_ops, NULL, 0444);
++
++/* ------------------------------------------------ bench helpers (E7 procedure)
++ * hill_win_fire  write 1: ONE flash pulse through the same code as CFG_FLASH_HIGH (stage >= 2 and
++ *                hill_win_mode bit1 required; table/NVM/cap/battery/cooldown all apply), no camera needed.
++ * hill_win_regs  read-only: regs 02..08 and 0c (read only; CCI is brought up and released if needed). */
++static int hw_bench_up(struct msm_flash_ctrl_t *f, int *held)
++{
++	uint16_t id = 0;
++	int rc;
++
++	*held = 0;
++	if (!f->dt_cci_inited) {
++		rc = f->flash_i2c_client.i2c_func_tbl->i2c_util(&f->flash_i2c_client, MSM_CCI_INIT);
++		if (rc < 0)
++			return rc;
++		*held = 1;
++	}
++	rc = f->flash_i2c_client.i2c_func_tbl->i2c_read(&f->flash_i2c_client,
++		f->dt_id_reg, &id, MSM_CAMERA_I2C_BYTE_DATA);
++	if (rc < 0 || (id & 0xff) != f->dt_id_val || f->dt_id_val != 0x16) {
++		if (*held)
++			f->flash_i2c_client.i2c_func_tbl->i2c_util(&f->flash_i2c_client, MSM_CCI_RELEASE);
++		*held = 0;
++		return rc < 0 ? rc : -ENODEV;
++	}
++	return 0;
++}
++
++static int hw_fire_set(const char *val, const struct kernel_param *kp)
++{
++	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
++	int v, rc, held;
++
++	if (kstrtoint(val, 0, &v) || v != 1)
++		return -EINVAL;
++	if (!f || !f->dt_id_valid)
++		return -ENODEV;
++	if (talkman_hill_stage < 2 || !(READ_ONCE(hill_win_mode) & 2)) {
++		pr_info("TALKMAN_HILL_WIN_DENY reason=fire needs stage>=2 and hill_win_mode&2 (stage=%d mode=%d)\n",
++			talkman_hill_stage, hill_win_mode);
++		return -EPERM;
++	}
++	mutex_lock(f->flash_mutex);
++	rc = hw_bench_up(f, &held);
++	if (!rc) {
++		hill_win_cancel();
++		rc = hw_flash_pulse(f, false, true, true);
++		/* never drop CCI after a failed pulse: the standby write may still be needed */
++		if (held && rc >= 0)
++			f->flash_i2c_client.i2c_func_tbl->i2c_util(&f->flash_i2c_client, MSM_CCI_RELEASE);
++	}
++	mutex_unlock(f->flash_mutex);
++	return rc;
++}
++static const struct kernel_param_ops hw_fire_ops = { .set = hw_fire_set };
++module_param_cb(hill_win_fire, &hw_fire_ops, NULL, 0200);
++
++static int hw_regs_get(char *buf, const struct kernel_param *kp)
++{
++	struct msm_flash_ctrl_t *f = talkman_hill_ctrl;
++	static const u8 rl[] = { 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0c };
++	uint16_t d;
++	int rc, held = 0, i, n = 0;
++
++	if (!f || !f->dt_id_valid)
++		return scnprintf(buf, PAGE_SIZE, "no-flash-node\n");
++	mutex_lock(f->flash_mutex);
++	rc = hw_bench_up(f, &held);
++	if (rc) {
++		n = scnprintf(buf, PAGE_SIZE, "unavailable rc=%d\n", rc);
++	} else {
++		for (i = 0; i < (int)sizeof(rl); i++) {
++			d = 0xffff;
++			f->flash_i2c_client.i2c_func_tbl->i2c_read(&f->flash_i2c_client, rl[i], &d,
++				MSM_CAMERA_I2C_BYTE_DATA);
++			n += scnprintf(buf + n, PAGE_SIZE - n, "%02x=%02x ", rl[i], d & 0xff);
++		}
++		n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
++		if (held)
++			f->flash_i2c_client.i2c_func_tbl->i2c_util(&f->flash_i2c_client, MSM_CCI_RELEASE);
++	}
++	mutex_unlock(f->flash_mutex);
++	return n;
++}
++static const struct kernel_param_ops hw_regs_ops = { .get = hw_regs_get };
++module_param_cb(hill_win_regs, &hw_regs_ops, NULL, 0444);
+--- /dev/null
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/hill_win.h
+@@ -0,0 +1,19 @@
++/* Copyright (c) 2026 the Talkman port authors.  GPL-2.0 only.
++ * Talkman E7: Hill "Windows flash" profile, interface to msm_flash_hill.c / hill_nvm.c. */
++#ifndef HILL_WIN_H
++#define HILL_WIN_H
++
++#include <linux/types.h>
++#include "msm_flash_hill.h"
++
++/* returns 1 when the profile handled `cfg_type` (result in *rc), 0 = caller continues
++ * with the E6 sequence.  Called with f->flash_mutex held, CCI up, ID verified, stage gate passed. */
++int hill_win_cfg(struct msm_flash_ctrl_t *f, uint32_t cfg_type, int *rc);
++/* cancel the preflash pulse train (flash_mutex held, no _sync) */
++void hill_win_cancel(void);
++/* hill_nvm.c: result of a hill_nvm_dump (64 bytes, mask of pages read, nibble 1/0/-1) */
++void hill_win_nvm_update(const u8 *nvm, unsigned int mask, int nibble);
++/* msm_flash_hill.c: E6 cooldown bucket (stricter than Windows) */
++bool talkman_hill_e6_charge(int ms);
++
++#endif
+--- /dev/null
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/sensor/flash/hill_win_core.h
+@@ -0,0 +1,478 @@
++/* Copyright (c) 2026 the Talkman port authors.  GPL-2.0 only.
++ *
++ * hill_win_core.h -- pure logic of the Hill "Windows flash" profile (Talkman E7).
++ * Header-only, no kernel services: the same text is compiled into the kernel
++ * (hill_win.c) and into the host test (E7-full-flash/tests/hill_win_test.c).
++ *
++ * What is 1:1 with Windows (qccamflash8992.sys, emulated in E6b/E6c):
++ *   - register sequence 02..08 of the flash path (0x409b10) and of torch (0x409a00)
++ *   - limits 0x18 per LED / 0x30 total (0x408504), 50 mA per count
++ *   - timer register 07 = (ms-4)/4+1, ms normalised 4..80 (+4)   (0x408474)
++ *   - droop register 06: 0x58 (+stage by total mA) for the first preflash
++ *   - battery budget (0x40967c / 0x409838), leaky-bucket cooldown (0x406b1c)
++ * NOT 1:1 (own safety layer / heuristics, see RAPORT E7): total current cap
++ * (flash_cap_ma_total), prime write 08=06 before 08=E7, table lookup by
++ * nearest (RG,BG) instead of the 10542-row solver, ack gates.
++ */
++#ifndef HILL_WIN_CORE_H
++#define HILL_WIN_CORE_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++#include <stdint.h>
++#include <stddef.h>
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef int32_t s32;
++typedef int64_t s64;
++typedef uint64_t u64;
++#endif
++
++#define HW_MAX_ENTRIES		256
++#define HW_PER_LED_MAX		0x18	/* Windows 0x408504: 1200 mA */
++#define HW_TOTAL_MAX		0x30	/* Windows 0x408504: 2400 mA */
++#define HW_MA_PER_COUNT		50
++#define HW_NOCAP_MA		600	/* hard maximum of the cap without ack */
++#define HW_TORCH_NOACK_LEVEL	2	/* levels above need ack (Windows = 6) */
++#define HW_ERR_FMT		(-22)
++#define HW_ERR_RANGE		(-34)
++#define HW_ERR_SUM		(-74)
++
++struct hw_entry { u8 rg, bg, c[3]; };	/* c[0]=reg02, c[1]=reg03, c[2]=reg04 */
++
++struct hw_table {
++	int n;
++	int nvm_default;	/* 1 = made for the Windows default NVM */
++	u32 nvm_crc;		/* CRC32 of the 64 byte NVM when !nvm_default */
++	struct hw_entry e[HW_MAX_ENTRIES];
++};
++
++/* ------------------------------------------------------------------ CRC32 */
++static inline u32 hw_crc32(const u8 *p, int n)
++{
++	u32 c = 0xffffffffu;
++	int i, k;
++
++	for (i = 0; i < n; i++) {
++		c ^= p[i];
++		for (k = 0; k < 8; k++)
++			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
++	}
++	return ~c;
++}
++
++/* ----------------------------------------------------------- table parsing
++ * Text format (written by tools/hill_btable.py):
++ *   HILLB1 nvm=<8 hex | DEFAULT> n=<dec> sum=<8 hex>
++ *   then n entries "rr bb c02 c03 c04" (5 x 2 hex digits), whitespace separated
++ * sum = sum of all 5*n entry bytes (mod 2^32).  Everything is validated; on any
++ * error the table is left unusable (n = 0). */
++static inline int hw_hex(char ch)
++{
++	if (ch >= '0' && ch <= '9')
++		return ch - '0';
++	if (ch >= 'a' && ch <= 'f')
++		return ch - 'a' + 10;
++	if (ch >= 'A' && ch <= 'F')
++		return ch - 'A' + 10;
++	return -1;
++}
++
++static inline int hw_isws(char ch)
++{
++	return ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t';
++}
++
++/* parse "<hex digits>" of exactly `digits` length at *pp */
++static inline int hw_hexn(const char **pp, const char *end, int digits, u32 *out)
++{
++	const char *p = *pp;
++	u32 v = 0;
++	int i, h;
++
++	for (i = 0; i < digits; i++) {
++		if (p >= end || (h = hw_hex(*p)) < 0)
++			return -1;
++		v = (v << 4) | (u32)h;
++		p++;
++	}
++	if (p < end && !hw_isws(*p))
++		return -1;
++	*pp = p;
++	*out = v;
++	return 0;
++}
++
++static inline int hw_dec(const char **pp, const char *end, u32 *out)
++{
++	const char *p = *pp;
++	u32 v = 0;
++	int any = 0;
++
++	while (p < end && *p >= '0' && *p <= '9') {
++		v = v * 10 + (u32)(*p - '0');
++		if (v > 100000)
++			return -1;
++		p++;
++		any = 1;
++	}
++	if (!any || (p < end && !hw_isws(*p)))
++		return -1;
++	*pp = p;
++	*out = v;
++	return 0;
++}
++
++static inline void hw_skipws(const char **pp, const char *end)
++{
++	while (*pp < end && hw_isws(**pp))
++		(*pp)++;
++}
++
++static inline int hw_lit(const char **pp, const char *end, const char *lit)
++{
++	const char *p = *pp;
++
++	while (*lit) {
++		if (p >= end || *p != *lit)
++			return -1;
++		p++;
++		lit++;
++	}
++	*pp = p;
++	return 0;
++}
++
++static inline int hw_table_parse(struct hw_table *t, const char *s, int len)
++{
++	const char *p = s, *end = s + len;
++	u32 v, n, sum = 0, want, crc = 0;
++	int i, k, def = 0;
++	struct hw_entry *e;
++
++	t->n = 0;
++	while (end > p && (end[-1] == 0 || hw_isws(end[-1])))
++		end--;
++	hw_skipws(&p, end);
++	if (hw_lit(&p, end, "HILLB1 nvm="))
++		return HW_ERR_FMT;
++	if (!hw_lit(&p, end, "DEFAULT")) {
++		def = 1;
++	} else if (hw_hexn(&p, end, 8, &crc)) {
++		return HW_ERR_FMT;
++	}
++	hw_skipws(&p, end);
++	if (hw_lit(&p, end, "n=") || hw_dec(&p, end, &n))
++		return HW_ERR_FMT;
++	hw_skipws(&p, end);
++	if (hw_lit(&p, end, "sum=") || hw_hexn(&p, end, 8, &want))
++		return HW_ERR_FMT;
++	if (n < 1 || n > HW_MAX_ENTRIES)
++		return HW_ERR_RANGE;
++	e = t->e;
++	for (i = 0; i < (int)n; i++) {
++		u8 b[5];
++		int tot;
++
++		hw_skipws(&p, end);
++		for (k = 0; k < 5; k++) {
++			hw_skipws(&p, end);
++			if (hw_hexn(&p, end, 2, &v))
++				return HW_ERR_FMT;
++			b[k] = (u8)v;
++			sum += v;
++		}
++		tot = b[2] + b[3] + b[4];
++		if (!b[0] || !b[1] || b[2] > HW_PER_LED_MAX ||
++		    b[3] > HW_PER_LED_MAX || b[4] > HW_PER_LED_MAX ||
++		    tot < 1 || tot > HW_TOTAL_MAX)
++			return HW_ERR_RANGE;
++		e[i].rg = b[0];
++		e[i].bg = b[1];
++		e[i].c[0] = b[2];
++		e[i].c[1] = b[3];
++		e[i].c[2] = b[4];
++	}
++	hw_skipws(&p, end);
++	if (p != end)
++		return HW_ERR_FMT;
++	if (sum != want)
++		return HW_ERR_SUM;
++	t->nvm_default = def;
++	t->nvm_crc = crc;
++	t->n = (int)n;
++	return 0;
++}
++
++/* nearest entry to (rg,bg); (0,0) = the "no request" row of Windows */
++static inline int hw_pick(const struct hw_table *t, int rg, int bg)
++{
++	int i, best = -1;
++	s32 bd = 0x7fffffff;
++
++	for (i = 0; i < t->n; i++) {
++		s32 dr = (s32)t->e[i].rg - rg, db = (s32)t->e[i].bg - bg;
++		s32 d = dr * dr + db * db;
++
++		if (d < bd) {
++			bd = d;
++			best = i;
++		}
++	}
++	return best;
++}
++
++/* ------------------------------------------------------------ safety cap */
++/* Effective cap in mA: min(requested, 600) without ack, min(requested, 2400)
++ * with ack; never below 50 (one count), never above the Windows limit. */
++static inline int hw_cap_ma(int requested, int ack)
++{
++	int lim = ack ? HW_TOTAL_MAX * HW_MA_PER_COUNT : HW_NOCAP_MA;
++
++	if (requested < HW_MA_PER_COUNT)
++		requested = HW_MA_PER_COUNT;
++	return requested > lim ? lim : requested;
++}
++
++/* Scale counts down proportionally so that sum <= cap_counts (largest remainder). */
++static inline void hw_cap_counts(u8 c[3], int cap_counts)
++{
++	int tot = c[0] + c[1] + c[2], i, left, f[3], r[3];
++
++	if (tot <= cap_counts)
++		return;
++	left = cap_counts;
++	for (i = 0; i < 3; i++) {
++		int num = c[i] * cap_counts;
++
++		f[i] = num / tot;
++		r[i] = num % tot;
++		left -= f[i];
++	}
++	while (left > 0) {
++		int bi = -1, br = 0;
++
++		for (i = 0; i < 3; i++)
++			if (c[i] > f[i] && r[i] > br) {
++				br = r[i];
++				bi = i;
++			}
++		if (bi < 0)
++			break;
++		f[bi]++;
++		r[bi] = 0;	/* each LED gets at most one remainder unit */
++		left--;
++	}
++	for (i = 0; i < 3; i++)
++		c[i] = (u8)f[i];
++}
++
++/* ------------------------------------------------------ battery budget
++ * Port of qccamflash8992.sys 0x40967c (check) + 0x409838 (scale).
++ * hist[] = recent load samples in mA (20 slots), n = samples taken so far.
++ * Returns the Windows result code: 1 = unchanged, 2 = scaled, 3/4/5/6 = fallback
++ * to 250 mA total, 7 = BLOCKED (counts untouched, caller must not fire). */
++struct hw_batt {
++	int hist[20];
++	int n;			/* samples recorded (saturates at 20 = full) */
++	int pos;
++};
++
++static inline void hw_batt_add(struct hw_batt *b, int ma)
++{
++	if (ma < 0)
++		ma = -ma;
++	b->hist[b->pos] = ma;
++	b->pos = (b->pos + 1) % 20;
++	if (b->n < 20)
++		b->n++;
++}
++
++static inline void hw_scale(u8 c[3], unsigned int limit_ma)
++{
++	unsigned int total = ((unsigned int)c[0] + c[1] + c[2]) & 0xff;
++	unsigned int lim_counts = limit_ma / 50, excess, i;
++
++	if (!total || lim_counts >= total)
++		return;
++	excess = (total - lim_counts) & 0xff;
++	for (i = 0; i < 3; i++) {
++		unsigned int red = (c[i] * excess) / total;	/* trunc, like (char)(int) */
++
++		c[i] = (u8)(c[i] - red);
++	}
++}
++
++#define HW_BATT_BLOCK	7
++static inline int hw_batt_apply(const struct hw_batt *b, u8 c[3], int platform14)
++{
++	unsigned int p = ((unsigned int)c[0] + c[1] + c[2]) * 50;
++	int need, max = 0, i, limit;
++	int full = b->n >= 20;
++
++	need = platform14 ? (int)(p / 10) * 11 : (int)(p / 3) * 4;
++	if (b->n == 0) {			/* no history yet: code 4 */
++		hw_scale(c, 250);
++		return 4;
++	}
++	for (i = 0; i < 20; i++)		/* unused slots are 0, as in Windows */
++		if (b->hist[i] > max)
++			max = b->hist[i];
++	if (!full) {
++		/* Windows: (index == 0 && hist[0] == 0) || max == 0 -> code 3 */
++		if (max == 0 || (b->n == 1 && b->hist[0] == 0)) {
++			hw_scale(c, 250);
++			return 3;
++		}
++		limit = 0x1130;			/* 4400 */
++	} else {
++		limit = 0x11f8;			/* 4600 */
++	}
++	if (max >= 5000)
++		return HW_BATT_BLOCK;		/* code 7: flash blocked */
++	if (limit < need + max) {
++		int x = need - limit + max;	/* excess over the limit */
++
++		if (need < x) {			/* code 5 */
++			hw_scale(c, 250);
++			return 5;
++		} else {
++			int need2 = need - x;
++			int p2 = platform14 ? (need2 / 11) * 10 : (need2 >> 2) * 3;
++
++			if (p2 < 250) {		/* code 6 */
++				hw_scale(c, 250);
++				return 6;
++			}
++			hw_scale(c, (unsigned int)p2);
++			return 2;
++		}
++	}
++	return 1;
++}
++
++/* ------------------------------------------------- leaky-bucket cooldown
++ * Windows 0x406b1c, all in ms: load drains in real time; denies when
++ * load > 800 + arg3 (and latches), adds `add` per event, latches the NEXT
++ * request when load > arg3.  Windows calls it with (add=420, arg3=14000). */
++struct hw_leaky {
++	s64 load;	/* ms */
++	s64 last;	/* ms timestamp, 0 = never */
++	int latched;
++};
++
++static inline int hw_leaky_charge(struct hw_leaky *l, s64 now, int add, int arg3)
++{
++	if (l->last) {
++		s64 el = now - l->last;
++
++		if (el < 0)
++			el = 0;
++		if (l->load > el) {
++			l->load -= el;
++		} else {
++			l->load = 0;
++			l->latched = 0;
++		}
++	}
++	l->last = now;
++	if (l->latched)
++		return 0;
++	if (l->load > 800 + arg3) {
++		l->latched = 1;
++		l->load += 1600;
++		return 0;
++	}
++	l->load += add;
++	if (l->load > arg3)
++		l->latched = 1;
++	return 1;
++}
++
++/* --------------------------------------------------- register sequences */
++struct hw_reg { u8 reg, val; };
++
++/* timer register 07 from the requested pulse length in ms (0x408474 + 0x409b10) */
++static inline u8 hw_timer_code(int ms, int highpower)
++{
++	int lim = highpower ? 40 : 80;
++
++	if (ms < 4)
++		ms = 4;
++	if (ms > lim)
++		ms = lim;
++	ms += 4;
++	if (ms < 5)
++		return 0;
++	ms = (ms - 4) / 4 + 1;
++	return (u8)(ms > 0x1f ? 0x1f : ms);
++}
++
++/* droop register 06: base 0x58 for the first preflash, + stage by total mA */
++static inline u8 hw_droop(int total_ma, int first_preflash)
++{
++	int stage;
++
++	if (total_ma <= 250)
++		return 0;
++	stage = total_ma <= 1750 ? 0 : total_ma <= 1900 ? 2 :
++		total_ma <= 2050 ? 4 : 6;
++	return (u8)((first_preflash ? 0x58 : 0) + stage);
++}
++
++/* the "prime" step is NOT Windows: torch mode with level 0, so the boost converter is
++ * running before 08=E7 (measured by hraj9258: flash mode does not start from standby) */
++static inline int hw_build_prime(struct hw_reg *r)
++{
++	int n = 0;
++
++	r[n].reg = 0x05; r[n++].val = 0x19;
++	r[n].reg = 0x02; r[n++].val = 0x00;
++	r[n].reg = 0x03; r[n++].val = 0x00;
++	r[n].reg = 0x04; r[n++].val = 0x00;
++	r[n].reg = 0x06; r[n++].val = 0x00;
++	r[n].reg = 0x07; r[n++].val = 0x00;
++	r[n].reg = 0x08; r[n++].val = 0x06;
++	return n;
++}
++
++/* Windows flash write 0x409b10: 02,03,04 = counts (level 0), 05=D9, 06, 07, 08=E7 */
++static inline int hw_build_flash(struct hw_reg *r, const u8 c[3], int ms,
++	int highpower, int first_preflash)
++{
++	int n = 0, tot = (c[0] + c[1] + c[2]) * HW_MA_PER_COUNT;
++
++	r[n].reg = 0x02; r[n++].val = c[0];
++	r[n].reg = 0x03; r[n++].val = c[1];
++	r[n].reg = 0x04; r[n++].val = c[2];
++	r[n].reg = 0x05; r[n++].val = 0xd9;
++	r[n].reg = 0x06; r[n++].val = hw_droop(tot, first_preflash);
++	r[n].reg = 0x07; r[n++].val = hw_timer_code(ms, highpower);
++	r[n].reg = 0x08; r[n++].val = 0xe7;
++	return n;
++}
++
++/* torch 0x409a00: level in bits [7:5] of 02..04 (Windows: level 6 = 0xC0), 05=19, 08=06 */
++static inline int hw_build_torch(struct hw_reg *r, int level)
++{
++	int n = 0;
++	u8 v;
++
++	if (level < 1)
++		level = 1;
++	if (level > 7)
++		level = 7;
++	v = (u8)(level << 5);
++	r[n].reg = 0x02; r[n++].val = v;
++	r[n].reg = 0x03; r[n++].val = v;
++	r[n].reg = 0x04; r[n++].val = v;
++	r[n].reg = 0x05; r[n++].val = 0x19;
++	r[n].reg = 0x06; r[n++].val = 0x00;
++	r[n].reg = 0x07; r[n++].val = 0x00;
++	r[n].reg = 0x08; r[n++].val = 0x06;
++	return n;
++}
++
++#endif /* HILL_WIN_CORE_H */
+--- a/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/Makefile
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/Makefile
+@@ -2,3 +2,8 @@
+ ccflags-y += -Idrivers/media/platform/msm/camera_v2/sensor/io
+ obj-$(CONFIG_MSMB_CAMERA) += msm_isp.o msm_buf_mgr.o msm_isp_util.o msm_isp_axi_util.o msm_isp_stats_util.o
+ obj-$(CONFIG_MSMB_CAMERA) += msm_isp47.o msm_isp46.o msm_isp44.o msm_isp40.o msm_isp32.o
++# Talkman E7: SOF / capture-request hooks for the Hill frame-synchronised flash
++# (compiled only with TALKMAN_HILL_FLASH=1; the default build is unchanged).
++ifeq ($(TALKMAN_HILL_FLASH),1)
++ccflags-y += -DTALKMAN_HILL_FLASH_HOOKS
++endif
+--- a/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/msm_isp_axi_util.c
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/msm_isp_axi_util.c
+@@ -643,7 +643,7 @@
+ 
+ 			vfe_dev->axi_data.src_info[frame_src].frame_id +=
+ 				vfe_dev->axi_data.src_info[frame_src].
+-				sof_counter_step;
++				sof_counter_step; TALKMAN_FLASH_SOF(src_info->frame_id);
+ 			if (!src_info->frame_id &&
+ 				!src_info->reg_update_frame_id &&
+ 				((src_info->frame_id -
+@@ -2301,7 +2301,7 @@
+ 
+ 	if (!stream_info->controllable_output)
+ 		return 0;
+-
++	TALKMAN_FLASH_REQ(frame_id);
+ 
+ 	if (stream_info->stream_src >= VFE_AXI_SRC_MAX) {
+ 		pr_err("%s:%d invalid stream src %d\n", __func__, __LINE__,
+--- a/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/msm_isp_util.h
++++ b/kernel/mmo/msm8994/drivers/media/platform/msm/camera_v2/isp/msm_isp_util.h
+@@ -79,4 +79,18 @@
+ void msm_isp_print_fourcc_error(const char *origin, uint32_t fourcc_format);
+ void msm_isp_flush_tasklet(struct vfe_device *vfe_dev);
+ 
++
++/* Talkman E7: hooks of the Hill frame-synchronised flash.  Empty unless the kernel is built
++ * with TALKMAN_HILL_FLASH=1 (isp/Makefile defines TALKMAN_HILL_FLASH_HOOKS), so the default
++ * build is bit-identical.  The call sites in msm_isp_axi_util.c are on existing lines
++ * (no line shift: __LINE__ in the printk calls stays the same). */
++#ifdef TALKMAN_HILL_FLASH_HOOKS
++#include "msm_flash_sync.h"
++#define TALKMAN_FLASH_SOF(f) msm_flash_sof_notify(f)
++#define TALKMAN_FLASH_REQ(f) msm_flash_capture_request(f)
++#else
++#define TALKMAN_FLASH_SOF(f) do { } while (0)
++#define TALKMAN_FLASH_REQ(f) do { } while (0)
++#endif
++
+ #endif /* __MSM_ISP_UTIL_H__ */

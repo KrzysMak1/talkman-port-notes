@@ -1,0 +1,361 @@
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf.h
+@@ -36,6 +36,18 @@
+     AF_PD_LAYOUT_DCC3,
+     AF_PD_LAYOUT_DCC11,
+     AF_PD_LAYOUT_DCC12,
++    /* Opt-in (pdafwin=1) full-frame Windows-geometry layouts carrying the real
++     * 0x0344/0x0346 crop origin from windows_geometry.c: (0,136) for 5344x3744
++     * (fullraw=1) and (176,136) for 4992x3744 (fullraw=0). */
++    AF_PD_LAYOUT_FULL_WIN_5344,
++    AF_PD_LAYOUT_FULL_WIN_4992,
++    AF_PD_LAYOUT_MAX = AF_PD_LAYOUT_FULL_WIN_4992,
++};
++
++enum af_pd_orient_mode {
++    AF_PD_ORIENT_DEFAULT = 0,
++    AF_PD_ORIENT_HW_0101 = 1,   /* sensor writes 0x0101=0x03 (matches Windows); no SW flip */
++    AF_PD_ORIENT_SW_FLIP180 = 2 /* sensor stays 0x0101=0x00; SW 180-deg + phase negation */
+ };
+ 
+ static inline enum af_pd_layout af_pd_rdi_layout(unsigned width, unsigned height)
+@@ -49,6 +61,21 @@
+     return AF_PD_LAYOUT_LEGACY;
+ }
+ 
++static inline enum af_pd_layout af_pd_rdi_layout_win(unsigned width, unsigned height)
++{
++    if (width == 5344) {
++        if (height == 4016)
++            return AF_PD_LAYOUT_FULL;
++        if (height == 3744)
++            return AF_PD_LAYOUT_FULL_WIN_5344;
++        if (height == 3006 || height == 3008)
++            return AF_PD_LAYOUT_WIDE;
++    }
++    if (width == 4992 && height == 3744)
++        return AF_PD_LAYOUT_FULL_WIN_4992;
++    return AF_PD_LAYOUT_LEGACY;
++}
++
+ static inline enum af_pd_layout af_pd_native_rdi_layout(unsigned width, unsigned height)
+ {
+     for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i)
+@@ -338,7 +365,9 @@
+  * Clark calibration coordinates. Full uses the full-readout ROI origin. */
+ static inline int af_pd_window_y0(enum af_pd_layout layout)
+ {
+-    return layout == AF_PD_LAYOUT_FULL ? 88 : AF_PD_CLARK_Y0;
++    return (layout == AF_PD_LAYOUT_FULL ||
++            layout == AF_PD_LAYOUT_FULL_WIN_5344 ||
++            layout == AF_PD_LAYOUT_FULL_WIN_4992) ? 88 : AF_PD_CLARK_Y0;
+ }
+ 
+ static inline int af_pd_window_valid(int col, int row, enum af_pd_layout layout)
+@@ -346,26 +375,54 @@
+     const struct talkman_native_mode *mode = af_pd_layout_mode(layout);
+     if (mode)
+         return af_pd_native_cell_valid(mode, af_pd_native_geometry(mode), col, row);
++    if (col < 0 || col >= AF_PD_COLUMNS || row < 0 || row >= AF_PD_ROWS)
++        return 0;
+     if (layout == AF_PD_LAYOUT_WIDE)
+         return af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_WIDE_HEIGHT;
++    if (layout == AF_PD_LAYOUT_FULL_WIN_5344)
++        return af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= 3744;
++    if (layout == AF_PD_LAYOUT_FULL_WIN_4992)
++        return AF_PD_CLARK_X0 + (col + 1) * AF_PD_CLARK_PITCH <= 4992 &&
++               af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= 3744;
+     return af_pd_window_y0(layout) + (row + 1) * AF_PD_CLARK_PITCH <= AF_PD_SENSOR_HEIGHT;
+ }
+ 
+-static inline int32_t af_pd_window_defocus_q14(const uint16_t *slopes, int phase,
+-    int col, int row, enum af_pd_layout layout)
++static inline void af_pd_window_center(int col, int row, enum af_pd_layout layout,
++                                       int *out_x, int *out_y)
+ {
+     const struct talkman_native_mode *mode = af_pd_layout_mode(layout);
+     if (mode) {
+         const struct af_pd_geometry g = af_pd_native_geometry(mode);
+-        const int x = mode->x + (g.x0 + col * g.dx + g.dx / 2) * mode->binning;
+-        const int y = mode->y + (g.y0 + row * g.dy + g.dy / 2) * mode->binning;
+-        return af_pd_clark_defocus(slopes, phase, x, y);
+-    }
+-    const int x = AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
+-    /* The calibration knots are in full-sensor pixels, the PD windows in
+-     * output pixels: WIDE is a vertical crop. FULL/LEGACY have no crop. */
+-    const int y = (layout == AF_PD_LAYOUT_WIDE ? AF_PD_WIDE_CROP_Y : 0) +
+-        af_pd_window_y0(layout) + row * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
++        *out_x = (int)(mode->x + (g.x0 + col * g.dx + g.dx / 2) * mode->binning);
++        *out_y = (int)(mode->y + (g.y0 + row * g.dy + g.dy / 2) * mode->binning);
++        return;
++    }
++    const int crop_x = layout == AF_PD_LAYOUT_FULL_WIN_4992 ? 176 : 0;
++    const int crop_y = layout == AF_PD_LAYOUT_WIDE ? AF_PD_WIDE_CROP_Y :
++                       (layout == AF_PD_LAYOUT_FULL_WIN_5344 ||
++                        layout == AF_PD_LAYOUT_FULL_WIN_4992) ? 136 : 0;
++    *out_x = crop_x + AF_PD_CLARK_X0 + col * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
++    *out_y = crop_y + af_pd_window_y0(layout) + row * AF_PD_CLARK_PITCH + AF_PD_CLARK_PITCH / 2;
++}
++
++static inline int32_t af_pd_window_defocus_q14(const uint16_t *slopes, int phase,
++    int col, int row, enum af_pd_layout layout)
++{
++    int x, y;
++    af_pd_window_center(col, row, layout, &x, &y);
++    return af_pd_clark_defocus(slopes, phase, x, y);
++}
++
++static inline int32_t af_pd_window_defocus_q14_orient(const uint16_t *slopes, int phase,
++    int src_col, int src_row, enum af_pd_layout layout, int sw_flip180)
++{
++    int x, y;
++    af_pd_window_center(src_col, src_row, layout, &x, &y);
++    if (sw_flip180) {
++        x = AF_PD_SENSOR_WIDTH - x;
++        y = AF_PD_SENSOR_HEIGHT - y;
++        phase = -phase;
++    }
+     return af_pd_clark_defocus(slopes, phase, x, y);
+ }
+ 
+@@ -381,42 +438,65 @@
+ };
+ 
+ /* LumiaDeviceMFT 0x10032514. The metadata is row-major and the MFT
+- * exports column-major. Its shift is arithmetic, including on negatives. */
+-static inline void af_pd_windows_vectors_at(struct af_pd_vectors *out,
++ * exports column-major. Its shift is arithmetic, including on negatives.
++ * When sw_flip180 != 0 (pdaforient=2, sensor at 0x0101=0x00), rotate the
++ * 16x12 grid and sensor coordinates 180 deg into Windows' 0x0101=0x03 frame
++ * and negate horizontal phase disparity (preserving sentinel -512). */
++static inline void af_pd_windows_vectors_orient(struct af_pd_vectors *out,
+     const struct af_pd_grid *grid, const uint16_t slopes[AF_PD_CLARK_SLOPES],
+-    enum af_pd_layout layout)
++    enum af_pd_layout layout, int sw_flip180)
+ {
+     for (int col = 0; col < AF_PD_COLUMNS; ++col) {
+         for (int row = 0; row < AF_PD_ROWS; ++row) {
+-            const struct af_pd_cell *cell = grid->cells + row * AF_PD_COLUMNS + col;
++            const int src_col = sw_flip180 ? (AF_PD_COLUMNS - 1 - col) : col;
++            const int src_row = sw_flip180 ? (AF_PD_ROWS - 1 - row) : row;
++            const struct af_pd_cell *cell = grid->cells + src_row * AF_PD_COLUMNS + src_col;
+             unsigned i = col * AF_PD_ROWS + row;
+             out->confidence[i] = cell->confidence;
+             out->defocus[i] = 0;
+-            if (af_pd_window_valid(col, row, layout) &&
+-                cell->phase != -512)
+-                out->defocus[i] = af_pd_window_defocus(slopes, cell->phase, col, row, layout);
++            if (af_pd_window_valid(src_col, src_row, layout) &&
++                cell->phase != -512) {
++                out->defocus[i] = af_pd_mft_defocus(
++                    af_pd_window_defocus_q14_orient(slopes, cell->phase, src_col, src_row,
++                                                    layout, sw_flip180));
++            }
+         }
+     }
+ }
+ 
++static inline void af_pd_windows_vectors_at(struct af_pd_vectors *out,
++    const struct af_pd_grid *grid, const uint16_t slopes[AF_PD_CLARK_SLOPES],
++    enum af_pd_layout layout)
++{
++    af_pd_windows_vectors_orient(out, grid, slopes, layout, 0);
++}
++
+ static inline void af_pd_windows_vectors(struct af_pd_vectors *out,
+     const struct af_pd_grid *grid, const uint16_t slopes[AF_PD_CLARK_SLOPES])
+ {
+     af_pd_windows_vectors_at(out, grid, slopes, AF_PD_LAYOUT_LEGACY);
+ }
+ 
+-/* Keep NIPS selection, filtering invalid cells and unreachable DAC targets. */
+-static inline unsigned af_pd_limit_vectors_at(struct af_pd_vectors *vectors,
+-    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout)
++/* Keep NIPS selection, filtering invalid cells. When win_unclamped != 0
++ * (pdafwin=1), do not drop cells whose target = physical - defocus overshoots
++ * [lens_min, lens_max]: Windows MFT 0x10032514 and NIPS 0x4f1dd4 pass all
++ * valid cells and let 0x4e5f48 clamp the final jump target to [far, near]. */
++static inline unsigned af_pd_limit_vectors_ex(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout,
++    int sw_flip180, int win_unclamped)
+ {
+     unsigned usable = 0;
+     for (int col = 0; col < AF_PD_COLUMNS; ++col) {
+         for (int row = 0; row < AF_PD_ROWS; ++row) {
++            const int src_col = sw_flip180 ? (AF_PD_COLUMNS - 1 - col) : col;
++            const int src_row = sw_flip180 ? (AF_PD_ROWS - 1 - row) : row;
+             unsigned i = col * AF_PD_ROWS + row;
+             int target = (int)physical - vectors->defocus[i];
+-            if (grid->cells[row * AF_PD_COLUMNS + col].phase == -512 ||
+-                !af_pd_window_valid(col, row, layout) ||
+-                target < (int)talkman_af_lens_min() || target > (int)talkman_af_lens_max())
++            int out_of_range = !win_unclamped &&
++                (target < (int)talkman_af_lens_min() || target > (int)talkman_af_lens_max());
++            if (grid->cells[src_row * AF_PD_COLUMNS + src_col].phase == -512 ||
++                !af_pd_window_valid(src_col, src_row, layout) ||
++                out_of_range)
+                 vectors->confidence[i] = 0;
+             usable += vectors->confidence[i] >= AF_PD_NIPS_MIN_CONFIDENCE;
+         }
+@@ -424,6 +504,12 @@
+     return usable;
+ }
+ 
++static inline unsigned af_pd_limit_vectors_at(struct af_pd_vectors *vectors,
++    const struct af_pd_grid *grid, uint32_t physical, enum af_pd_layout layout)
++{
++    return af_pd_limit_vectors_ex(vectors, grid, physical, layout, 0, 0);
++}
++
+ static inline unsigned af_pd_limit_vectors(struct af_pd_vectors *vectors,
+     const struct af_pd_grid *grid, uint32_t physical)
+ {
+--- a/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
++++ b/android-19/device/msft/talkman/camera/windows_af/af_pdaf_wire.h
+@@ -44,6 +44,24 @@
+           af_pd_property("persist.camera.talkman.pdafprobe")));
+ }
+ 
++static inline int af_pd_win_enabled(void)
++{
++    return af_pd_property("persist.camera.talkman.pdafwin");
++}
++
++static inline int af_pd_orient_mode(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get("persist.camera.talkman.pdaforient", value);
++    if (value[1] != '\0')
++        return AF_PD_ORIENT_DEFAULT;
++    if (value[0] == '1')
++        return AF_PD_ORIENT_HW_0101;
++    if (value[0] == '2')
++        return AF_PD_ORIENT_SW_FLIP180;
++    return AF_PD_ORIENT_DEFAULT;
++}
++
+ static inline uint64_t af_pd_now(void)
+ {
+     struct timespec now;
+@@ -58,7 +76,7 @@
+     return sample->magic == AF_PD_WIRE_MAGIC && frame && frame == sample->frame &&
+         (sample->identity & 0xffff0000u) &&
+         (!identity || (sample->identity >> 16) == (identity >> 16)) &&
+-        sample->motor <= 1 && sample->layout <= AF_PD_LAYOUT_DCC12 && sample->received_us &&
++        sample->motor <= 1 && sample->layout <= AF_PD_LAYOUT_MAX && sample->received_us &&
+         now >= sample->received_us && now - sample->received_us <= AF_PD_MAX_AGE_US;
+ }
+ 
+--- a/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -172,12 +172,13 @@
+  ssize_t sent;
+  const int rdi=q->command==2&&af_pd_rdi_enabled();
+  const unsigned width=get32(s->object,0x3b64),height=get32(s->object,0x3b60);
+- enum af_pd_layout layout=af_pd_rdi_layout(width,height);
++ const int pd_win=af_pd_win_enabled();
++ enum af_pd_layout layout=pd_win?af_pd_rdi_layout_win(width,height):af_pd_rdi_layout(width,height);
+  if(rdi){
+   if(s->native_pdaf)
+    layout=af_pd_native_rdi_layout(width,height);
+   else if(s->legacy_pdaf&&width==4992&&height==3744)
+-   layout=AF_PD_LAYOUT_FULL; /* v25 mode 0, AF sees the cropped CAMIF view. */
++   layout=pd_win?AF_PD_LAYOUT_FULL_WIN_4992:AF_PD_LAYOUT_FULL; /* v25 mode 0, AF sees the cropped CAMIF view. */
+  }
+  if(q->command==2&&(layout==AF_PD_LAYOUT_WIDE||(rdi&&layout!=AF_PD_LAYOUT_LEGACY))&&
+     af_pd_enabled()&&af_measure_attach_pd(s,q->frame,rdi?layout:AF_PD_LAYOUT_LEGACY,&phase)){
+--- a/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_af/original_af_worker.c
+@@ -52,6 +52,19 @@
+  if(!sample||request->command!=2||!af_pd_enabled()||
+     !af_pd_sample_valid(sample,request->frame,rgb?rgb->identity:0,af_pd_now()))return;
+  const unsigned report=++*reports;
++ const int orient=af_pd_orient_mode();
++ const int pd_win=af_pd_win_enabled();
++ if(report==1&&(orient!=AF_PD_ORIENT_DEFAULT||pd_win)){
++  if(orient!=AF_PD_ORIENT_DEFAULT)
++   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++     "PDAF_ORIENT worker=%s sw_flip=%d sw_negate=%d",
++     orient==AF_PD_ORIENT_HW_0101?"hw_0101_03":"sw_decode_flip180_negate",
++     orient==AF_PD_ORIENT_SW_FLIP180,orient==AF_PD_ORIENT_SW_FLIP180);
++  if(pd_win)
++   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
++     "PDAF_WIN active=1 unclamped_targets=1 ring_ageout=1 full_crop_offset=1 orient=%d",
++     orient);
++ }
+  /* RE15 diagnostic: persist.camera.talkman.pdafgrid=1 logs the complete
+   * compact grid (header + 192 cells, 772 B) with the lens DAC of this
+   * request, every frame, for offline phase/DAC slope fitting. */
+@@ -80,15 +93,19 @@
+   if(grid.cells[i].confidence>peak)peak=grid.cells[i].confidence;
+  }
+  const unsigned col=8,row=6;
+- const int phase=grid.cells[row*AF_PD_COLUMNS+col].phase;
+- const int calibrated=engine->pd_calibrated&&phase!=-512;
+- const int32_t defocus=calibrated?af_pd_window_defocus_q14(engine->pd_slopes,phase,col,row,sample->layout):0;
++ const int sw_flip=orient==AF_PD_ORIENT_SW_FLIP180;
++ const unsigned src_col=sw_flip?(AF_PD_COLUMNS-1-col):col;
++ const unsigned src_row=sw_flip?(AF_PD_ROWS-1-row):row;
++ const int raw_phase=grid.cells[src_row*AF_PD_COLUMNS+src_col].phase;
++ const int phase=(sw_flip&&raw_phase!=-512)?-raw_phase:raw_phase;
++ const int calibrated=engine->pd_calibrated&&raw_phase!=-512;
++ const int32_t defocus=calibrated?af_pd_window_defocus_q14_orient(engine->pd_slopes,raw_phase,(int)src_col,(int)src_row,sample->layout,sw_flip):0;
+  __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+-   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d dac=%u layout=%u motor=%u fnv=%08x",
++   "PDAF_SHADOW frame=%u identity=%08x header=%02x/%02x/%02x/%02x cells=%u peak=%u centerPhase=%d calType1=%d clarkDefocusQ14=%d mftDefocus=%d dac=%u layout=%u motor=%u orient=%d win=%d fnv=%08x",
+    request->frame,sample->identity,grid.header[0],grid.header[1],grid.header[2],
+    grid.header[3],valid,peak,phase,engine->pd_calibrated,defocus,
+    af_pd_mft_defocus(defocus),request->physical,sample->layout,sample->motor,
+-   fnv(sample->data,sizeof(sample->data)));
++   orient,pd_win,fnv(sample->data,sizeof(sample->data)));
+  if(report<=16)capture_pdaf(request,sample,report);
+ }
+ static int reset_af(struct original_af_engine *e) {
+@@ -216,6 +233,9 @@
+  uint8_t *control=(uint8_t *)controls;for(unsigned i=0;i<3;++i)control[i]=!!(q->controls&(1u<<i));
+  unsigned pd_available=0, pd_usable=0;
+  int32_t pd_min_defocus=INT32_MAX;
++ const int pd_orient=af_pd_orient_mode();
++ const int pd_sw_flip=pd_orient==AF_PD_ORIENT_SW_FLIP180;
++ const int pd_win=af_pd_win_enabled();
+  *(uint8_t *)(s+0x31c)=0;
+  if(phase&&phase->motor&&q->command==2&&!q->busy&&e->pd_calibrated&&af_pd_motor_enabled()&&
+     (phase->layout!=AF_PD_LAYOUT_LEGACY)==af_pd_rdi_enabled()&&
+@@ -223,12 +243,16 @@
+   struct af_pd_grid grid;
+   struct af_pd_vectors vectors;
+   if(!af_pd_decode(&grid,phase->data,sizeof(phase->data))){
+-   af_pd_windows_vectors_at(&vectors,&grid,e->pd_slopes,phase->layout);
+-   pd_usable=af_pd_limit_vectors_at(&vectors,&grid,q->physical,phase->layout);
+-   if(pd_usable){
+-    for(unsigned i=0;i<AF_PD_CELLS;++i)
+-     if(vectors.confidence[i]>=AF_PD_NIPS_MIN_CONFIDENCE&&vectors.defocus[i]<pd_min_defocus)
+-      pd_min_defocus=vectors.defocus[i];
++   af_pd_windows_vectors_orient(&vectors,&grid,e->pd_slopes,phase->layout,pd_sw_flip);
++   pd_usable=af_pd_limit_vectors_ex(&vectors,&grid,q->physical,phase->layout,pd_sw_flip,pd_win);
++   if(pd_usable||pd_win){
++    if(pd_usable){
++     for(unsigned i=0;i<AF_PD_CELLS;++i)
++      if(vectors.confidence[i]>=AF_PD_NIPS_MIN_CONFIDENCE&&vectors.defocus[i]<pd_min_defocus)
++       pd_min_defocus=vectors.defocus[i];
++    }else{
++     pd_min_defocus=9999;
++    }
+     uint32_t frame[0x11c/4]={0};
+     frame[0xf8/4]=AF_PD_COLUMNS;frame[0xfc/4]=AF_PD_ROWS;
+     frame[0x108/4]=(uintptr_t)vectors.defocus;
+@@ -267,9 +291,11 @@
+                    r->original_result[1]==2))
+   __android_log_print(ANDROID_LOG_INFO,"TalkmanWindowsAF",
+       "PDAF_NIPS frame=%u physical=%u confidenceCells=%u minDefocus=%d minDefocusTarget=%d"
+-      " state=%u action=%u resultTarget=%u",
+-      q->frame,q->physical,pd_usable,pd_min_defocus,(int)q->physical-pd_min_defocus,
+-      r->original_result[0],r->original_result[1],r->original_result[2]);
++      " state=%u action=%u resultTarget=%u orient=%d win=%d",
++      q->frame,q->physical,pd_usable,pd_min_defocus,
++      pd_usable?(int)q->physical-pd_min_defocus:0,
++      r->original_result[0],r->original_result[1],r->original_result[2],
++      pd_orient,pd_win);
+  memcpy(r->window,(const void *)(e->adapter+0x9c),24);
+  memcpy(r->scale_window,(const void *)(e->adapter+0xb8),24);
+  if(!r->h||r->h>18||!r->v||r->v>14)return 6;

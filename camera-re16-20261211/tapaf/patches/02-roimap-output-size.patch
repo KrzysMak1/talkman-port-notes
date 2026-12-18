@@ -1,0 +1,35 @@
+--- ../phone/dbg-orig/native_roi_observer.inc	2026-12-12 10:38:42.733870060 +0100
++++ ../../android-19/device/msft/talkman/camera/sensor_ack/native_roi_observer.inc	2026-12-12 10:44:45.503286104 +0100
+@@ -61,6 +61,23 @@
+             (start <= 0x0902 && end >= 0x0900);
+ }
+ 
++/* The generic sensor framework writes the output geometry right after the
++ * resolution table as one word table {0x034c width, 0x034e height, 0x0342
++ * line length, 0x0340 frame length}. The same size as the confirmed mode
++ * keeps the confirmation; anything else still revokes it. */
++static int roi_output_size_matches(const struct ack_setting *setting)
++{
++    if (setting->size != 4 || !roi_slot || setting->data_type != 2 ||
++            setting->regs[0].address != 0x034c || setting->regs[1].address != 0x034e ||
++            setting->regs[2].address != 0x0342 || setting->regs[3].address != 0x0340)
++        return 0;
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i)
++        if (talkman_native_modes[i].slot == roi_slot)
++            return talkman_native_modes[i].width == setting->regs[0].value &&
++                    talkman_native_modes[i].height == setting->regs[1].value;
++    return 0;
++}
++
+ static void roi_observe(int fd, unsigned long request, const struct ack_cfg *cfg,
+         int result, int rear)
+ {
+@@ -102,6 +119,8 @@
+                 roi_publish();
+             return;
+         }
++        if (roi_fd == fd && roi_output_size_matches(setting))
++            return;
+         for (unsigned i = 0; i < setting->size; ++i) {
+             unsigned address = setting->regs[i].address;
+             if (roi_changes_mode(address, address)) {

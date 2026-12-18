@@ -1,0 +1,464 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -56,6 +56,7 @@
+ #include "QCamera3VendorTags.h"
+ #include "QCamera2Factory.h"
+ #include "TalkmanWindowsSizes.h"
++#include "../../sensors/imx230_long_exposure/native_roi_profile.h"
+ #include "TalkmanIsoSharpness.h"
+ #include <cutils/properties.h>
+ 
+@@ -908,6 +909,37 @@
+     return rc;
+ }
+ 
++uint64_t QCamera3HardwareInterface::talkmanRoiMapStart() const
++{
++    if (!talkmanNativeModes(mCameraId) ||
++            !property_get_bool(TALKMAN_ROI_MAP_PROP, false) || mInputStream)
++        return 0;
++    for (uint32_t i = 0; i < mStreamConfigInfo.num_streams; ++i) {
++        const cam_stream_type_t type = mStreamConfigInfo.type[i];
++        if (type == CAM_STREAM_TYPE_SNAPSHOT || type == CAM_STREAM_TYPE_RAW)
++            return 0;
++    }
++    const cam_rect_t &active = gCamCapability[mCameraId]->active_array_size;
++    return active.width == 5344 && active.height == 3744 ? talkman_roi_now() : 0;
++}
++
++void QCamera3HardwareInterface::updateTalkmanRoiMap(uint64_t start)
++{
++    if (!start)
++        return;
++    struct talkman_roi_profile profile;
++    const struct talkman_native_mode *mode = talkman_roi_read(start, &profile);
++    if (!mode)
++        return;
++
++    const cam_rect_t &active = gCamCapability[mCameraId]->active_array_size;
++    mCropRegionMapper.update(active.width, active.height, mode->width, mode->height,
++            true, mode->binning);
++    ALOGI("TALKMAN_ROIMAP old=%dx%d new=%ux%u slot=%u gen=%llu",
++            mRoiMapRawDim.width, mRoiMapRawDim.height, mode->width, mode->height,
++            mode->slot, static_cast<unsigned long long>(profile.generation));
++}
++
+ /*==============================================================================
+  * FUNCTION   : updatePowerHint
+  *
+@@ -2583,6 +2615,8 @@
+                 ? talkman_native_readout(sensor_dim.width, sensor_dim.height) : nullptr;
+         mCropRegionMapper.update(active.width, active.height, sensor_dim.width, sensor_dim.height,
+                 windowsCrop || nativeReadout, nativeReadout ? nativeReadout->binning : 1);
++        mLegacyCropRegionMapper = mCropRegionMapper;
++        mRoiMapRawDim = sensor_dim;
+ 
+         for (size_t i = 0; i < request->num_output_buffers; i++) {
+             const camera3_stream_buffer_t& output = request->output_buffers[i];
+@@ -2648,6 +2682,7 @@
+         }
+ 
+         //Then start them.
++        const uint64_t roiMapStart = talkmanRoiMapStart();
+         CDBG_HIGH("%s: Start META Channel", __func__);
+         rc = mMetadataChannel->start();
+         if (rc < 0) {
+@@ -2715,6 +2750,7 @@
+                 return rc;
+             }
+         }
++        updateTalkmanRoiMap(roiMapStart);
+         mWokenUpByDaemon = false;
+         mPendingRequest = 0;
+         mFirstConfiguration = false;
+@@ -3249,6 +3285,11 @@
+ 
+     mFlush = false;
+ 
++    // A restart needs confirmation for its own stream-on transaction.
++    mCropRegionMapper = mLegacyCropRegionMapper;
++    const uint64_t roiMapStart = !mFirstConfiguration && !mFirstRequest
++            ? talkmanRoiMapStart() : 0;
++
+     // Start the Streams/Channels
+     int rc = NO_ERROR;
+     if (mMetadataChannel) {
+@@ -3290,6 +3331,7 @@
+         }
+     }
+ 
++    updateTalkmanRoiMap(roiMapStart);
+     pthread_mutex_unlock(&mMutex);
+ 
+     return 0;
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.h
+@@ -236,6 +236,8 @@
+     int32_t setMobicat();
+ 
+     int32_t getSensorOutputSize(cam_dimension_t &sensor_dim);
++    uint64_t talkmanRoiMapStart() const;
++    void updateTalkmanRoiMap(uint64_t start);
+     int32_t setHalFpsRange(const CameraMetadata &settings,
+             metadata_buffer_t *hal_metadata);
+     int32_t extractSceneMode(const CameraMetadata &frame_settings, uint8_t metaMode,
+@@ -359,6 +361,8 @@
+ 
+     /* sensor output size with current stream configuration */
+     QCamera3CropRegionMapper mCropRegionMapper;
++    QCamera3CropRegionMapper mLegacyCropRegionMapper;
++    cam_dimension_t mRoiMapRawDim = {};
+ 
+     static const QCameraMap<camera_metadata_enum_android_control_effect_mode_t,
+             cam_effect_mode_type> EFFECT_MODES_MAP[];
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensor_ack/native_roi_observer.inc
+@@ -0,0 +1,131 @@
++/* Included by sensor_ack.c. All state is protected by temp_guard, which
++ * serializes the patched tlit0/tlcl0 imports around the kernel calls. */
++#include <stdlib.h>
++#include "../sensors/imx230_long_exposure/native_roi_profile.h"
++
++static struct talkman_roi_tables roi_tables;
++static int roi_fd = -1;
++static unsigned roi_slot;
++static int roi_published;
++
++static void roi_unpublish(void)
++{
++    if (roi_published && !unlink(TALKMAN_ROI_PROFILE_PATH))
++        roi_published = 0;
++}
++
++static void roi_forget(void)
++{
++    roi_unpublish();
++    roi_fd = -1;
++    roi_slot = 0;
++}
++
++__attribute__((visibility("default")))
++void talkman_sensor_roi_tables_v1(const struct talkman_roi_tables *tables)
++{
++    pthread_mutex_lock(&temp_guard);
++    roi_forget();
++    roi_tables = *tables;
++    pthread_mutex_unlock(&temp_guard);
++}
++
++static void roi_publish(void)
++{
++    const struct talkman_roi_profile profile = {talkman_roi_now(), getpid(), roi_slot};
++    char path[] = TALKMAN_ROI_PROFILE_PATH ".XXXXXX";
++    int fd = mkstemp(path);
++    if (fd < 0)
++        return;
++    const int written = !fchmod(fd, 0644) && write(fd, &profile, sizeof(profile)) == sizeof(profile);
++    close(fd);
++    if (!written || rename(path, TALKMAN_ROI_PROFILE_PATH)) {
++        unlink(path);
++        return;
++    }
++    roi_published = 1;
++#ifndef SENSOR_ACK_MODEL_TEST
++    __android_log_print(ANDROID_LOG_INFO, "TalkmanSensorACK",
++            "TALKMAN_ROIPROFILE slot=%u gen=%llu", roi_slot,
++            (unsigned long long)profile.generation);
++#endif
++}
++
++/* The known mode table is the positive evidence. Other writes touching
++ * stream control, scaling or output geometry revoke that evidence. */
++static int roi_changes_mode(unsigned start, unsigned end)
++{
++    return (start <= 0x0103 && end >= 0x0100) ||
++            (start <= 0x034f && end >= 0x0344) ||
++            (start <= 0x040f && end >= 0x0400) ||
++            (start <= 0x0902 && end >= 0x0900);
++}
++
++static void roi_observe(int fd, unsigned long request, const struct ack_cfg *cfg,
++        int result, int rear)
++{
++    if (!rear) {
++        if (roi_fd == fd)
++            roi_forget();
++        return;
++    }
++    if (result || request != ACK_IOCTL_TEST || !cfg) {
++        roi_forget();
++        return;
++    }
++    switch (cfg->type) {
++    case 1: /* revision read */
++    case 7: /* register stop table */
++    case 8: /* get sensor info */
++    case 9: /* get init params */
++        return;
++    case 2: { /* write table */
++        const struct ack_setting *setting = cfg->value.setting;
++        if (!setting || !setting->regs)
++            break;
++
++        const void *regs = setting->regs;
++        if (regs == roi_tables.wide || regs == roi_tables.full) {
++            roi_unpublish();
++            roi_fd = fd;
++            roi_slot = talkman_native_mode(regs == roi_tables.wide ? 11 : 12)->slot;
++            return;
++        }
++        if (regs == roi_tables.stop) {
++            /* Clark can reuse the resolution on a stop/start of the same fd. */
++            roi_unpublish();
++            return;
++        }
++        if (regs == roi_tables.start) {
++            roi_unpublish();
++            if (roi_fd == fd && roi_slot)
++                roi_publish();
++            return;
++        }
++        for (unsigned i = 0; i < setting->size; ++i) {
++            unsigned address = setting->regs[i].address;
++            if (roi_changes_mode(address, address)) {
++                roi_forget();
++                break;
++            }
++        }
++        return;
++    }
++    case 4: { /* sequential write */
++        const struct ack_seq_setting *setting = (const void *)cfg->value.setting;
++        if (!setting || !setting->regs)
++            break;
++        for (unsigned i = 0; i < setting->size; ++i) {
++            const struct ack_seq_reg *reg = &setting->regs[i];
++            if (reg->size && roi_changes_mode(reg->address, reg->address + reg->size - 1)) {
++                roi_forget();
++                break;
++            }
++        }
++        return;
++    }
++    default:
++        break;
++    }
++    roi_forget();
++}
+--- a/android-19/device/msft/talkman/camera/sensor_ack/sensor_ack.c
++++ b/android-19/device/msft/talkman/camera/sensor_ack/sensor_ack.c
+@@ -223,6 +223,7 @@
+ }
+ 
+ #include "sensor_temperature.inc"
++#include "native_roi_observer.inc"
+ 
+ /* The import rewrite always introduces tlit0 and tlcl0 together. The old
+  * tlio0 import remains observation-only, even if the property is set. */
+@@ -235,23 +236,22 @@
+ 
+     int saved = errno;
+     pthread_mutex_lock(&temp_guard);
+-    int result;
+-    if (!temp_enabled()) {
++    const int temperature = temp_enabled();
++    if (!temperature)
+         temp_disable();
+-        errno = saved;
+-        result = tlio0(fd, request, argument);
+-        saved = errno;
+-    } else {
+-        uint32_t generation = ack_prepare(fd);
+-        int rear = temp_is_rear(fd, generation);
+-        if (!ack_sensor_request(request) && fd == temp_fd)
+-            temp_stop("native-release");
+-        errno = saved;
+-        result = ioctl(fd, (int)request, argument);
+-        saved = errno;
+-        ack_observe(fd, request, argument, result, generation);
++    const uint32_t generation = temperature || ack_sensor_request(request)
++            ? ack_prepare(fd) : 0;
++    const int rear = (temperature || roi_tables.start) && temp_is_rear(fd, generation);
++    if (temperature && !ack_sensor_request(request) && fd == temp_fd)
++        temp_stop("native-release");
++    errno = saved;
++    const int result = ioctl(fd, (int)request, argument);
++    saved = errno;
++    ack_observe(fd, request, argument, result, generation);
++    if (temperature)
+         temp_observe(fd, request, argument, result, rear);
+-    }
++    if (roi_tables.start)
++        roi_observe(fd, request, argument, result, rear);
+     pthread_mutex_unlock(&temp_guard);
+     errno = saved;
+     return result;
+@@ -270,6 +270,8 @@
+     pthread_mutex_lock(&temp_guard);
+     if (fd == temp_fd)
+         temp_stop("close");
++    if (fd == roi_fd)
++        roi_forget();
+     errno = saved;
+     int result = TEMP_CLOSE(fd);
+     saved = errno;
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_ready.h
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_ready.h
+@@ -41,8 +41,8 @@
+     return 0;
+ }
+ 
+-/* HAL side. Non-zero only while another process holds the write lock. */
+-static inline int talkman_native_ready_check(const char *path)
++/* HAL side. Identify the daemon holding the write lock, if any. */
++static inline pid_t talkman_native_ready_pid(const char *path)
+ {
+     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+     if (fd < 0)
+@@ -53,7 +53,12 @@
+     probe.l_whence = SEEK_SET;
+     const int held = !fcntl(fd, F_GETLK, &probe) && probe.l_type == F_WRLCK;
+     close(fd);
+-    return held;
++    return held ? probe.l_pid : 0;
++}
++
++static inline int talkman_native_ready_check(const char *path)
++{
++    return talkman_native_ready_pid(path) > 0;
+ }
+ 
+ #endif
+--- /dev/null
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/native_roi_profile.h
+@@ -0,0 +1,67 @@
++#ifndef TALKMAN_NATIVE_ROI_PROFILE_H
++#define TALKMAN_NATIVE_ROI_PROFILE_H
++
++#include <stdint.h>
++#include <time.h>
++#include "native_ready.h"
++
++#define TALKMAN_ROI_MAP_PROP "persist.camera.talkman.afroimap"
++#define TALKMAN_ROI_PROFILE_PATH "/data/vendor/camera/talkman-roimap-v1"
++
++struct talkman_roi_profile {
++    uint64_t generation; /* CLOCK_MONOTONIC ns at successful rear sensor stream-on */
++    int32_t daemon_pid;
++    uint32_t slot;
++};
++
++static inline uint64_t talkman_roi_now(void)
++{
++    struct timespec time;
++    if (clock_gettime(CLOCK_MONOTONIC, &time))
++        return 0;
++    return (uint64_t)time.tv_sec * 1000000000 + time.tv_nsec;
++}
++
++/* The synchronous STREAMON transaction for the exclusive rear HAL session
++ * brackets the generation. The readiness lease identifies its live daemon. */
++static inline const struct talkman_native_mode *talkman_roi_mode(
++        const struct talkman_roi_profile *profile, pid_t daemon,
++        uint64_t start, uint64_t end)
++{
++    if (daemon <= 0 || profile->daemon_pid != daemon ||
++            !start || profile->generation <= start || profile->generation > end)
++        return NULL;
++    for (unsigned i = 0; i < TALKMAN_NATIVE_MODE_COUNT; ++i) {
++        const struct talkman_native_mode *mode = &talkman_native_modes[i];
++        if (mode->slot == profile->slot && mode->binning == 2)
++            return mode;
++    }
++    return NULL;
++}
++
++static inline const struct talkman_native_mode *talkman_roi_read(
++        uint64_t start, struct talkman_roi_profile *profile)
++{
++    const uint64_t end = talkman_roi_now();
++    const int fd = open(TALKMAN_ROI_PROFILE_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0)
++        return NULL;
++    const ssize_t size = read(fd, profile, sizeof(*profile));
++    close(fd);
++    if (size != sizeof(*profile))
++        return NULL;
++    return talkman_roi_mode(profile, talkman_native_ready_pid(TALKMAN_NATIVE_READY_FILE),
++            start, end);
++}
++
++/* In-process registration from the native table installer to sensor_ack.
++ * translate_sensor_reg_setting preserves the register-array pointer. */
++struct talkman_roi_tables {
++    const void *wide;
++    const void *full;
++    const void *start;
++    const void *stop;
++};
++typedef void (*talkman_roi_register_fn)(const struct talkman_roi_tables *);
++
++#endif
+--- a/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
++++ b/android-19/device/msft/talkman/camera/sensors/imx230_long_exposure/winmodes.c
+@@ -5,11 +5,13 @@
+ #include <android/log.h>
+ #include <cutils/properties.h>
+ #include <string.h>
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+ 
+ #include "clark_sensor_abi.h"
+ #include "winmodes_policy.h"
++#include "native_roi_profile.h"
+ 
+ #define TAG "TalkmanWinModes"
+ 
+@@ -136,6 +138,27 @@
+     return rc;
+ }
+ 
++static void register_roi_tables(const struct ducati_sensor_lib *lib)
++{
++    if (!native_preview_active || !property_get_bool(TALKMAN_ROI_MAP_PROP, 0))
++        return;
++    void *observer = dlopen("libtalkman_sensor_ack.so", RTLD_NOW | RTLD_NOLOAD);
++    if (!observer)
++        return;
++    talkman_roi_register_fn register_tables = (talkman_roi_register_fn)
++            dlsym(observer, "talkman_sensor_roi_tables_v1");
++    if (register_tables) {
++        const struct talkman_roi_tables tables = {
++            .wide = lib->resolutions.setting[talkman_native_mode(11)->slot].regs,
++            .full = lib->resolutions.setting[talkman_native_mode(12)->slot].regs,
++            .start = lib->start.regs,
++            .stop = lib->stop.regs,
++        };
++        register_tables(&tables);
++    }
++    dlclose(observer);
++}
++
+ void talkman_winmodes_install(struct ducati_sensor_lib *lib, uintptr_t base)
+ {
+     const int native = property_get_bool(TALKMAN_NATIVE_MODES_PROP, 0);
+@@ -170,6 +193,8 @@
+         __atomic_store_n(&native_modes_installed, !install_native_modes(lib), __ATOMIC_RELEASE);
+         __android_log_print(native_modes_installed ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+             TAG, "NATIVEMODES_INIT installed=%d inck=24000000", native_modes_installed);
++        if (native_modes_installed)
++            register_roi_tables(lib);
+         if (!native_modes_installed && !property_get_bool("persist.camera.talkman.winmodes", 0))
+             return;
+     } else if ((!strcmp(binned, "1") || !strcmp(binned, "2")) &&
+--- a/android-19/device/msft/talkman/sepolicy/property_contexts
++++ b/android-19/device/msft/talkman/sepolicy/property_contexts
+@@ -34,6 +34,7 @@
+ persist.camera.stats.debug                    u:object_r:vendor_talkman_camera_prop:s0 exact string
+ persist.camera.tnr.preview                    u:object_r:vendor_talkman_camera_prop:s0 exact string
+ persist.camera.tnr.video                      u:object_r:vendor_talkman_camera_prop:s0 exact string
++persist.camera.talkman.afroimap               u:object_r:vendor_talkman_camera_prop:s0 exact string
+ persist.camera.talkman.                       u:object_r:vendor_talkman_camera_prop:s0 prefix string
+ persist.vendor.camera.talkman.re16.           u:object_r:vendor_talkman_camera_prop:s0 prefix string
+ persist.hwc.mdpcomp.enable                    u:object_r:vendor_talkman_display_prop:s0 exact string

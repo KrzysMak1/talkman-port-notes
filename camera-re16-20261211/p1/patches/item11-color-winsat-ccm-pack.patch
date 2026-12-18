@@ -1,0 +1,144 @@
+--- a/windows_color/windows_color_bridge.c
++++ b/windows_color/windows_color_bridge.c
+@@ -130,6 +130,10 @@
+      reply->full[3],reply->full[4],reply->full[5],reply->full[6],reply->full[7],reply->full[8]);
+ }
+ 
++static int re16_color_enabled(void){
++ char v[PROP_VALUE_MAX]={0};__system_property_get("persist.vendor.camera.talkman.re16.color",v);
++ return !(v[0]=='0'&&!v[1]);
++}
+ typedef int (*original_fn)(void *,void *,void *);
+ __attribute__((visibility("default")))
+ int talkman_windows_color_awb(void *module,void *context,void *event,original_fn original) {
+@@ -209,13 +213,17 @@
+   * Make private copies: other stats consumers must see their original data. */
+  uint32_t copied_event[6],copied_awb[0x178/4];memcpy(copied_event,event,sizeof(copied_event));memcpy(copied_awb,awb,sizeof(copied_awb));
+  copied_event[5]=(uintptr_t)copied_awb;copied_awb[0x150/4]=1;
+- float native_matrix[9];for(unsigned i=0;i<9;++i)native_matrix[i]=(float)matrix[i]/16384.0f;
++ float native_matrix[9],unmodified_matrix[9];
++ for(unsigned i=0;i<9;++i)native_matrix[i]=(float)matrix[i]/16384.0f;
++ memcpy(unmodified_matrix,native_matrix,sizeof(unmodified_matrix));
++ int re16_color=re16_color_enabled();
+  float saturation=1;
+  char sat[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.winsat",sat);
+  if(sat[0]=='1'&&!sat[1]&&original_gain){
+   unsigned ag=(uint32_t)(components>>32),dg=(uint32_t)components;
+   if(ag>=256&&ag<=4096&&dg>=256&&dg<=65535){
+-   unsigned total=(ag*dg+128)/256;
++   /* Icaros.dll:0x100cf1e8 truncates (ag*dg)>>8 rather than rounding. */
++   unsigned total=re16_color?((ag*dg)>>8):((ag*dg+128)/256);
+    saturation=windows_sat_gain(sensor,total);
+    if(saturation!=1)windows_sat_matrix(native_matrix,saturation);
+   }
+@@ -242,17 +250,16 @@
+   pthread_mutex_lock(lock);
+   /* This exact ISP40 ELF packs an AWB-supplied CCM into d4c/db4 but
+    * reports Camera2's transform from its separate float table at cec.
+-   * Keep that public table in RGB order, using the same original Windows
+-   * coefficients as the hardware path. Its native trigger performs the
+-   * usual Q7 rational conversion. Never change the original AWB event.
+-   */
+-  memcpy((uint8_t *)state+0xcec,native_matrix,sizeof(native_matrix));
++   * Keep that public table in RGB order, using the unmodified linear Windows
++   * CCM (never leak post-gamma winsat scaling into colorCorrectionTransform).
++   * Its native trigger performs the usual Q7 rational conversion. */
++  memcpy((uint8_t *)state+0xcec,re16_color?unmodified_matrix:native_matrix,sizeof(native_matrix));
+   *(uint32_t *)((uint8_t *)context+0x48)=1;
+   pthread_mutex_unlock(lock);
+   if(saturation!=1&&trace)
+-   LOG("WINDOWS_YBOOST_SAT sensor=%u session=%08x sourceAWB=%u scale=%.5f AG=%u DG=%u",
++   LOG("WINDOWS_YBOOST_SAT sensor=%u session=%08x sourceAWB=%u scale=%.5f AG=%u DG=%u re16Color=%d",
+        sensor,session&0xffff0000u,original_wb?applied.frame:0,saturation,
+-       (unsigned)(components>>32),(unsigned)components);
++       (unsigned)(components>>32),(unsigned)components,re16_color);
+   if(trace||__atomic_fetch_add(&reported[sensor],1,__ATOMIC_RELAXED)<8)
+    LOG("Windows base CCM consumed sensor=%u profile=%u response=%u/%u nativeCCT=%u row0=%.5f/%.5f/%.5f originalGain=%d AG=%u DG=%u still=%d desaturation=%u originalWB=%d AWBframe=%u",sensor,profile,red,blue,*(const uint32_t *)(awb+0x14),native_matrix[0],native_matrix[1],native_matrix[2],original_gain,(uint32_t)(components>>32),(uint32_t)components,still,dynamic.desaturation,original_wb,original_wb?applied.frame:0);
+  }
+--- /dev/null
++++ b/windows_color/windows_ccm_pack.h
+@@ -0,0 +1,84 @@
++#ifndef TALKMAN_WINDOWS_CCM_PACK_H
++#define TALKMAN_WINDOWS_CCM_PACK_H
++
++#include <math.h>
++#include <stdint.h>
++
++/* Exact Windows VFE CC40 packing and WB overflow scaling from qccamcore8992.sys:
++ *   0x0046e674 (hw_full_ccm_gen): Q14 -> float, dynamic q_code (2=Q9, 1=Q8, 0=Q7),
++ *     clamp max_abs to 15.99f, negate RGB offsets.
++ *   0x0052306c (isp_ccm_scale): multiply CCM by min(2.6f, gain_4c64 * wb_overflow).
++ *   0x005234fc (isp_ccm_pack): RGB->GBR swizzle {4,5,3,7,8,6,1,2,0}, shift=q_code+7.
++ *   Icaros.dll:0x1013bd28: Q2 skin-hue mask (105..110/145..150 deg = edge, 110..145 = core).
++ */
++struct windows_cc40_packed {
++    uint32_t q_code;
++    int16_t mat_gbr[9];
++    int16_t off_gbr[3];
++};
++
++static inline void windows_cc40_gen_scale_pack(const int32_t srgb_q14[9],
++                                               const int16_t rgb_off[3],
++                                               float gain_4c64,
++                                               float wb_overflow,
++                                               struct windows_cc40_packed *out)
++{
++    float m[9];
++    float max_abs = 0.0f;
++    for (unsigned i = 0; i < 9; ++i) {
++        m[i] = (float)srgb_q14[i] * (1.0f / 16384.0f);
++        float a = fabsf(m[i]);
++        if (a > max_abs)
++            max_abs = a;
++    }
++
++    uint32_t q_code = 2u;
++    if (max_abs > 15.99f) {
++        float s = 15.99f / max_abs;
++        for (unsigned i = 0; i < 9; ++i)
++            m[i] *= s;
++        q_code = 0u;
++    } else if (max_abs > 7.99f) {
++        q_code = 0u;
++    } else if (max_abs > 3.99f) {
++        q_code = 1u;
++    }
++
++    float extra = gain_4c64 * wb_overflow;
++    if (extra > 2.6f)
++        extra = 2.6f;
++    for (unsigned i = 0; i < 9; ++i)
++        m[i] *= extra;
++
++    static const unsigned perm[9] = {4, 5, 3, 7, 8, 6, 1, 2, 0};
++    float scale = (float)(1u << (q_code + 7u));
++    out->q_code = q_code;
++    for (unsigned i = 0; i < 9; ++i) {
++        float v = m[perm[i]] * scale;
++        out->mat_gbr[i] = (int16_t)(v >= 0.0f ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f));
++    }
++    int16_t neg_r = (int16_t)(-rgb_off[0]);
++    int16_t neg_g = (int16_t)(-rgb_off[1]);
++    int16_t neg_b = (int16_t)(-rgb_off[2]);
++    out->off_gbr[0] = neg_g;
++    out->off_gbr[1] = neg_b;
++    out->off_gbr[2] = neg_r;
++}
++
++static inline float windows_skin_vibrance_weight(float u, float v,
++                                                 float core_factor,
++                                                 float edge_factor)
++{
++    if (u <= 0.0f && v >= 0.0f) {
++        float r = sqrtf(u * u + v * v);
++        float cos_u = u / (r > 1.0f ? r : 1.0f);
++        if (cos_u >= -0.8192f && cos_u <= -0.3420f)
++            return core_factor;
++        if ((cos_u > -0.3420f && cos_u <= -0.2588f) ||
++            (cos_u >= -0.8660f && cos_u < -0.8192f))
++            return edge_factor;
++    }
++    return 1.0f;
++}
++
++#endif

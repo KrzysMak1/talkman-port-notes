@@ -1,0 +1,14 @@
+--- a/windows_gamma/original_gamma_engine.h
++++ b/windows_gamma/original_gamma_engine.h
+@@ -37,7 +37,10 @@
+     if (!e->adapter) goto failed;
+     FN(f1,0x48c71c)((uintptr_t)e->settings);
+     /* CResults+1954 native mono curve description. The preceding16 bytes
+-     * are gamma result inputs/flags as consumed by original48bba8. */
++     * are gamma result inputs/flags as consumed by original48bba8.
++     * Windows 0x48ee84 sets CResults+0x1950 (descriptor+0x0c) = original_AE[0x10] = 1
++     * so 0x48bba8 does not negate powf(2,ev) for ev>=0 (breaks ev>0 brightening). */
++    e->descriptor[0x0c]=1;
+     uint32_t description[4]={0,256,8,(uintptr_t)e->table};
+     memcpy(e->descriptor+0x10,description,sizeof(description));
+     *(uintptr_t *)(e->context+0x48)=(uintptr_t)(e->result+0x60);

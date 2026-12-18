@@ -1,0 +1,180 @@
+--- a/windows_aec/original_aec_engine.h
++++ b/windows_aec/original_aec_engine.h
+@@ -13,6 +13,7 @@
+  uintptr_t aec,config,results,commands,caps,hardware;
+  struct talkman_aec_limits limits;
+  uint32_t factory_iso,configured;
++ int run3a;
+  unsigned face_active;
+  struct tone_shadow *tone_shadow;
+  /* Windows Nips3A bracketing (CNips3A::Run3A tail): frame info object, applied
+@@ -34,6 +35,11 @@
+  free((void *)e->commands);free((void *)e->caps);free((void *)e->hardware);if(e->frameinfo)pool_free((void *)e->frameinfo);e->frameinfo=0;free(e->bracket_tuning);e->bracket_tuning=NULL;
+  e->aec=e->results=e->config=e->commands=e->caps=e->hardware=0;e->configured=0;e->face_active=0;
+ }
++static int original_run3a_enabled(void){
++ char value[PROP_VALUE_MAX]={0};
++ __system_property_get("persist.camera.talkman.run3aglue",value);
++ return !(value[0]=='0'&&!value[1]);
++}
+ static int original_bracketing_enabled(void){char v[PROP_VALUE_MAX]={0};__system_property_get("persist.camera.talkman.bracketing",v);return v[0]=='1';}
+ static int original_aec_limits_valid(const struct talkman_aec_limits *l){
+  if(l->version!=1||l->profile>1||!l->min_exposure_us||l->min_exposure_us>l->max_exposure_us||
+@@ -88,7 +94,7 @@
+   * this preserves the original physical AG/DG ranges and factory ISP cap. */
+  int32_t bounds[5]={0,-1,-1,-1,(int32_t)((uint64_t)iso*l->max_total_q8/256u)};
+  if(FN(f3,0x48e490)(s,(uintptr_t)bounds,0))return 8;
+- FN(f3,0x48cc5c)(s,0,0);e->limits=*l;e->configured=1;return 0;
++ FN(f3,0x48cc5c)(s,0,0);e->limits=*l;e->run3a=original_run3a_enabled();e->configured=1;return 0;
+ }
+ /* NokiaElfsPlugIn::EnableAutomaticAECBracketing53e550 for mode 0 (Auto) and 1 (OFF),
+  * Windows MFT arguments: TAECBracketingMode 1, ints -1 (the constructor defaults). */
+@@ -146,13 +152,14 @@
+  if(memcmp(&e->limits,&q->limits,sizeof(e->limits)))return 2;
+  if(face_active||e->face_active){
+   uintptr_t s=e->wb.settings;
+-  /* SetAWB/AECRoICoordinates. Override the one-shot setting guard so each
+-   * frame uses the current FD input. Zero count clears both solver views. */
+-  FN(f4,0x48d970)(s,face_active,(uintptr_t)&face,1);
++  /* The face selector flag (r3=1) yields to the original touch-ROI lock.
++   * Preserve front AWB face metering. The rear switch controls AE only. */
++  if(q->profile==1)
++   FN(f4,0x48d970)(s,face_active,(uintptr_t)&face,1);
+   FN(f4,0x48deb4)(s,face_active,(uintptr_t)&face,1);
+-  /* The AWB adapter treats count zero as no update. Its signed-negative
+-   * path clears the persistent packed ROI count without reading a rectangle. */
+-  if(!face_active)
++  /* The AWB adapter treats count zero as no update. Use its explicit
++   * signed-negative path to clear the persistent packed ROI count. */
++  if(q->profile==1&&!face_active)
+    FN(f3,0x499478)(e->wb.adapter,UINT32_MAX,0);
+   e->face_active=face_active;
+  }
+@@ -165,12 +172,13 @@
+  /* CNips3A::Run3A 452100:50-84: d+0x54/58/88/8c/90/94/98/9c advance once per frame; d+0xb2/0xb6 take
+   * aStatistics+0x145 (LastExposurePending) and +0x146 (flash). Pending frames never reach this engine
+   * (gain_stats skips them) and flash uses the native route, so both are 0. */
+- const unsigned counters[]={0x54,0x58,0x88,0x8c,0x90,0x94,0x98,0x9c};for(unsigned i=0;i<8;++i)ae_w32(d,counters[i],ae_u32(d,counters[i])+1);
+- ae_w8(d,0xb2,0);ae_w8(d,0xb6,0);
++ const unsigned counters[]={0x54,0x58,0x90,0x94,0x88,0x8c,0x98,0x9c};
++ for(unsigned i=0;i<(e->run3a?8u:4u);++i)ae_w32(d,counters[i],ae_u32(d,counters[i])+1);
++ if(e->run3a){ae_w8(d,0xb2,0);ae_w8(d,0xb6,0);}
+  FN(f3,0x4960f0)(d,r+8,0);FN(f3,0x48efa4)(r,e->wb.adapter+8,0);
+  uint8_t skip=*(uint8_t *)(e->wb.adapter+0x78);ae_w8(d,0xb7,skip);
+  /* Run3A never clears d+0xb4 here: it is the previous AE pass's aec+0x16c, written after AE below. */
+- if(!skip){ae_w32(d,0x74,ae_u32(d,0x74)+1);ae_w32(d,0x90,0);}
++ if(!skip){ae_w32(d,0x74,ae_u32(d,0x74)+1);ae_w32(d,0x90,0);if(!e->run3a)ae_w8(d,0xb4,0);}
+  FN(f3,0x4960f0)(d,r+8,0);
+  if(*(uint8_t *)(d+0xa4)&&ae_u32(d,0x4c)!=5&&!q->locked){
+   FN(f3,0x48cc5c)(s,ae_u32(d,0x3c),0);
+@@ -180,17 +188,21 @@
+   if(*(uint8_t *)(d+0xb5))ae_w8(d,0x14,1);
+   FN(f6,0x4891b0)(e->aec,input,s+4,previous,d+8,e->commands+0xa4);
+   /* Run3A 452100:222-241: ISP DG cap by 3A stage d+0x3c (viewfinder 0/1/3 uses s+0x3a0). */
+-  uint32_t cap,mode=ae_u32(d,0x3c);
+-  if(mode==0||mode==1||mode==3)cap=ae_u32(s,0x3a0);
+-  else if(mode==2||mode==4||mode==6||mode==7)cap=ae_u32(s,*(uint8_t *)(s+0x328)?0x394:0x38c);
+-  else cap=ae_u32(s,0x39c);
++  uint32_t cap=ae_u32(s,*(uint8_t *)(s+0x328)?0x394:0x38c);
++  if(e->run3a){
++   uint32_t mode=ae_u32(d,0x3c);
++   if(mode==0||mode==1||mode==3)cap=ae_u32(s,0x3a0);
++   else if(mode!=2&&mode!=4&&mode!=6&&mode!=7)cap=ae_u32(s,0x39c);
++  }
+   FN(f3,0x48ee84)(r,e->aec+0x120,cap);ae_w32(d,0x5c,ae_u32(d,0x5c)+1);ae_w8(d,0xae,0);
+   /* Run3A 452100:236-258 post-AE bookkeeping (0x4929b4 zone feedback and the 0x9c9 flag have no consumer here). */
+-  if(*(uint8_t *)(d+0x35))ae_w8(d,0x13,0);
+-  ae_w8(d,0xaf,0);ae_w32(d,0x88,0);ae_w32(d,0x6c,ae_u32(d,0x6c)+1);
+-  if(*(uint8_t *)(d+0xb4))ae_w32(d,0x84,ae_u32(d,0x84)+1);
+-  ae_w8(d,0xb4,*(uint8_t *)(e->aec+0x16c));
+-  FN(f3,0x4960f0)(d,r+8,0);
++  if(e->run3a){
++   if(*(uint8_t *)(d+0x35))ae_w8(d,0x13,0);
++   ae_w8(d,0xaf,0);ae_w32(d,0x88,0);ae_w32(d,0x6c,ae_u32(d,0x6c)+1);
++   if(*(uint8_t *)(d+0xb4))ae_w32(d,0x84,ae_u32(d,0x84)+1);
++   ae_w8(d,0xb4,*(uint8_t *)(e->aec+0x16c));
++   FN(f3,0x4960f0)(d,r+8,0);
++  }
+  }
+  if(ae_u32(ae_u32(e->aec,8),4))return 3;
+  if(ae_u32(e->commands,0x6c)){
+--- a/windows_aec/aec_live.c
++++ b/windows_aec/aec_live.c
+@@ -55,16 +55,19 @@
+  pthread_mutex_unlock(&guard);return status;
+ }
+ static void invalidate(struct ae_state *s){++s->generation;s->pending=s->have=s->applied=0;s->gain_stats=(struct talkman_gain_stats_history){0};s->gain_stats_last_dg=0;s->gain_stats_pending=0;}
+-static int front_face_enabled(void){
++static int face_enabled(unsigned profile){
+  char value[PROP_VALUE_MAX]={0};
+- __system_property_get("persist.camera.talkman.winfrontface",value);
++ __system_property_get(profile?"persist.camera.talkman.winfrontface":
++     "persist.camera.talkman.winrearface",value);
+  return value[0]=='1'&&!value[1];
+ }
+-static void front_face_update(void *ctx,unsigned type,const void *parameter){
++static void face_update(void *ctx,unsigned type,const void *parameter){
+  const uint32_t ll=get32(ctx,0x43b0),vt=get32(ctx,0x43ac),fl=get32(ctx,0x4398);
+- if(!talkman_timing_mode_valid(1,ll,vt,fl))return;
++ unsigned profile=0;
++ while(profile<2&&!talkman_timing_mode_valid(profile,ll,vt,fl))++profile;
++ if(profile==2||!face_enabled(profile))return;
+  pthread_mutex_lock(&guard);
+- struct ae_state *s=state+1;
++ struct ae_state *s=state+profile;
+  if(s->owner!=ctx||!s->active){pthread_mutex_unlock(&guard);return;}
+  if((type!=21&&type!=47)||!parameter||s->manual||((const uint8_t *)ctx)[0x4458]){
+   s->face=(struct talkman_front_face){0};
+@@ -182,7 +185,7 @@
+  const struct talkman_exposure_program *program,const void *bg,const void *hist){
+  if(profile>1||!program||!bg||!hist||!frame||!talkman_windows_aec_mode_v1())return;
+  pthread_once(&once,start_thread);if(!__atomic_load_n(&thread_ready,__ATOMIC_ACQUIRE))return;
+- const int use_face=profile==1&&front_face_enabled();
++ const int use_face=face_enabled(profile);
+  uint64_t now=now_us();struct talkman_aec_timing clock={0};uint32_t exposure=0;
+  if(talkman_aec_mode_v1(profile,start,now,&clock)||talkman_register_program_exposure(&clock,profile,start,now,program,&exposure))return;
+  const int compensate=gain_stats_enabled(profile);
+@@ -235,8 +238,8 @@
+  if(!use_face)s->face=(struct talkman_front_face){0};
+  if(s->face_submitted!=face_active||(face_active&&frame%30==0)){
+   s->face_submitted=face_active;
+-  LOG("WIN_FRONT_FACE_INPUT profile=1 frame=%u active=%u edges=%u/%u/%u/%u",
+-      frame,face_active,edges[0],edges[1],edges[2],edges[3]);
++  LOG("WIN_%s_FACE_INPUT profile=%u frame=%u active=%u edges=%u/%u/%u/%u",
++      profile?"FRONT":"REAR",profile,frame,face_active,edges[0],edges[1],edges[2],edges[3]);
+  }
+  s->pending=1;s->last_frame=frame;pthread_cond_signal(&ready);pthread_mutex_unlock(&guard);
+ }
+@@ -285,8 +288,8 @@
+     const unsigned face_active=q->version==TALKMAN_AEC_FACE_VERSION;
+     if(s->face_calculated!=face_active){
+      s->face_calculated=face_active;
+-     LOG("WIN_FRONT_FACE_SOLVER profile=1 frame=%u active=%u timeUs=%u",
+-         r.frame,face_active,get32(r.original_AE,0));
++     LOG("WIN_%s_FACE_SOLVER profile=%u frame=%u active=%u timeUs=%u",
++         chosen?"FRONT":"REAR",chosen,r.frame,face_active,get32(r.original_AE,0));
+     }
+     if(s->reports++<24){uint16_t ag;memcpy(&ag,r.original_AE+0x12,2);LOG("ORIGINAL_AEC_SOLVER profile=%u frame=%u timeUs=%u analogQ8=%u digitalQ8=%u factoryISO=%u converged=%u EVsixths=%d minUs=%u maxUs=%u mode=%d original_code=true",chosen,r.frame,get32(r.original_AE,0),ag,get32(r.original_AE,0x1c),get32(r.original_AE,0x44),r.original_AE[0x3a],q->ev_sixths,q->limits.min_exposure_us,q->limits.max_exposure_us,talkman_windows_aec_mode_v1());}
+    }else if(s->failures++<8)LOG("ORIGINAL_AEC_UNAVAILABLE profile=%u transport=%d status=%u valid=%d timeUs=%u iso=%u flags=%u/%u",chosen,error,r.status,valid,get32(r.original_AE,0),get32(r.original_AE,0x44),r.original_AE[0x10],r.original_AE[0x3a]);
+@@ -331,8 +334,8 @@
+   pthread_mutex_unlock(&ev_guard);
+   if(reports++<16)LOG("WINDOWS_EV_REQUEST requested=%d nativeStatus=%d nativeEV=%d",req,status,(int32_t)get32(ctx,0x12c4));
+  }
+- if(ctx&&(type==17||type==21||type==40||type==47)&&talkman_windows_aec_mode_v1()&&front_face_enabled())
+-  front_face_update(ctx,type,parameter);
++ if(ctx&&(type==17||type==21||type==40||type==47)&&talkman_windows_aec_mode_v1())
++  face_update(ctx,type,parameter);
+  if(!ctx||(!status&&type!=35&&type!=2)||(type!=2&&type!=16&&type!=35&&type!=40&&type!=42&&type!=57))return;
+  if(type==16&&parameter){
+   uint32_t lo=get32(parameter,8),hi=get32(parameter,12);unsigned slot=4;
+--- a/windows_aec/front_face.h
++++ b/windows_aec/front_face.h
+@@ -146,7 +146,7 @@
+  uint16_t edges[4];
+  uint32_t width, height;
+  memcpy(edges, request->reserved, sizeof(edges));
+- if (request->profile != 1 || !talkman_face_grid_size(&request->statistics.grid, &width, &height) ||
++ if (request->profile > 1 || !talkman_face_grid_size(&request->statistics.grid, &width, &height) ||
+      edges[0] >= edges[2] || edges[1] >= edges[3] || edges[2] > width || edges[3] > height)
+   return 0;
+  /* SaveFaceRoi divides both edges before subtracting. Default TROI weight is zero. */
