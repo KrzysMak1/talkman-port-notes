@@ -1,0 +1,256 @@
+--- a/camera-re16-20261211/rear-fix/codex-stages/W11-luki-dalej/deploy/README.md
++++ b/camera-re16-20261211/rear-fix/codex-stages/W11-luki-dalej/deploy/README.md
+@@ -19,6 +19,6 @@
+ 
+ ## Przerwanie i wycofanie
+ 
+-Kolejne mv i instalacja APK to oddzielne operacje. Przy błędzie zachować kopię, nie używać aparatu, sprawdzić usługi, etykiety oraz SHA. Powtórzyć z tego samego katalogu lub wycofać. Nie omijać kontroli wersji.
++Korekta Codex (W12). Przed zmianami skrypt ponownie sprawdza etykietę talkman_arc_exec, stan usług i domenę działającego demona W9. Jedna powłoka pilnuje kopii .old i zweryfikowanych .new, odtwarza vendor po błędzie podmiany, etykiety lub pm install. Nie daje gwarancji przy nagłym zaniku zasilania. Przy błędzie zachować kopię, nie używać aparatu, sprawdzić usługi, etykiety oraz SHA. Powtórzyć z tego samego katalogu lub wycofać. Nie omijać kontroli wersji.
+ 
+-Odtworzyć ustawienia sprzed próby, wyłączyć testowe ZSL, zamknąć aparat. Sprawdzić sumy w phone-backup według base.sha256 i wykonać na hoście w deploy polecenie **bash rollback.sh**. Najpierw wraca APK 9666 przez install -r -d. Odmowa obniżenia wersji przerywa operację przed zmianą vendor. Nie usuwać danych aplikacji. Do wycofania potrzebne są oryginały i manifesty, katalog new może być niedostępny. Porównać cztery SHA z bazą oraz sprawdzić zwykłe zdjęcie. W razie potrzeby dalszego powrotu wycofywać W10, potem W9, zgodnie z ich instrukcjami.
++Odtworzyć ustawienia sprzed próby, wyłączyć testowe ZSL, zamknąć aparat. Sprawdzić sumy w phone-backup według base.sha256 i wykonać na hoście w deploy polecenie **bash rollback.sh**. Po weryfikacji podmian wraca APK 9666 przez pm install -r -d. Odmowa obniżenia wersji cofa podmiany vendor. Nie usuwać danych aplikacji. Do wycofania potrzebne są oryginały i manifesty, katalog new może być niedostępny. Porównać cztery SHA z bazą oraz sprawdzić zwykłe zdjęcie. W razie potrzeby dalszego powrotu wycofywać W10, potem W9, zgodnie z ich instrukcjami.
+--- a/camera-re16-20261211/rear-fix/codex-stages/W11-luki-dalej/deploy/deploy.sh
++++ b/camera-re16-20261211/rear-fix/codex-stages/W11-luki-dalej/deploy/deploy.sh
+@@ -40,6 +40,14 @@
+  wait_device
+ fi
+ [[ $(remote id -u) == 0 ]] || exit 2
++# Recheck the live acceptance criteria of W9 --po-restarcie before writing.
++[[ $(remote 'ls -Z /vendor/bin/talkman-icarosd') == *u:object_r:talkman_arc_exec:s0* ]] || exit 6
++services=(qcamerasvr cameraserver)
++if [[ $(remote 'getprop persist.camera.talkman.windowsarc') == 1 ]]; then
++ services+=(talkman-icarosd)
++ remote 'ps -AZ' | grep -E 'u:r:talkman_arc:s0 .*talkman-icarosd' || exit 6
++fi
++for svc in "${services[@]}"; do [[ $(remote "getprop init.svc.$svc") == running ]] || exit 6; done
+ while read -r hash file; do
+  [[ $(rsha "$file") == "$hash" ]] || { echo "Nieprawidłowa baza W10 /$file" >&2; exit 2; }
+ done < prereq.sha256
+@@ -96,10 +104,11 @@
+ (cd "$backup"; sha256sum -c ../base.sha256)
+ cp base.sha256 "$backup/backup.sha256"
+ remote getprop | grep 'camera.talkman' > "$backup/props-$(date +%s).txt" || true
+-services=(qcamerasvr cameraserver)
+-if [[ $(remote "getprop persist.camera.talkman.windowsarc") == 1 ]]; then
+- services+=(talkman-icarosd)
+-fi
++apk_tmp=data/local/tmp/lumia-w11-$$.apk
++apk_target=new/$apk
++downgrade=
++if [[ $src == "$backup" ]]; then apk_target=$backup/$oldapk; downgrade=-d; fi
++apk_hash=$(lsha "$apk_target")
+ restart(){
+  local svc failed=0
+  for svc in "${services[@]}"; do
+@@ -111,54 +120,81 @@
+ cleanup(){
+  local rc=$? f
+  trap - EXIT
+- for f in "${changed[@]}"; do remote "rm -f '/$f.w11tmp'" || echo "Sprawdź /$f.w11tmp" >&2; done
++ for f in "${changed[@]}"; do remote "rm -f '/$f.w11.new'" || echo "Sprawdź /$f.w11.new" >&2; done
++ remote "rm -f '/$apk_tmp'" || true
+  if (( stopped )); then restart || echo "Sprawdź usługi aparatu" >&2; fi
+  exit "$rc"
+ }
+ trap cleanup EXIT
+ trap 'exit 130' INT
+ trap 'exit 143' TERM
+-replace_apk(){
+- local target=$1 path
+- shift
+- path=$(apk_path)
+- [[ $(rsha "$path") == "$apk_live" ]] || exit 2
+- if [[ $apk_live != "$(lsha "$target")" ]]; then
+-  "${device[@]}" install -r "$@" "$target"
+- fi
+- path=$(apk_path)
+- [[ $(rsha "$path") == "$(lsha "$target")" ]] || exit 3
+-}
+-# On rollback, handle a refused downgrade before replacing vendor files.
+-if [[ $src == "$backup" ]]; then replace_apk "$backup/$oldapk" -d; fi
++guard='' save='' undo='' swap='' check='' drop='' install=''
++if [[ $apk_live != "$apk_hash" ]];then
++ "${device[@]}" push "$apk_target" "/$apk_tmp"
++ [[ $(rsha "$apk_tmp") == "$apk_hash" ]] || exit 3
++ remote "chown 2000:2000 '/$apk_tmp' && chmod 0644 '/$apk_tmp'"
++ guard+="verify /$apk_before $apk_live && verify /$apk_tmp $apk_hash || exit 2
++"
++ install="pm install -r $downgrade /$apk_tmp || exit 3"
++fi
+ if (( ${#changed[@]} )); then
+  remote 'mount -o rw,remount /vendor' || "${device[@]}" remount
+  for f in "${changed[@]}"; do
+-  "${device[@]}" push "$src/$f" "/$f.w11tmp"
+-  [[ $(rsha "$f.w11tmp") == "$(lsha "$src/$f")" ]] || exit 3
++  "${device[@]}" push "$src/$f" "/$f.w11.new"
++  hash=$(lsha "$src/$f")
++  [[ $(rsha "$f.w11.new") == "$hash" ]] || exit 3
+   mode=0644
+   if [[ $f == vendor/bin/* ]]; then mode=0755; fi
+-  remote "chown 0:0 '/$f.w11tmp' && chmod $mode '/$f.w11tmp'"
++  remote "chown 0:0 '/$f.w11.new' && chmod $mode '/$f.w11.new'"
++  guard+="[ ! -e /$f.w11.old ] && [ ! -L /$f.w11.old ] && verify /$f.w11.new $hash || exit 8
++"
++  save+="verify /$f ${live[$f]} && ln /$f /$f.w11.old || exit 2
++"
++  undo+="if [ -e /$f.w11.old ]; then
++ if verify /$f ${live[$f]}; then rm -f /$f.w11.old; else mv -f /$f.w11.old /$f; fi
++fi
++verify /$f ${live[$f]} || failed=1
++"
++  swap+="mv -f /$f.w11.new /$f || exit 3
++"
++  check+="restorecon /$f && verify /$f $hash || exit 3
++"
++  drop+="rm -f /$f.w11.old
++"
+  done
+  stopped=1
+  for svc in "${services[@]}"; do remote "stop $svc" || true; done
+  sleep 2
+- for svc in "${services[@]}"; do
+-  [[ $(remote "getprop init.svc.$svc") == stopped ]] || { echo "Nie zatrzymano $svc" >&2; exit 6; }
+- done
+- for f in "${changed[@]}"; do
+-  [[ $(rsha "$f") == "${live[$f]}" ]] || exit 2
+-  remote "mv -f '/$f.w11tmp' '/$f'"
+-  [[ $(rsha "$f") == "$(lsha "$src/$f")" ]] || exit 3
+- done
+-fi
+-# Ponów nadanie etykiet również po przerwaniu między mv a restorecon.
+-for f in "${files[@]}"; do remote "restorecon '/$f'"; done
+-if (( stopped )); then remote sync; fi
++ for svc in "${services[@]}"; do [[ $(remote "getprop init.svc.$svc") == stopped ]] || exit 6; done
++fi
++if [[ -n $swap$install ]]; then
++ remote "# ARC-transaction
++verify(){ line=\$(sha256sum \"\$1\") && [ \"\${line%% *}\" = \"\$2\" ]; }
++revert(){
++ rc=\$?
++ trap - EXIT HUP INT TERM
++ failed=0
++$undo
++ sync
++ [ \"\$failed\" = 0 ] || { echo 'Błąd odtworzenia vendor. Zachowaj kopie, nie restartuj.' >&2; exit 8; }
++ exit \"\$rc\"
++}
++$guard
++trap revert EXIT
++trap 'exit 3' HUP INT TERM
++$save
++$swap
++$check
++sync || exit 3
++$install
++trap - EXIT HUP INT TERM
++$drop
++sync"
++fi
+ restart
+ sleep 3
+ for svc in "${services[@]}"; do [[ $(remote "getprop init.svc.$svc") == running ]] || exit 6; done
+ stopped=0
+ for f in "${files[@]}"; do [[ $(rsha "$f") == "$(lsha "$src/$f")" ]] || exit 3; done
+-if [[ $src == new ]]; then replace_apk "new/$apk"; fi
++[[ $(rsha "$(apk_path)") == "$apk_hash" ]] || exit 3
+ echo "W11 ${1:-deploy} OK, zmieniono ${#changed[@]} plików vendor. Sprawdzono APK."
+--- a/camera-re16-20261211/rear-fix/codex-stages/W11-luki-dalej/tests/transport.sh
++++ b/camera-re16-20261211/rear-fix/codex-stages/W11-luki-dalej/tests/transport.sh
+@@ -5,7 +5,7 @@
+ t=$(mktemp -d)
+ trap 'rm -rf "$t"' EXIT
+ export fake="$t/device" LUMIA=<SERIAL>
+-mkdir "$fake" "$t/app"
++mkdir -p "$fake/data/local/tmp" "$t/app"
+ cd "$t/app"
+ cp -r "$s"/deploy/{new,files.txt,*.sha256,deploy.sh,rollback.sh} .
+ sed -i 's/\badb\b/w11_mock/g' deploy.sh
+@@ -37,17 +37,37 @@
+    [[ $2 == -n ]] || return 9
+    shift 2
+    local cmd="$*" p q
++   if [[ $cmd == '# ARC-transaction'* ]]; then
++    (cd "$fake"
++     restorecon(){ [[ $fault != relabel || $1 != vendor/bin/talkman-icarosd ]]; }
++     sync(){ :; }
++     mv(){
++       if [[ $fault == rename && $2 == *icarosd.*.new ]]; then return 1; fi
++       command mv "$@"
++     }
++     pm(){
++       [[ $1 == install && $2 == -r ]] || return 9
++       if [[ $fault == install ]]; then return 7; fi
++       cp "${!#}" "$base_apk"
++     }
++     export -f restorecon sync mv pm
++     cmd=${cmd//\/vendor\//vendor/}
++     bash -c "${cmd//\/data\//data/}"
++    )
++    return $?
++   fi
+    cmd=${cmd//\'/}
+    p=${cmd#* /}
+    q=${cmd##* /}
+    case "$cmd" in
+     'getprop persist.camera.talkman.windowsarc') echo 1 ;;
+-    'ls -Z '*) echo u:object_r:talkman_arc_exec:s0 ;;
++    'ls -Z '*) if [[ $fault == label ]];then echo vendor_file;else echo u:object_r:talkman_arc_exec:s0;fi ;;
++    'ps -AZ') if [[ $fault == domain ]];then echo wrong;else echo 'u:r:talkman_arc:s0 camera 11 talkman-icarosd';fi ;;
+     'chcon '*) : ;;
+     'pm path org.lineageos.lumiacamera') echo "package:${base_apk#"$fake"}" ;;
+     'id -u') echo 0 ;;
+     'getprop') echo '[persist.camera.talkman.windowsaf]: [1]' ;;
+-    'getprop init.svc.'*) if [[ -e "$fake/${cmd##*.}.off" ]]; then echo stopped; else echo running; fi ;;
++    'getprop init.svc.'*) if [[ $fault == stopped || -e "$fake/${cmd##*.}.off" ]]; then echo stopped; else echo running; fi ;;
+     'sha256sum '*) sha256sum "$fake/$p" ;;
+     'chown '*|'mount '*|'restorecon '*|sync) : ;;
+     'stop '*) if [[ $fault == stop && $cmd == 'stop qcamerasvr' ]]; then return 1; fi
+@@ -69,7 +89,7 @@
+  : > "$fake/trace"
+  bash "$3.sh" >"$t/output" 2>&1 || rc=$?
+  if [[ $rc != "$expected" ]]; then cat "$t/output" "$fake/trace"; echo "FAIL $fault $3 $expected != $rc"; exit 1; fi
+- [[ -z $(find "$fake" \( -name '*.off' -o -name '*.w11tmp' \) -print -quit) ]]
++ [[ -z $(find "$fake" \( -name '*.off' -o -name '*.w11.*' \) -print -quit) ]]
+  echo "PASS $3 $fault rc=$rc"
+ }
+ verify(){
+@@ -79,6 +99,12 @@
+ no_push(){ if grep -q '^push ' "$fake/trace"; then exit 1; fi; }
+ verify base
+ verify prereq
++for error in label domain stopped;do
++ attempt 6 "$error" deploy
++ no_push
++ verify base
++ [[ ! -e phone-backup ]]
++done
+ attempt 4 missing rollback
+ no_push
+ for list in prereq base; do
+@@ -97,16 +123,19 @@
+ verify base
+ attempt 6 stop deploy
+ verify base
+-attempt 1 rename deploy
+-cmp "$fake/$(head -1 files.txt)" "new/$(head -1 files.txt)"
++for err in rename relabel install;do
++ attempt 3 "$err" deploy
++ verify base
++done
+ attempt 0 resume deploy
+ verify new
+-grep -q 'chmod 0755 .*talkman-icarosd.w11tmp' "$fake/trace"
++grep -q 'chmod 0755 .*talkman-icarosd.w11.new' "$fake/trace"
+ grep -q 'stop talkman-icarosd' "$fake/trace"
+-[[ $(grep -c '^push ' "$fake/trace") == 2 ]]
+-attempt 7 install rollback
+-verify new
+-no_push
++[[ $(grep -c '^push ' "$fake/trace") == $((1+$(wc -l < files.txt))) ]]
++for err in rename install;do
++ attempt 3 "$err" rollback
++ verify new
++done
+ attempt 0 repeat deploy
+ no_push
+ file=phone-backup/$(head -1 files.txt)

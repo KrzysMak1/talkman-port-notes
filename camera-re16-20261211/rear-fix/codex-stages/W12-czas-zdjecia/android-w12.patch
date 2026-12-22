@@ -1,0 +1,340 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp
+@@ -1124,6 +1124,13 @@
+                         QCamera3Stream * stream)
+ {
+     ATRACE_CALL();
++    char shot[PROPERTY_VALUE_MAX];
++    if (property_get("persist.vendor.camera.talkman.re16.shottime", shot, "0") == 1 && shot[0]=='1') {
++        struct timespec t;
++        clock_gettime(CLOCK_MONOTONIC, &t);
++        ALOGI("RE16_SHOT_TIME stage=raw_hal us=%lld frame=%u",
++              (long long)t.tv_sec*1000000+t.tv_nsec/1000, super_frame->bufs[0]->frame_idx);
++    }
+     /* Move this back down once verified */
+     if (mRawDump)
+         dumpRawSnapshot(super_frame->bufs[0]);
+@@ -1426,6 +1433,13 @@
+     if (mRawDump)
+         dumpRawSnapshot(super_frame->bufs[0]);
+ 
++    char shot[PROPERTY_VALUE_MAX];
++    if (property_get("persist.vendor.camera.talkman.re16.shottime", shot, "0") == 1 && shot[0]=='1') {
++        struct timespec t;
++        clock_gettime(CLOCK_MONOTONIC, &t);
++        ALOGI("RE16_SHOT_TIME stage=raw_hal us=%lld frame=%u",
++              (long long)t.tv_sec*1000000+t.tv_nsec/1000, super_frame->bufs[0]->frame_idx);
++    }
+     QCamera3Stream *rawStream = getStreamByIndex(0);
+     if (talkmanArcEnabled() && rawStream != NULL && mMemory != NULL) {
+         mm_camera_buf_def_t *frame = super_frame->bufs[0];
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.cpp
+@@ -136,7 +136,10 @@
+ /* memfd_create is filtered (ENOSYS) in the cameraserver process; fall back
+  * to an immediately unlinked file in the camera-group data directory. */
+ int makeMemfd(const char *name, size_t bytes) {
+-    int fd = (int)syscall(__NR_memfd_create, name, 1u /* MFD_CLOEXEC */);
++    const bool sealable = !strcmp(name,"talkman-arc-raw") &&
++        property_get_int32("persist.vendor.camera.talkman.re16.rawfd",0)==1;
++    int fd = (int)syscall(__NR_memfd_create, name, sealable ? 3u : 1u);
++    if (fd < 0 && sealable) fd = (int)syscall(__NR_memfd_create, name, 1u);
+     if (fd < 0) {
+         char path[] = "/data/vendor/camera/.talkman-arc-XXXXXX";
+         fd = mkstemp(path);
+@@ -703,6 +706,20 @@
+ void resample(const uint8_t *src, uint32_t sw, uint32_t sh, uint32_t rx, uint32_t ry, uint32_t rw,
+         uint32_t rh, const TalkmanArcTarget &t) {
+     const uint8_t *sy = src, *suv = src + (size_t)sw * sh;
++    // Match the E8 input window byte-for-byte, including the last row.
++    if (sw==5344 && sh==3744 && rw==4992 && rh==3744 && rx==176 && !ry &&
++        t.width==rw && t.height==rh &&
++        property_get_int32("persist.vendor.camera.talkman.re16.arcjpegonce",0)==1) {
++        for (uint32_t y=0;y<rh;++y)
++            memcpy(t.base+t.yOffset+(size_t)y*t.yStride, sy+(size_t)y*sw+rx, rw);
++        for (uint32_t y=0;y<rh/2;++y) {
++            uint8_t *row=t.base+t.uvOffset+(size_t)y*t.uvStride;
++            const uint8_t *uv=suv+(size_t)y*sw+rx;
++            if (!t.nv21) memcpy(row,uv,rw);
++            else for (uint32_t x=0;x<rw;++x) row[x]=uv[x^1u];
++        }
++        return;
++    }
+     const uint32_t fx = (uint32_t)(((uint64_t)rw << 16) / t.width);
+     const uint32_t fy = (uint32_t)(((uint64_t)rh << 16) / t.height);
+     for (uint32_t y = 0; y < t.height; y++) {
+@@ -1055,7 +1072,8 @@
+     close(slot.fd);
+     struct stat st;
+     if (rc || r.output_bytes != outBytes || r.width != ow || r.height != oh ||
+-            (scaled && (r.version != TALKMAN_ARC_VERSION || fstat(out, &st) ||
++            ((scaled || property_get_int32("persist.vendor.camera.talkman.re16.arcjpegonce",0)==1)
++                        && (r.version != TALKMAN_ARC_VERSION || fstat(out, &st) ||
+                         st.st_size != (off_t)outBytes))) {
+         ALOGE("ARC_FALLBACK frame=%u service rc=%d status=%u elapsed_ms=%u", frameIdx, rc, r.status, r.elapsed_ms);
+         close(out); return -EIO;
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_arc_worker_mgr.inc
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_arc_worker_mgr.inc
+@@ -478,6 +478,14 @@
+                                  : "/vendor/etc/camera/windows-factory-rear.bin";
+ 
+     const int warm = prop_on(ARC_PREWARM_PROP);
++    const int w12_shottime = prop_on("persist.vendor.camera.talkman.re16.shottime");
++    const int w12_rawfd = prop_on("persist.vendor.camera.talkman.re16.rawfd");
++    const int w12_arcpbo = prop_on("persist.vendor.camera.talkman.re16.arcpbo");
++    const int w12_arccache = prop_on("persist.vendor.camera.talkman.re16.arccache");
++    const int w12_arcreserve = prop_on("persist.vendor.camera.talkman.re16.arcreserve");
++    // Two RAW-sized buffers including page rounding. Keep W2 headroom.
++    const int reserve_ok = avail_kb >= ARC_WORKER_MIN_AVAIL_MEM_KB + (camera ? 20480u : 79872u);
++
+     const int opt = prop_on(ARC_FEEDOPT_PROP);
+     pid_t pid = fork();
+     if (pid < 0) {
+@@ -503,6 +511,11 @@
+         snprintf(lstr, sizeof(lstr), "%d", lfd);
+         snprintf(rstr, sizeof(rstr), "%d", rpipe[1]);
+         snprintf(cstr, sizeof(cstr), "%u", camera);
++        if (w12_shottime) setenv("W12_shottime", "1", 1);
++        if (w12_rawfd) setenv("W12_rawfd", "1", 1);
++        if (w12_arcpbo) setenv("W12_arcpbo", "1", 1);
++        if (w12_arccache) setenv("W12_arccache", "1", 1);
++        if (w12_arcreserve && reserve_ok) setenv("W12_arcreserve", "1", 1);
+         if (warm) setenv("TALKMAN_ARC_PREWARM", "1", 1);
+         if (opt) setenv("TALKMAN_ARC_FEEDOPT", "1", 1);
+         execl(ARC_WORKER_EXE, ARC_WORKER_EXE, ICAROS_IMAGE, CRT_IMAGE, dcc, nvm, factory,
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icaros_worker.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icaros_worker.c
+@@ -28,6 +28,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/resource.h>
++#include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <time.h>
+@@ -55,6 +56,29 @@
+ static unsigned g_compile_n, g_link_n;
+ 
+ static int worker_feedopt, worker_warm;
++static int shot_time, raw_fd, pbo_flush, program_cache;
++static uint64_t read_end_us;
++static uint8_t *reserve_packet, *reserve_base;
++static size_t reserve_capacity;
++static void reserve_job(unsigned camera)
++{
++    if (!getenv("W12_arcreserve") || raw_fd) return;
++    size_t n = 64 + (camera ? 2592u*1944 : 5344u*3744)*2;
++    uint8_t *mem = malloc(n+31);
++    if (!mem) return;
++    // Keep a single pre-touched region. Offset 8 aligns the plane after header 56.
++    reserve_packet = (uint8_t *)(((uintptr_t)mem+31)&~(uintptr_t)31) + 8;
++    reserve_capacity = n-8;
++    for (size_t i=0;i<reserve_capacity;i+=4096) ((volatile uint8_t *)reserve_packet)[i]=0;
++    ((volatile uint8_t *)reserve_packet)[reserve_capacity-1]=0;
++    reserve_base = mem;
++}
++static void release_job(void)
++{
++    free(reserve_base);
++    reserve_base = reserve_packet = NULL;
++    reserve_capacity = 0;
++}
+ #include "test_icaros_math.c"
+ #include "talkman_arc_lsc_input.inc"
+ #include "talkman_arc_worker_protocol.h"
+@@ -101,7 +125,7 @@
+     if (fstat(fd, &st) || st.st_size < 56 || st.st_size > 64000000)
+         return NULL;
+     size_t n = (size_t)st.st_size;
+-    uint8_t *p = malloc(n);
++    uint8_t *p = n <= reserve_capacity ? reserve_packet : malloc(n);
+     if (!p)
+         return NULL;
+     size_t done = 0;
+@@ -110,7 +134,7 @@
+         if (k < 0 && errno == EINTR)
+             continue;
+         if (k <= 0) {
+-            free(p);
++            if (p != reserve_packet) free(p);
+             return NULL;
+         }
+         done += (size_t)k;
+@@ -355,6 +379,7 @@
+     const char *work_dir;
+     uint8_t *packet;
+     size_t packet_bytes;
++    int direct_raw;
+     int output_fd;
+     int lsc_fd;
+     uint32_t win_iso_value;
+@@ -538,12 +563,13 @@
+         }
+     }
+ 
+-    raw = private_aligned_malloc(bytes, 32);
++    const int borrowed = arg->packet == reserve_packet || arg->direct_raw;
++    raw = borrowed ? (uint16_t *)(arg->packet+56) : private_aligned_malloc(bytes, 32);
+     if (!raw) {
+         rc = 77;
+         goto cleanup_pool;
+     }
+-    memcpy(raw, arg->packet + 56, bytes);
++    if (!borrowed) memcpy(raw, arg->packet + 56, bytes);
+ 
+     uint8_t task[0xa70];
+     memset(task, 0xa5, sizeof(task));
+@@ -553,9 +579,17 @@
+         goto cleanup_raw;
+     }
+ 
++    read_end_us = 0;
+     uint64_t t_feed = worker_tick_us();
++    if (shot_time) WLOG("RE16_SHOT_TIME stage=feed_begin us=%llu seq=%u borrowed=%d",
++                        (unsigned long long)t_feed,arg->sequence,borrowed);
+     st = FN(framework_f7, 0x100b899c)(ws->engine, (uintptr_t)task, (uintptr_t)raw, bytes, 6, pool, 1);
+     uint64_t t_fed = worker_tick_us();
++    if (shot_time) {
++        if (read_end_us) WLOG("RE16_SHOT_TIME stage=read_end us=%llu seq=%u",
++                              (unsigned long long)read_end_us,arg->sequence);
++        WLOG("RE16_SHOT_TIME stage=feed_end us=%llu seq=%u",(unsigned long long)t_fed,arg->sequence);
++    }
+ 
+     uint32_t count = *(uint32_t *)(task + 12);
+     for (unsigned j = 0xa60; j < sizeof(task); j++) {
+@@ -675,7 +709,7 @@
+     }
+ 
+ cleanup_raw:
+-    if (raw)
++    if (raw && !borrowed)
+         private_guarded_free(raw);
+ 
+ cleanup_pool:
+@@ -800,7 +834,17 @@
+         }
+ 
+         size_t pkt_bytes = 0;
+-        uint8_t *pkt = read_whole_fd(fds[0], &pkt_bytes);
++        void *mapping = MAP_FAILED;
++        if (raw_fd) {
++            // Freeze after the daemon has filled gains. No mutable aliases or SIGBUS on shrink.
++            struct stat sb;
++            if (fcntl(fds[0],F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)==0 &&
++                !fstat(fds[0],&sb) && sb.st_size>=56 && sb.st_size<=64000000) {
++                pkt_bytes = (size_t)sb.st_size;
++                mapping = mmap(NULL,pkt_bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE,fds[0],0);
++            }
++        }
++        uint8_t *pkt = mapping==MAP_FAILED ? read_whole_fd(fds[0], &pkt_bytes) : mapping;
+         if (!pkt) {
+             rep.status = 100;
+             send(client, &rep, sizeof(rep), MSG_NOSIGNAL);
+@@ -818,6 +862,7 @@
+             .work_dir = job.base.work_dir,
+             .packet = pkt,
+             .packet_bytes = pkt_bytes,
++            .direct_raw = mapping!=MAP_FAILED,
+             .output_fd = fds[1],
+             .lsc_fd = ((job.base.flags & ARC_WFLAG_HAS_LSC) && nfd >= 3) ? fds[2] : -1,
+             .win_iso_value = job.win_iso_value,
+@@ -829,7 +874,8 @@
+             .win_flags = job.win_flags,
+         };
+         worker_run_job(ws, &rarg, &rep);
+-        free(pkt);
++        if (mapping!=MAP_FAILED) munmap(mapping,pkt_bytes);
++        else if (pkt!=reserve_packet) free(pkt);
+ 
+         send(client, &rep, sizeof(rep), MSG_NOSIGNAL);
+         for (unsigned i = 0; i < nfd; i++) if (fds[i] >= 0) close(fds[i]);
+@@ -866,6 +912,10 @@
+     const char *nvm_path = argv[4];
+     const char *factory_path = argv[5];
+ 
++    shot_time = getenv("W12_shottime")!=NULL;
++    pbo_flush = getenv("W12_arcpbo")!=NULL;
++    raw_fd = getenv("W12_rawfd")!=NULL;
++    program_cache = getenv("W12_arccache")!=NULL;
+     worker_feedopt = getenv("TALKMAN_ARC_FEEDOPT") != NULL;
+     worker_warm = getenv("TALKMAN_ARC_PREWARM") != NULL;
+     if (!strcmp(argv[6], "--batch")) {
+@@ -927,6 +977,7 @@
+                 .work_dir = jdir,
+                 .packet = pkt,
+                 .packet_bytes = pbytes,
++                .direct_raw = raw_fd,
+                 .output_fd = -1,
+                 .lsc_fd = lsc_fd,
+                 .win_iso_value = batch_iso,
+@@ -993,7 +1044,9 @@
+         close(ready_fd);
+     }
+ 
++    reserve_job(camera);
+     run_daemon_loop(&ws, listen_fd);
++    release_job();
+     worker_shutdown(&ws);
+     close(listen_fd);
+     return 0;
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -787,6 +787,28 @@
+     r.status=0;
+     r.output_bytes=prop_on("persist.camera.talkman.winflash");
+     r.width=prop_on(ARC_APP_FAST_PROP)|(prop_on(ARC_VIDEO_START_PROP)<<1)|(prop_on(ARC_LSC_PROP)<<2)|(prop_on(TALKMAN_REAR_STILL_PROPERTY)<<3)|(prop_on(ARC_HWJPEG_PROP)<<4)|((prop_on(ARC_FRAME_PROP)||prop_on(ARC_RAW_LSC_PROP))<<5)|(prop_on(ARC_WIN1TO1_PROP)<<6); /* optional app bits */
++    /* W12: reserved v6 height. Recheck W2 before admitting another job. */
++    r.height=prop_on("persist.vendor.camera.talkman.re16.shottime") |
++             (prop_on("persist.vendor.camera.talkman.re16.fastshot")<<1) |
++             (prop_on("persist.vendor.camera.talkman.re16.rawfd")<<2);
++    // Only the HAL-internal, non-native, full RAW session can defer JPEG.
++    char native[PROP_VALUE_MAX]={0}, history_mode[PROP_VALUE_MAX]={0};
++    __system_property_get("persist.vendor.camera.talkman.re16.nativemodes",native);
++    __system_property_get("persist.vendor.camera.talkman.re16.zsl",history_mode);
++    if(prop_on("persist.vendor.camera.talkman.re16.arcjpegonce") &&
++       prop_on(ARC_HWJPEG_PROP) && prop_on(ARC_WIN1TO1_PROP) && use_analyzer() &&
++       prop_on("persist.camera.talkman.windowsarc") && prop_on("persist.camera.talkman.fullraw") &&
++       prop_on("persist.camera.talkman.windowsgeometry") &&
++       !prop_on("persist.camera.talkman.nativemodes") && (!native[0] || !strcmp(native,"0")) &&
++       (!history_mode[0] || !strcmp(history_mode,"0"))) r.height|=64;
++    if(prop_on("persist.vendor.camera.talkman.re16.arcbackground")){
++     r.height&=~64u;
++     uint64_t kb=0;
++     int err=0;
++     r.height|=8;
++     if(read_memavailable_kb(&kb,&err) && kb>=ARC_WORKER_MIN_AVAIL_MEM_KB+196608u)
++      r.height|=(kb>=ARC_WORKER_MIN_AVAIL_MEM_KB+294912u?2u:1u)<<4;
++    }
+    }else if(dng_req){
+     uint32_t w=0,h=0;isp_n=0;memset(isp_q8,0,sizeof isp_q8);int check=check_packet(fds[0],camera,q.packet_bytes,&w,&h,0,0,0,0);
+     if(check)r.status=10+check;
+@@ -839,6 +861,8 @@
+     const int want_frame=(from_apps||win1to1)&&
+         ((q.version==TALKMAN_ARC_VERSION&&(prop_on(ARC_FRAME_PROP)||win1to1))||((lsc_request||history)&&win1to1))&&
+         count==1&&!zoom[0]&&use_analyzer()&&(win1to1||!access(DIRECT_ANALYZER_EXE,X_OK));
++    if(prop_on("persist.vendor.camera.talkman.re16.shottime"))
++     LOG("RE16_SHOT_TIME stage=raw_daemon us=%llu seq=%u",(unsigned long long)now_us(),q.sequence);
+     for(unsigned k=0;k<count&&!check;k++){check=check_packet(fds[k],camera,q.packet_bytes,&w2,&h2,llf,live_gain,want_frame,win1to1);if(!check&&k&&(w2!=w||h2!=h))check=7;w=w2;h=h2;}
+     if(lsc_request&&(w!=5344||h!=3744)&&!check)check=8;
+     if(history){
+--- a/android-19/device/msft/talkman/sepolicy/file_contexts
++++ b/android-19/device/msft/talkman/sepolicy/file_contexts
+@@ -22,6 +22,7 @@
+ /data/misc/location(/.*)?        u:object_r:location_data_file:s0
+ /data/vendor/location(/.*)?      u:object_r:location_data_file:s0
+ /data/vendor/camera(/.*)?        u:object_r:vendor_camera_data_file:s0
++/data/vendor/camera/windows-arc\.sock    u:object_r:talkman_arc_socket:s0
+ /data/ramdump(/.*)?              u:object_r:ramdump_data_file:s0
+ /data/diag_logs(/.*)?            u:object_r:diag_logs:s0
+ /data/connectivity(/.*)?         u:object_r:cnd_data_file:s0
+--- a/android-19/device/msft/talkman/sepolicy/lumia_camera_app.te
++++ b/android-19/device/msft/talkman/sepolicy/lumia_camera_app.te
+@@ -23,6 +23,8 @@
+ allow talkman_arc vendor_camera_data_file:file create_file_perms;
+ allow talkman_arc vendor_camera_data_file:sock_file create_file_perms;
+ allow talkman_arc appdomain_tmpfs:file { getattr read write map setattr };
++# W12: RAW and output memfds from the in-process camera HAL.
++allow talkman_arc cameraserver_tmpfs:file { read write map getattr };
+ allow talkman_arc { cameraserver hal_camera_default }:fd use;
+ allow { cameraserver hal_camera_default } talkman_arc:unix_dgram_socket sendto;
+ allow { cameraserver hal_camera_default } talkman_arc:unix_stream_socket connectto;

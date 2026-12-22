@@ -1,0 +1,29 @@
+# F11 (Codex) — poprawki N5b przed N6: krok 0 (a–i) z briefu N6
+
+Katalog roboczy: $WORK. Katalog etapu: camera-re16-20261211/rear-fix/codex-stages/F11-n5-poprawki/ (RAPORT.md, orig/, tests/, logs/, modules.sha256, run-checks.sh). Najpierw ../COMMON.md i KOLEJKA-1do1.md. Graf: z $PROJECT `graphify query` przed grep.
+
+Właściciel: „kto skończy, pomaga drugiemu”. Neon (N6) czeka na limit; Ty robisz krok 0 – poprawki kodu N5b w android-19 (ARC worker + ZSL), w tym błędy, które sam odtworzyłeś w F10. Blokady: w rear-fix/LOCKS.md wiersze „Sonnet-agy | N6” przepisano na Ciebie (Codex | F11) – po zakończeniu oddaj je z powrotem na „Neon | N6”.
+
+## Krok 0 (przed N6) — resztki z ponownego przeglądu N5b (19.12 16:50)
+Zrób najpierw, w tych samych plikach (zablokuj je w LOCKS.md), z testem w N5-worker-zsl/run-checks.sh lub N6/run-checks.sh; opisz w N6/RAPORT.md sekcja „Krok 0”:
+a) [możliwe-ważne] `wmgr_init_signals()` (talkman_icarosd.c ~588) działa na każdej nie-stockowej ścieżce, także przy arcworker=0 z innym re16.*: SIGTERM ustawia tylko flagę, a przy arcworker=0 poll ma timeout -1 → wyścig między sprawdzeniem g_daemon_stop a poll() (init czeka na stop/restart). Poprawka: inicjalizuj obsługę sygnałów tylko gdy arcworker=1 (przywróć dotychczasowe zachowanie przy 0), a przy 1 – zapis do self-pipe w handlerze SIGTERM (lub ppoll z maską). Test: przy arcworker=0 identyczna obsługa sygnałów jak przed N5.
+b) [drobne] HAL nie wysyła heartbeatu: kamera otwarta >3 min bez zdjęcia traci rozgrzanego workera (lease). Dodaj lekki heartbeat z HAL (np. co 60 s przy otwartej kamerze i arcworker=1) albo odśwież lease klatkami podglądu; przy arcworker=0 zero ruchu.
+c) [drobne] Log `RE16_ZSL_SKIP reason=low-memory` także gdy meminfo nieczytelne → osobny reason=meminfo-unreadable.
+d) Do „Testy odłożone” (KOLEJKA): po pierwszym starcie z nowym sepolicy sprawdzić AVC dla nowych typów sysfs_cpu_scaling_min_freq / sysfs_kgsl_min_pwrlevel (relabel działa przy każdym boot, nie tylko arcworker=1).
+
+## Krok 0 cd. — błędy N5b odtworzone testem przez Codexa (F10, 19.12 17:03)
+Szczegóły i testy: rear-fix/codex-stages/F10-architektura-plan/PROJEKT.md sekcja „Uwagi do N5” oraz zsl_replay.py / selection.cpp / verify_windows.py / logs/checks.log (tylko czytaj; uruchamiaj kopie w N6/tests/). Napraw w kodzie N5b (Twoje blokady N6 obejmują te pliki) i dodaj testy regresji:
+e) [PILNE] Powiązanie żądania z JPEG: trySelectZslLocked (talkman_arc_hal.cpp ~514–546) bierze najnowszy wpis kamery zamiast wpisu danego żądania; encodeData nie przekazuje klucza żądania. Test Codexa: rejestracja 41 (lampa) i 42 (bez lampy) → zamiana. Wiąż po frame_number/kluczu żądania.
+f) [PILNE] Nadpisanie historii: żądanie nie rezerwuje klatki; 8 klatek @30 fps ≈ 233 ms, przy lag 200 ms margines ~33 ms; selektor porównuje moduł różnicy i wybrał klatkę 300 ms PO spuście. Rezerwuj/przypinaj wybraną klatkę przy rejestracji żądania; odrzucaj klatki po spuście, jeśli Windows tak robi (sprawdź znak w 0x0040cb70/0x0046aa44).
+g) [PILNE] Spójność obrazu i metadanych: RAW 100 sparowany z metadanymi 101 (ts-direct). Wymagaj dokładnego frame_idx; fallback po czasie tylko z udowodnionym błędem < pół okresu klatki, inaczej SKIP.
+h) [1:1] Selektor różni się od Windows ARM: dla [0,0,100] i [0,0,0] (100 ns) N5b daje indeks 0, ARM 1 (Windows: minimum od pierwszego wpisu, kontrola liczności 0x0040cbc8–ca, test zera PO aktualizacji w pętli 0x0040cc02–0e; N5b kończy przed pętlą). Popraw na dokładny port i rozszerz test Unicorn o te wektory (wcześniejsze 120/120 ich nie obejmowały).
+i) Ryzyka z PROJEKT.md do rozważenia (napraw, jeśli tanie; inaczej opisz): AUTO_FLASH bez SINGLE i FIRED z klatki historycznej, ANDROID_CONTROL_ENABLE_ZSL=false, crop bieżący vs historyczny, wspólny termin worker (10+30+30 s > 40 s callService HAL), boost cofany ciągle po przekroczeniu 48 °C.
+
+## Zasady i wyjście
+Kopie do F11/orig/, build tylko `flock $WORK/.android-build.lock …`, nie cofaj F1–F10/N1–N5b, nie edytuj F10-architektura-plan/** (tylko kopiuj testy do F11/tests/). Bez adb/telefonu/commitów; kernel/** nie edytuj. Wszystko przy propach arcworker=0 i zsl=0 musi zachowywać się jak przed N5 (test). Selektor ZSL: test Unicorn na oryginalnym ARM qccamisp 0x0040cb70 z nowymi wektorami. Wynik obrazu ZSL vs bez ZSL nadal bit-exact. Build, F11/run-checks.sh, testy N5 (N5-worker-zsl/run-checks.sh) zaktualizowane jeśli trzeba, regresje COMMON + F1…F10 + N1–N5. RAPORT.md po polsku, moduły + sha256, „NIE 1:1 z Windows” + LUKI.md, „Testy odłożone” + wiersz F11 w KOLEJKA-1do1.md, na końcu „STAN ETAPU F11: zakończony offline”.
+
+## PRZEJĘCIE (Opus 19.12 17:20) — Codex: tygodniowy limit 100% do 24.12 23:41
+Codex przerwał w trakcie testów (ostatnio: „HAL i talkman-icarosd zbudowały się przez Ninja pod flock. Soong zatrzymał się na gnieździe w piaskownicy. Teraz sprawdzam pełny kod HAL na zdjęciu 20 MP, z 24 kolejnymi klatkami między rezerwacją a odbiorem, oraz zachowanie demona przy wyłączonych propach.”). F11 dokańcza Neon (przy limicie Gemini Sonnet w agy) – podpisuj się w LOCKS.md i RAPORT.md jako „Neon (F11 po Codexie)” lub „Sonnet-agy (F11 po Codexie)”.
+1. Przeczytaj F11/RAPORT.md (co zrobione a–i), F11/build.sh, regress.sh, tests/, logs/ i stan plików z LOCKS.md (wiersze Codex F11) – przepisz te blokady na siebie. Nie zaczynaj od nowa, nie cofaj zmian Codexa; zweryfikuj je (diff z F11/orig/).
+2. Dokończ: build (flock; jeśli Soong pada na gnieździe – Ninja z istniejącego grafu jak Codex), testy F11 (w tym 20 MP z 24 klatkami między rezerwacją a odbiorem, zero-impact przy arcworker=0/zsl=0, Unicorn selektora z nowymi wektorami vs ARM 0x0040cb70, ZSL vs bez ZSL bit-exact), N5/run-checks.sh, F11/run-checks.sh, regresje (regress.sh).
+3. RAPORT.md: sekcja „Dokończenie po Codexie”, moduły + sha256, „STAN ETAPU F11: zakończony offline”. Blokady przepisz na „Neon | N6” (nie zwalniaj – zaraz N6). Potem przejdź do N6 (neon-tuning/N6-wejscia-arc/BRIEF.md) od kroku 1.

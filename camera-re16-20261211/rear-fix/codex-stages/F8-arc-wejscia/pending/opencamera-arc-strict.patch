@@ -1,0 +1,29 @@
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -97,7 +97,7 @@
+         long s;
+         synchronized (lock) { s = serial; }
+         Long timestamp = result == null ? null : result.get(CaptureResult.SENSOR_TIMESTAMP);
+-        // Opt-in (re16 rear-still): reject a RAW whose result belongs to another frame.
++        // Opt-in (re16 rear-still or single-frame ARC inputs): reject a RAW whose result belongs to another frame.
+         // With the property off the previous behaviour is kept.
+         if (strictRawMatch
+                 && (timestamp == null || timestamp <= 0 || timestamp != image.getTimestamp())) {
+@@ -314,7 +314,7 @@
+         strictModeExecutor.execute(() -> {
+             int features = queryWindowsFeatures();
+             useSingleLsc = (features & 8) != 0;
+-            strictRawMatch = (features & 16) != 0;
++            strictRawMatch = (features & (16 | 64)) != 0;
+             hwJpegAvailable = (features & 32) != 0;
+             result.accept(features);
+         });
+@@ -342,7 +342,7 @@
+             if (r.getInt(0) != 0x43524154 || r.getInt(4) != 6 || r.getInt(8) != seq
+                     || r.getInt(12) != 0) return 0;
+             // Width was reserved in v6. Legacy daemons return zero there.
+-            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & 31) << 1);
++            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & 63) << 1);
+         } catch (Exception e) {
+             return 0;
+         }

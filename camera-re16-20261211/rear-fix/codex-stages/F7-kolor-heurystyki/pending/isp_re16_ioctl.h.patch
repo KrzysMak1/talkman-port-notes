@@ -1,0 +1,77 @@
+--- a/android-19/device/msft/talkman/camera/windows_gamma/isp_re16_ioctl.h
++++ b/android-19/device/msft/talkman/camera/windows_gamma/isp_re16_ioctl.h
+@@ -11,6 +11,7 @@
+ #include "isp_ioctl_capture.h"
+ #include "windows_vibrance_sce40.h"
+ #include "windows_la40_pack.h"
++#include "windows_la40_frame.h"
+ #include "windows_ltm_hw.h"
+ #include "windows_srgb_offsets.h"
+ #include "../windows_color/windows_vibrance_snapshot.h"
+@@ -102,11 +103,26 @@
+ static unsigned re16_la40_nosrc;
+ static unsigned re16_ltmhw_logs;
+ 
+-static int re16_query_la40(uint64_t now_us, struct talkman_re16_la40_lut *out)
++static int re16_query_la40(int fd, uint64_t now_us, uint32_t *sof, struct talkman_re16_la40_lut *out)
+ {
+     /* Priority 1: optional MICOPT ContrastLUTY export in libtalkman_windows_af.so */
+     void *aec = dlopen("/vendor/lib/libtalkman_windows_af.so",
+                        RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
++    if (re16_frame_la_on()) {
++        /* No file, tone or nearest-frame substitution on a miss. */
++        if (!aec) return 0;
++        struct re16_pix_stamp pix={0};
++        int (*get)(uint32_t,uint64_t,struct talkman_re16_la40_lut *)=
++            dlsym(aec,"talkman_windows_aec_contrast_lut_v2");
++        int seen=re16_pix_stamp(fd,0,now_us,&pix);
++        *sof=pix.sof;
++        int ok=seen && get && !get(pix.sof,pix.us,out) &&
++            out->version==TALKMAN_RE16_LA40_LUT_VERSION && out->source==3 &&
++            out->session && out->frame && out->profile<=1 && (int32_t)(pix.sof-out->frame)>=0 &&
++            out->mono_us && now_us>=out->mono_us && now_us-out->mono_us<=250000u;
++        dlclose(aec);
++        return ok;
++    }
+     if (aec) {
+         re16_aec_la40_fn fn = (re16_aec_la40_fn)dlsym(aec, "talkman_windows_aec_contrast_lut_v1");
+         int ok = 0;
+@@ -167,6 +183,7 @@
+     int la_appended;
+     int la_disabled;
+     struct talkman_re16_la40_lut la_snap;
++    uint32_t la_sof;
+ 
+     /* LTM44 HW register fixes (LUKA 17) */
+     uint32_t ltm_words[TALKMAN_VFE44_LTM_BLOCK_WORDS];
+@@ -487,7 +504,7 @@
+     /* LUKA 19: Live Contrast / LA40 (0x48f1b8 -> 0x524ccc -> 0x524f58 -> DMI 0x112/0x113 + 0x63c + 0x018 bit 16). */
+     if (la40_on && has_color_pipe) {
+         struct talkman_re16_la40_lut lut = {0};
+-        if (re16_query_la40(now_us, &lut)) {
++        if (re16_query_la40(p->fd, now_us, &p->la_sof, &lut)) {
+             uint32_t bank = __atomic_fetch_xor(&re16_la40_bank, 1u, __ATOMIC_RELAXED) & 1u;
+             p->la_dmi_buf[0] = bank ? TALKMAN_VFE44_LA40_DMI_BANK1 : TALKMAN_VFE44_LA40_DMI_BANK0;
+             p->la_dmi_buf[1] = 0u;
+@@ -529,7 +546,7 @@
+             unsigned n = __atomic_fetch_add(&re16_la40_nosrc, 1u, __ATOMIC_RELAXED);
+             if (n < 3u || n % 600u == 0u)
+                 __android_log_print(4, "TalkmanISPContrast",
+-                    "RE16_LA40_NOSOURCE n=%u (no fresh MICOPT LUT from libtalkman_windows_af.so and no tone fallback)", n);
++                    "RE16_LA40_NOSOURCE n=%u framed=%d sof=%u", n, re16_frame_la_on(), p->la_sof);
+         }
+     } else if (!la40_on && __atomic_load_n(&re16_la40_active, __ATOMIC_RELAXED) && has_color_pipe) {
+         p->la_modcfg_reg = (struct vfe_reg32){
+@@ -766,9 +783,10 @@
+         if (n < 24u || n % 120u == 0u)
+             __android_log_print(4, "TalkmanISPContrast",
+                 "RE16_LA40_ACTIVE fd=%d profile=%u session=%08x frame=%u src=%s "
+-                "tone=%d bank=%u fixedCmdLen=%u dmi0=%08x dmi31=%08x dmi63=%08x",
++                "sof=%u tone=%d bank=%u fixedCmdLen=%u dmi0=%08x dmi31=%08x dmi63=%08x",
+                 fd, p->la_snap.profile, p->la_snap.session, p->la_snap.frame,
+-                p->la_snap.source == 1u ? "micopt" : "tone", p->la_snap.tone_index,
++                p->la_snap.source == 3u ? "micopt-frame" : p->la_snap.source == 1u ? "micopt" : "tone",
++                p->la_sof, p->la_snap.tone_index,
+                 p->la_bank_word, p->la_cmdlen_fixed,
+                 p->la_dmi_buf[3], p->la_dmi_buf[3 + 31], p->la_dmi_buf[3 + 63]);
+     } else if (p->la_disabled) {

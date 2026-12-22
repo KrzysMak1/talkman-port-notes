@@ -1,0 +1,615 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:versionCode="9667"
+-    android:versionName="1.56.2-lumia.51-re16-w11"
++    android:versionCode="9668"
++    android:versionName="1.56.2-lumia.52-re16-w12"
+     android:installLocation="auto"
+     tools:ignore="GoogleAppIndexingWarning">
+     <!-- ignore GoogleAppIndexingWarning as we don't want to implement that -->
+--- a/app/src/main/java/net/sourceforge/opencamera/ImageSaver.java
++++ b/app/src/main/java/net/sourceforge/opencamera/ImageSaver.java
+@@ -1890,6 +1890,112 @@
+      *                                  been rotated to account for Exif orientation tags in the data.
+      */
+     @SuppressLint("SimpleDateFormat")
++    // Publish a complete native MediaStore photo first. Never truncate the visible file.
++    private static final java.util.concurrent.atomic.AtomicInteger arcJobs =
++            new java.util.concurrent.atomic.AtomicInteger();
++    private static final java.util.concurrent.ExecutorService arcSaver =
++            java.util.concurrent.Executors.newSingleThreadExecutor();
++    private static volatile int budget = 1;
++
++    static boolean arcQueueFull(int pending) {
++        return LumiaWindowsArc.backgroundEnabled() && arcJobs.get()+pending >= budget;
++    }
++
++    private static boolean claimSlot(int limit) {
++        budget = Math.max(1, Math.min(2,limit));
++        for (;;) {
++            int n=arcJobs.get();
++            if (n>=limit || n>=2) return false;
++            if (arcJobs.compareAndSet(n,n+1)) return true;
++        }
++    }
++
++    private static File publishedFile(android.content.Context ctx, Uri uri) throws IOException {
++        String[] columns = {MediaStore.Images.Media.DATA, MediaStore.Images.Media.IS_PENDING,
++                MediaStore.Images.Media.OWNER_PACKAGE_NAME};
++        try (android.database.Cursor c=ctx.getContentResolver().query(uri,columns,null,null,null)) {
++            if (c==null || !c.moveToFirst() || c.isNull(0) || c.getInt(1)!=0
++                    || !ctx.getPackageName().equals(c.getString(2))) throw new IOException("unpublished");
++            return new File(c.getString(0)).getCanonicalFile();
++        }
++    }
++
++    private static byte[] digest(File file) throws Exception {
++        return digest(new java.io.FileInputStream(file));
++    }
++
++    private static byte[] digest(InputStream source) throws Exception {
++        try (InputStream in=source) {
++            java.security.MessageDigest md=java.security.MessageDigest.getInstance("SHA-256");
++            byte[] buf=new byte[65536];
++            for (int n; (n=in.read(buf))!=-1;) md.update(buf,0,n);
++            return md.digest();
++        }
++    }
++
++    private static void replacePhoto(android.content.Context ctx, Uri uri, Request request,
++                                     byte[] original, File file, byte[] snapshot) throws Exception {
++        if (LumiaWindowsArc.backgroundLimit()==0) return;
++        byte[] rendered=LumiaWindowsArc.process(ctx, original);
++        if (rendered==original) return;
++        File tmp=File.createTempFile(".arc-", ".jpg", file.getParentFile());
++        try {
++            try (FileOutputStream stream=new FileOutputStream(tmp)) {
++                stream.write(LumiaExifIso.apply(rendered));
++            }
++            ExifHandler.updateExif(ctx, request, tmp, null);
++            try (java.io.RandomAccessFile f=new java.io.RandomAccessFile(tmp,"rw")) {
++                f.getFD().sync();
++            }
++            if (!file.equals(publishedFile(ctx,uri)) || !java.util.Arrays.equals(snapshot,digest(file)))
++                throw new IOException("photo moved or edited");
++            android.system.Os.rename(tmp.getPath(),file.getPath());
++            LumiaWindowsArc.mark("file_arc");
++            android.media.MediaScannerConnection.scanFile(ctx,new String[]{file.getPath()},
++                    new String[]{"image/jpeg"},null);
++            ctx.getContentResolver().notifyChange(uri,null);
++        } finally {
++            if (tmp.exists() && !tmp.delete()) Log.w(TAG,"ARC temporary file left");
++        }
++    }
++
++    private void arcJobFinished() {
++        arcJobs.decrementAndGet();
++        main_activity.runOnUiThread(() -> {
++            if (main_activity.isDestroyed()) return;
++            main_activity.imageQueueChanged();
++            if (arcJobs.get()==0) main_activity.savingImage(false);
++        });
++    }
++
++    private void finishPhoto(Uri uri, Request request, byte[] original, byte[] snapshot) {
++        final android.content.Context ctx=main_activity.getApplicationContext();
++        boolean queued=false;
++        try {
++            if (uri==null || snapshot==null) return;
++            final File file=publishedFile(ctx,uri);
++            LumiaWindowsArc.mark("background_start");
++            arcSaver.execute(() -> {
++                try {
++                    replacePhoto(ctx,uri,request,original,file,snapshot);
++                } catch (Exception | OutOfMemoryError e) {
++                    Log.w(TAG,"ARC background failed",e);
++                } finally {
++                    LumiaWindowsArc.discard(original);
++                    arcJobFinished();
++                }
++            });
++            queued=true;
++        } catch (Exception | OutOfMemoryError e) {
++            Log.w(TAG,"ARC background unavailable",e);
++        } finally {
++            if (!queued) {
++                LumiaWindowsArc.discard(original);
++                arcJobFinished();
++            }
++        }
++    }
++
+     private boolean saveSingleImageNow(final Request request, byte [] data, Bitmap bitmap, String filename_suffix, boolean update_thumbnail, boolean share_image, boolean ignore_raw_only, boolean ignore_exif_orientation) {
+         if( MyDebug.LOG )
+             Log.d(TAG, "saveSingleImageNow");
+@@ -1910,7 +2016,22 @@
+         byte [] lumia_nar = LumiaRichNar.take(data); // Rich Capture archive of this photo (HDR path), saved after the photo
+         // Lumia: original Windows ARC image of the same capture (background, falls back to this JPEG)
+         Long lumia_living = LumiaLivingImage.take(data);
+-        data = LumiaWindowsArc.process(main_activity, data);
++        final boolean background = LumiaWindowsArc.backgroundEnabled() && LumiaWindowsArc.tagged(data)
++                && !LumiaWindowsArc.richCaptureActive && !LumiaWindowsArc.fnfActive
++                && !LumiaLivingImage.wanted
++                && lumia_nar==null && lumia_living==null && bitmap==null && !request.image_capture_intent
++                && request.process_type==Request.ProcessType.NORMAL && request.jpeg_images.size()==1
++                && request.image_format==Request.ImageFormat.STD && !request.do_auto_stabilise && !request.mirror
++                && request.remove_device_exif==Request.RemoveDeviceExif.OFF
++                && !"preference_stamp_yes".equals(request.preference_stamp) && request.preference_textstamp.isEmpty()
++                && MainActivity.useScopedStorage() && !main_activity.getStorageUtils().isUsingSAF()
++                && main_activity.getApplicationInterface().getRawPref()==net.sourceforge.opencamera.preview.ApplicationInterface.RawPref.RAWPREF_JPEG_ONLY
++                && claimSlot(LumiaWindowsArc.backgroundLimit());
++        final byte[] pendingArc = background ? data : null;
++        Uri published = null;
++        byte[] pendingDigest=null;
++        try {
++        data = background ? data.clone() : LumiaWindowsArc.process(main_activity, data);
+         // Lumia: EXIF ISO rounded to the standard 1/3-stop value like Windows (in place, before the Living Image package)
+         data = LumiaExifIso.apply(data);
+         // Lumia Living Image: the second before the shutter, packaged like the Windows Lumia Camera
+@@ -2200,6 +2321,14 @@
+                     if( use_media_store ) {
+                         if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ) {
+                             contentValues.clear();
++                            if (background) {
++                                // Snapshot the exact, EXIF-complete native bytes before other apps can edit them.
++                                try {
++                                    pendingDigest=digest(main_activity.getContentResolver().openInputStream(saveUri));
++                                } catch (Exception | OutOfMemoryError e) {
++                                    Log.w(TAG,"ARC unavailable, publishing native image",e);
++                                }
++                            }
+                             contentValues.put(MediaStore.Images.Media.IS_PENDING, 0);
+                             main_activity.getContentResolver().update(saveUri, contentValues, null, null);
+                         }
+@@ -2241,6 +2370,10 @@
+             main_activity.getPreview().showToast(null, R.string.failed_to_save_photo);
+         }
+ 
++        if (success && (picFile!=null || saveUri!=null)) {
++            LumiaWindowsArc.mark("file_ready");
++            if (background && use_media_store) published=saveUri;
++        }
+         if (success && (picFile != null || saveUri != null)
+                 && applicationInterface.fastStillTiming() && !request.image_capture_intent) {
+             Log.i(TAG, "RE16_STILL_FILE_READY capturedMs=" + request.current_date.getTime());
+@@ -2310,6 +2443,7 @@
+                 main_activity.runOnUiThread(new Runnable() {
+                     public void run() {
+                         applicationInterface.updateThumbnail(thumbnail_f, false);
++                        if (background) LumiaWindowsArc.mark("thumbnail_native");
+                     }
+                 });
+                 if( MyDebug.LOG ) {
+@@ -2324,12 +2458,15 @@
+ 
+         System.gc();
+ 
+-        main_activity.savingImage(false);
++        if (!background) main_activity.savingImage(false);
+ 
+         if( MyDebug.LOG ) {
+             Log.d(TAG, "Save single image performance: total time: " + (System.currentTimeMillis() - time_s));
+         }
+         return success;
++        } finally {
++            if (background) finishPhoto(published,request,pendingArc,pendingDigest);
++        }
+     }
+ 
+     private void savePanoramaBitmap(Bitmap bitmap, Bitmap.CompressFormat compress_format, int quality, int n_pics, OutputStream outputStream) throws IOException {
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -49,6 +49,33 @@
+     public static final String PREF_ZSL = "lumia_zsl_app";
+     private static final Object lock = new Object();
+     private static long serial;
++    // v6 height, populated off the UI thread by the signed client's existing query.
++    private static volatile int timingFlags;
++    static boolean backgroundEnabled() { return (timingFlags & 8)!=0; }
++    public static boolean fastShot() { return (timingFlags & 2)!=0; }
++    public static boolean timing() { return (timingFlags & 1)!=0; }
++    public static void mark(String stage) {
++        if (timing()) Log.i(TAG, "RE16_SHOT_TIME stage="+stage+" us="+System.nanoTime()/1000);
++    }
++    static boolean tagged(byte[] data) { return jpegs.containsKey(data); }
++    static void discard(byte[] data) {
++        synchronized(lock) {
++            Long id=jpegs.remove(data);
++            if (id!=null) { close(packets.remove(id)); close(noFlash.remove(id)); }
++        }
++    }
++    static int backgroundLimit() {
++        if (!backgroundEnabled()) return 0;
++        int bits=queryWindowsFeatures();
++        return (bits >>> 12) & 3;
++    }
++    private static FileDescriptor rawFile(String name) throws Exception {
++        if ((timingFlags & 4)!=0) {
++            try { return Os.memfd_create(name, 3); } // CLOEXEC | ALLOW_SEALING
++            catch (android.system.ErrnoException ignored) {}
++        }
++        return Os.memfd_create(name, 1);
++    }
+     private static int sequence;
+     private static final Map<byte[], Long> jpegs = Collections.synchronizedMap(new IdentityHashMap<>());
+     private static final Map<Long, Packet> packets = new HashMap<>();
+@@ -199,7 +226,7 @@
+                 ispGainQ8 = llfIspGainQ8(targetIso, iso);
+             }
+             int rowBytes = w * 2, plane_bytes = rowBytes * h;
+-            p.fd = Os.memfd_create("lumia-arc-raw", 1 /* MFD_CLOEXEC */);
++            p.fd = rawFile("lumia-arc-raw");
+             p.bytes = 56 + plane_bytes;
+             Os.ftruncate(p.fd, p.bytes);
+             ByteBuffer hd = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN);
+@@ -345,6 +372,7 @@
+     public static void queryWindowsFeaturesAsync(java.util.function.IntConsumer result) {
+         strictModeExecutor.execute(() -> {
+             int features = queryWindowsFeatures();
++            timingFlags = (features >>> 8) & 15;
+             useSingleLsc = (features & 8) != 0;
+             strictRawMatch = (features & (16 | 128)) != 0;
+             hwJpegAvailable = (features & 32) != 0;
+@@ -355,6 +383,7 @@
+     public static void queryFrontStrictMatchAsync() {
+         strictModeExecutor.execute(() -> {
+             int features = queryWindowsFeatures();
++            timingFlags = (features >>> 8) & 15;
+             if ((features & 128) != 0) strictRawMatch = true;
+         });
+     }
+@@ -384,7 +413,8 @@
+             if (r.getInt(0) != 0x43524154 || r.getInt(4) != 6 || r.getInt(8) != seq
+                     || r.getInt(12) != 0) return 0;
+             // Width was reserved in v6. Legacy daemons return zero there.
+-            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & ARC_V6_WIDTH_MASK) << 1);
++            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & ARC_V6_WIDTH_MASK) << 1)
++                    | ((r.getInt(24) & 127) << 8);
+         } catch (Exception e) {
+             return 0;
+         }
+@@ -927,7 +957,7 @@
+         ByteBuffer h = ByteBuffer.wrap(hd).order(ByteOrder.LITTLE_ENDIAN);
+         h.putInt(12, rows).putInt(36, rowBytes * rows);
+         Packet c = new Packet();
+-        c.fd = Os.memfd_create("lumia-arc-raw169", 1);
++        c.fd = rawFile("lumia-arc-raw169");
+         c.bytes = 56 + rowBytes * rows;
+         Os.ftruncate(c.fd, c.bytes);
+         writeFully(c.fd, hd, 0);
+@@ -1097,7 +1127,11 @@
+ 
+     /** Called by the background saver for each JPEG; returns the Windows-processed
+      *  JPEG or the original. Never runs on the UI thread. */
++    private static final Object renderLock = new Object();
+     public static byte[] process(Context context, byte[] jpeg) {
++        synchronized (renderLock) { return renderOne(context,jpeg); }
++    }
++    private static byte[] renderOne(Context context, byte[] jpeg) {
+         Long s = jpegs.remove(jpeg);
+         if (s == null) return jpeg;
+         if (Looper.myLooper() == Looper.getMainLooper()) { Log.w(TAG, "ARC_SKIPPED ui thread"); return jpeg; }
+@@ -1170,6 +1204,7 @@
+             if (p.zslFrame != 0)
+                 Log.i(TAG, "RE16_ZSL_APP frame=" + p.zslFrame + " delta_ns=" + p.zslDeltaNs
+                         + " capture=" + s + " reason=applied");
++            mark("jpeg_arc");
+             Log.i(TAG, "ARC_APPLIED capture=" + s + " camera=" + p.camera + " zoom=" + p.zoom + (windowIn ? " input=5344x3008" : "") + (arcZoom ? " arc_scaler=" + ow + "x" + oh : "") + " window=" + win.toShortString()
+                     + " bytes=" + result.length + " ms=" + (System.currentTimeMillis() - start));
+             return result;
+--- a/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java
++++ b/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java
+@@ -1459,6 +1459,8 @@
+         // even if the queue isn't full, we may apply additional limits
+         int n_images_to_save = imageSaver.getNImagesToSave();
+         PhotoMode photo_mode = getPhotoMode();
++        if (photo_mode==PhotoMode.Standard && !main_activity.getPreview().isVideo()
++                && ImageSaver.arcQueueFull(n_images_to_save)) return false;
+         if( photo_mode == PhotoMode.FastBurst || photo_mode == PhotoMode.Panorama ) {
+             // only allow one fast burst at a time, so require queue to be empty
+             if( n_images_to_save > 0 ) {
+@@ -3832,7 +3834,9 @@
+ 
+         List<byte []> images = new ArrayList<>();
+         images.add(data);
+-        if( lumiaArcWantsRaw() && n_capture_images == 1 && getPhotoMode() == PhotoMode.Standard )
++        CameraController current = main_activity.getPreview().getCameraController();
++        if( lumiaArcWantsRaw() && n_capture_images == 1 && getPhotoMode() == PhotoMode.Standard
++                && !(current instanceof CameraController2 && ((CameraController2)current).singleHalJpeg()) )
+             LumiaWindowsArc.tagJpeg(data);
+         if( LumiaLivingImage.wanted && n_capture_images == 1 )
+             LumiaLivingImage.tagJpeg(data);
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+@@ -257,6 +257,10 @@
+ 
+     private boolean want_jpeg_r;
+     private boolean want_raw;
++    private volatile boolean onceAdvertised, onceSession;
++    private boolean jpegOnlyStandard;
++    public void setJpegOnlyStandard(boolean standard) { jpegOnlyStandard=standard; }
++    public boolean singleHalJpeg() { return onceSession; }
+     private static final int LUMIA_SESSION_DEFAULT = 0;
+     private static final int LUMIA_SESSION_VIEWFINDER = 1;
+     private static final int LUMIA_SESSION_STILL = 2;
+@@ -945,6 +949,28 @@
+         }
+     }
+ 
++    // A single, recent result, never AF and AE from different frames.
++    private volatile long fastFocusedNs;
++    static boolean stableForStill(Integer af, Integer ae, Integer mode, Integer flash, Integer aeMode) {
++        return af != null && ae != null && mode != null && flash != null && aeMode != null
++                && mode == CaptureResult.CONTROL_AF_MODE_CONTINUOUS_PICTURE
++                && flash == CaptureResult.FLASH_MODE_OFF && aeMode == CaptureResult.CONTROL_AE_MODE_ON
++                && (af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
++                && (ae == CaptureResult.CONTROL_AE_STATE_CONVERGED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED);
++    }
++
++    public boolean skipStableAf() {
++        long age = System.nanoTime()-fastFocusedNs;
++        return age >= 0 && age <= 250000000L && fastFocusedNs != 0
++                && "talkman".equals(Build.DEVICE) && "0".equals(cameraIdS)
++                && !previewIsVideoMode && sessionType == SessionType.SESSIONTYPE_NORMAL
++                && state == STATE_NORMAL && !camera_settings.has_iso && !fake_precapture_torch_performed
++                && burst_type == BurstType.BURSTTYPE_NONE && !lumia_auto_hdr_capture
++                && "flash_off".equals(camera_settings.flash_value)
++                && (LumiaWindowsArc.fastShot() || android.preference.PreferenceManager
++                    .getDefaultSharedPreferences(context).getBoolean("lumia_fastshot", false));
++    }
++
+     // W10. Keep the framework's still RAW/JPEG pair intact for fallback.
+     private CaptureRequest.Key<Long> zslTrigger;
+     private CaptureResult.Key<int[]> zslState;
+@@ -1041,7 +1067,7 @@
+             } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
+                 zslPending = null;
+                 zslHistory.clear();
+-                zslNext = Long.MAX_VALUE;
++                zslNext = System.nanoTime() + 500_000_000L; // NIE 1:1 z Windows, retry backoff
+                 Log.w(TAG, "RE16_ZSL_APP frame=0 delta_ns=0 reason=sample-request", e);
+             }
+         }
+@@ -1049,6 +1075,7 @@
+ 
+     private class ZslSample extends CameraCaptureSession.CaptureCallback implements Runnable {
+         long timestamp;
++        boolean lost;
+         Image image;
+         CaptureResult result;
+ 
+@@ -1057,7 +1084,7 @@
+                 if (zslPending == this) {
+                     timestamp = ns;
+                     if (image != null && (zslTime != 0 || picture_cb != null)) run();
+-                } else if (s == captureSession && zslNext == Long.MAX_VALUE) {
++                } else if (s == captureSession && lost) {
+                     zslDiscardNs = ns;
+                 }
+             }
+@@ -1098,8 +1125,9 @@
+                 if (image != null) image.close();
+                 else {
+                     // A timed-out RAW must never enter the still/FnF queue.
+-                    zslDiscardNs = timestamp;
+-                    zslNext = Long.MAX_VALUE;
++                    lost = true;
++                    if (timestamp != 0) zslDiscardNs = timestamp;
++                    zslNext = System.nanoTime() + 500_000_000L; // NIE 1:1 z Windows, retry backoff
+                     Log.w(TAG, "RE16_ZSL_APP frame=0 delta_ns=0 reason=sample-lost");
+                 }
+                 image = null;
+@@ -1139,7 +1167,7 @@
+                 synchronized (background_camera_lock) {
+                     if (zslTime == trigger) resetZsl();
+                 }
+-            }, 10000);
++            }, 10000); // NIE 1:1 z Windows, limit rezerwacji ZSL
+         }
+     }
+ 
+@@ -1185,6 +1213,14 @@
+                  * we'll end up calling processImage() both in onImageAvailable() and here.
+                  */
+                 this.capture_results.add(capture_result);
++                // NIE 1:1 z Windows. Expire this specific still on the UI thread.
++                if (zslStandard) new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
++                    synchronized (background_camera_lock) {
++                        if (!capture_results.remove(capture_result)) return;
++                        Log.w(TAG, "RE16_ZSL_APP reason=orphan-result");
++                    }
++                    processImage();
++                }, 1500);
+                 if( !images.isEmpty() ) {
+                     if( MyDebug.LOG )
+                         Log.d(TAG, "can now process the image");
+@@ -1242,6 +1278,8 @@
+                 if (zslStandard) {
+                     Long expected = capture_results.element().get(CaptureResult.SENSOR_TIMESTAMP);
+                     while (!images.isEmpty() && !ZslHistory.sameRaw(images.element().getTimestamp(), expected)) {
++                        // A newer still may already be buffered behind an orphan.
++                        if (expected != null && images.element().getTimestamp() > expected) return;
+                         images.remove().close();
+                         Log.w(TAG, "RE16_ZSL_APP reason=unmatched-raw");
+                     }
+@@ -1523,7 +1561,7 @@
+         synchronized( lumia_fnf_lock ) {
+             if( !lumia_fnf_pending || lumia_fnf_image != null
+                     || (lumia_fnf_ts != -1 && image.getTimestamp() != lumia_fnf_ts)
+-                    || ((!lumia_order_fnf || (zslStandard && zslNext == Long.MAX_VALUE)) && lumia_fnf_ts == -1) )
++                    || (!lumia_order_fnf && lumia_fnf_ts == -1) )
+                 return false;
+             lumia_fnf_image = image;
+         }
+@@ -1819,6 +1857,7 @@
+                 Log.d(TAG, "about to open camera: " + cameraIdS);
+             if ("talkman".equals(Build.DEVICE) && "0".equals(cameraIdS)) {
+                 LumiaWindowsArc.queryWindowsFeaturesAsync(features -> {
++                    onceAdvertised = (features & (1<<14))!=0;
+                     windowsFlashSchedule = (features & 1) != 0;
+                     windowsFastStill = (features & 2) != 0;
+                     windowsFastVideo = (features & 4) != 0;
+@@ -4653,7 +4692,17 @@
+         // If ever we want to change this on future, we should ensure that all image available listeners (JPEG+RAW) are
+         // using the same handler/thread.
+         imageReader.setOnImageAvailableListener(onImageAvailableListener = new OnImageAvailableListener(), null);
+-        if( want_raw && raw_size != null && !previewIsVideoMode  ) {
++        // Latch for the life of this ImageReader. Never drop an explicit DNG.
++        onceSession = onceAdvertised && jpegOnlyStandard && want_raw && raw_size!=null && !previewIsVideoMode
++                && "0".equals(cameraIdS) && !zslStandard && !want_jpeg_r
++                && sessionType==SessionType.SESSIONTYPE_NORMAL && burst_type==BurstType.BURSTTYPE_NONE
++                && !LumiaWindowsArc.richCaptureActive && !LumiaWindowsArc.fnfActive
++                && !LumiaWindowsArc.hdrSelector() && !LumiaWindowsArc.lowLightFusion()
++                && picture_width==4992 && picture_height==3744 && getJpegQuality()==95
++                && "flash_off".equals(camera_settings.flash_value) && !camera_settings.has_iso
++                && current_zoom_value==zoom_value_1x;
++        if (onceSession) Log.i(TAG,"RE16_JPEG_ONCE session=hal");
++        if( want_raw && raw_size != null && !previewIsVideoMode && !onceSession ) {
+             // unlike the JPEG imageReader, we can't read the data and close the image straight away, so we need to allow a larger
+             // value for maxImages
+             imageReaderRaw = ImageReader.newInstance(raw_size.getWidth(), raw_size.getHeight(), ImageFormat.RAW_SENSOR, max_raw_images);
+@@ -7241,6 +7290,7 @@
+                                 @Override
+                                 public void call() throws CameraAccessException {
+                                     net.sourceforge.opencamera.LumiaLivingImage.markShutter();
++                                    LumiaWindowsArc.mark("request");
+                                     captureSession.capture(capture, previewCaptureCallback, handler);
+                                 }
+                             };
+@@ -7258,6 +7308,7 @@
+                                 }
+                             }
+                             net.sourceforge.opencamera.LumiaLivingImage.markShutter();
++                            LumiaWindowsArc.mark("request");
+                             captureSession.capture(capture, previewCaptureCallback, handler);
+                             if( lumia_fnf_request != null ) {
+                                 captureSession.capture(lumia_fnf_request, lumiaFnfCallback, handler);
+@@ -8554,6 +8605,8 @@
+         }
+ 
+         // important to call functions outside of locks, so that they can in turn call callbacks without a lock
++        LumiaWindowsArc.mark(call_takePictureAfterPrecapture ? "ae_decision_skip" :
++                call_runFakePrecapture ? "ae_decision_fake" : "ae_decision_run");
+         if( call_takePictureAfterPrecapture ) {
+             takePictureAfterPrecapture();
+         }
+@@ -9473,6 +9526,11 @@
+                 debug_time = System.currentTimeMillis();
+             }*/
+             last_process_frame_number = result.getFrameNumber();
++            fastFocusedNs = stableForStill(result.get(CaptureResult.CONTROL_AF_STATE),
++                    result.get(CaptureResult.CONTROL_AE_STATE), result.get(CaptureResult.CONTROL_AF_MODE),
++                    request.get(CaptureRequest.FLASH_MODE), request.get(CaptureRequest.CONTROL_AE_MODE))
++                    && Integer.valueOf(CaptureRequest.CONTROL_CAPTURE_INTENT_PREVIEW).equals(
++                        request.get(CaptureRequest.CONTROL_CAPTURE_INTENT)) ? System.nanoTime() : 0;
+ 
+             updateCachedAECaptureStatus(result);
+ 
+--- a/app/src/main/java/net/sourceforge/opencamera/lumiaui/WinSettingsActivity.java
++++ b/app/src/main/java/net/sourceforge/opencamera/lumiaui/WinSettingsActivity.java
+@@ -194,6 +194,9 @@
+                 first = false;
+             }
+         }
++        panel.toggle("Szybkie zdjęcie", "Pomiń ponowne ostrzenie przy stabilnym AF i AE bez lampy",
++                WinSettingsView.CONTROL_GAP, prefs.getBoolean("lumia_fastshot", false),
++                on(), off(), (button, enabled) -> prefs.edit().putBoolean("lumia_fastshot", enabled).apply());
+         String zsl = net.sourceforge.opencamera.LumiaWindowsArc.PREF_ZSL;
+         panel.toggle("ZSL (Windows ARC)", "Standard · JPEG · 1× · bez lampy",
+                 WinSettingsView.CONTROL_GAP, prefs.getBoolean(zsl, false),
+--- a/app/src/main/java/net/sourceforge/opencamera/preview/Preview.java
++++ b/app/src/main/java/net/sourceforge/opencamera/preview/Preview.java
+@@ -415,6 +415,19 @@
+      * autofocus_in_continuous_mode is set to true when this happens; the runnable reset_continuous_focus_runnable
+      * switches back to continuous mode.
+      */
++    private int shotGeneration;
++
++    private void checkShotReady(int generation, int remaining) {
++        if (!LumiaWindowsArc.timing() || generation != shotGeneration || app_is_paused
++                || camera_controller == null || phase != PHASE_NORMAL) return;
++        if (preview_started_state == PREVIEW_STARTED && applicationInterface.canTakeNewPhoto()) {
++            LumiaWindowsArc.mark("shutter_ready");
++        } else if (remaining > 0) {
++            if (remaining == 750) LumiaWindowsArc.mark("shutter_busy");
++            reset_continuous_focus_handler.postDelayed(() -> checkShotReady(generation, remaining-1), 40);
++        } else LumiaWindowsArc.mark("shutter_timeout");
++    }
++
+     private final Handler reset_continuous_focus_handler = new Handler();
+     private Runnable reset_continuous_focus_runnable;
+     private boolean autofocus_in_continuous_mode;
+@@ -2258,11 +2271,13 @@
+ 
+         if (camera_controller instanceof CameraController2) {
+             CameraController2 controller = (CameraController2)camera_controller;
+-            controller.configureZsl(controller.zslOptIn() && !is_video && !is_extension && supports_raw
++            boolean jpegOnlyStandard = !is_video && !is_extension && supports_raw
+                     && applicationInterface instanceof net.sourceforge.opencamera.MyApplicationInterface
+                     && ((net.sourceforge.opencamera.MyApplicationInterface)applicationInterface).getPhotoMode()
+                         == net.sourceforge.opencamera.MyApplicationInterface.PhotoMode.Standard
+-                    && applicationInterface.getRawPref() == ApplicationInterface.RawPref.RAWPREF_JPEG_ONLY);
++                    && applicationInterface.getRawPref() == ApplicationInterface.RawPref.RAWPREF_JPEG_ONLY;
++            controller.setJpegOnlyStandard(jpegOnlyStandard);
++            controller.configureZsl(controller.zslOptIn() && jpegOnlyStandard);
+         }
+         if( this.supports_raw && (applicationInterface.getRawPref() != ApplicationInterface.RawPref.RAWPREF_JPEG_ONLY ||
+                 (applicationInterface instanceof net.sourceforge.opencamera.MyApplicationInterface &&
+@@ -5650,6 +5665,8 @@
+      */
+     public void takePicturePressed(boolean photo_snapshot, boolean continuous_fast_burst) {
+         final long pressNs = System.nanoTime();
++        ++shotGeneration;
++        LumiaWindowsArc.mark("press");
+         if( MyDebug.LOG )
+             Log.d(TAG, "takePicturePressed");
+         if( camera_controller == null ) {
+@@ -6601,7 +6618,17 @@
+         if( MyDebug.LOG )
+             Log.d(TAG, "current_ui_focus_value is " + current_ui_focus_value);
+ 
+-        if( autofocus_in_continuous_mode ) {
++        boolean fast = !is_video && !continuous_fast_burst && !autofocus_in_continuous_mode
++                && focus_success != FOCUS_WAITING && camera_controller instanceof CameraController2
++                && camera_controller.focusIsContinuous() && ((CameraController2)camera_controller).skipStableAf()
++                && applicationInterface instanceof net.sourceforge.opencamera.MyApplicationInterface
++                && ((net.sourceforge.opencamera.MyApplicationInterface)applicationInterface).getPhotoMode()
++                    == net.sourceforge.opencamera.MyApplicationInterface.PhotoMode.Standard;
++        LumiaWindowsArc.mark(fast ? "af_decision_skip" : "af_decision_normal");
++        if (fast) {
++            takePhotoWhenFocused(false);
++        }
++        else if( autofocus_in_continuous_mode ) {
+             if( MyDebug.LOG )
+                 Log.d(TAG, "continuous mode where user touched to focus");
+ 
+@@ -6878,6 +6905,9 @@
+                     setupBurstMode();
+                 }
+ 
++                if (LumiaWindowsArc.timing() && phase == PHASE_NORMAL && !is_video
++                        && !applicationInterface.getPausePreviewPref())
++                    checkShotReady(shotGeneration,750);
+                 if (current_date != null && camera_controller instanceof CameraController2
+                         && ((CameraController2) camera_controller).windowsFastStill()
+                         && !is_video && phase == PHASE_NORMAL) {
+@@ -6904,6 +6934,7 @@
+             }
+ 
+             public void onPictureTaken(byte[] data) {
++                LumiaWindowsArc.mark("jpeg_native");
+                 if( MyDebug.LOG )
+                     Log.d(TAG, "onPictureTaken");
+                 initDate();
+@@ -6918,6 +6949,7 @@
+             }
+ 
+             public void onRawPictureTaken(RawImage raw_image) {
++                LumiaWindowsArc.mark("raw_app");
+                 if( MyDebug.LOG )
+                     Log.d(TAG, "onRawPictureTaken");
+                 initDate();

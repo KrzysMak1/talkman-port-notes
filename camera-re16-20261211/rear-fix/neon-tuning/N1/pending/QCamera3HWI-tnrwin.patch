@@ -1,0 +1,19 @@
+--- a/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -1414,6 +1414,16 @@
+                 }
+                 mStreamConfigInfo.postprocess_mask[i] = CAM_QCOM_FEATURE_PP_SUPERSET_HAL3;
+                 mStreamConfigInfo.postprocess_mask[i] |= feature_mask;
++                {
++                    char tnr_val[PROPERTY_VALUE_MAX] = {0};
++                    if (property_get("persist.vendor.camera.talkman.re16.tnrwin",
++                            tnr_val, "0") == 1 && tnr_val[0] == '1') {
++                        mStreamConfigInfo.postprocess_mask[i] |= CAM_QCOM_FEATURE_CPP_TNR;
++                        ALOGI("RE16_TNRWIN_HAL3 cam=%u stream=%u type=%d mask=0x%x",
++                                mCameraId, i, mStreamConfigInfo.type[i],
++                                mStreamConfigInfo.postprocess_mask[i]);
++                    }
++                }
+             }
+             break;
+             case HAL_PIXEL_FORMAT_YCbCr_420_888:

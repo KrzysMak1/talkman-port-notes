@@ -1,0 +1,5 @@
+hal="$cam/QCamera2/HAL3"
+sed -n '/^void QCamera3RegularChannel::applyPreviewClarity(/,/^}/p' "$hal/QCamera3Channel.cpp" >"$tmp/apply.inc"
+sed -n '/^    if (resultFrameNumber >= 0 .*mStreamType == CAM_STREAM_TYPE_PREVIEW/,/applyPreviewClarity(stream, frameIndex, resultFrameNumber);/p' "$hal/QCamera3Channel.cpp" >"$tmp/route.inc"
+g++ -std=c++17 -Wall -Wextra -Werror -O2 -I"$hal" -I"$tmp" "$s/tests/hal.cpp" -ldl -o "$tmp/hal"
+"$tmp/hal"

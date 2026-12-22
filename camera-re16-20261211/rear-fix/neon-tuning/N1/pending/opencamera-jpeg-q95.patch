@@ -1,0 +1,42 @@
+--- a/app/src/main/res/xml/preferences_sub_photo.xml
++++ b/app/src/main/res/xml/preferences_sub_photo.xml
+@@ -33,7 +33,7 @@
+         android:key="preference_quality"
+         android:title="@string/preference_quality"
+         android:summary="@string/preference_quality_summary"
+-        android:defaultValue="90"
++        android:defaultValue="95"
+         />
+ 
+     <ListPreference
+--- a/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java
++++ b/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java
+@@ -656,7 +656,7 @@
+     private int getSaveImageQualityPref() {
+         if( MyDebug.LOG )
+             Log.d(TAG, "getSaveImageQualityPref");
+-        String image_quality_s = sharedPreferences.getString(PreferenceKeys.QualityPreferenceKey, "90");
++        String image_quality_s = sharedPreferences.getString(PreferenceKeys.QualityPreferenceKey, "95");
+         int image_quality;
+         try {
+             image_quality = Integer.parseInt(image_quality_s);
+@@ -664,7 +664,7 @@
+         catch(NumberFormatException exception) {
+             if( MyDebug.LOG )
+                 Log.e(TAG, "image_quality_s invalid format: " + image_quality_s);
+-            image_quality = 90;
++            image_quality = 95;
+         }
+         if( isRawOnly() ) {
+             // if raw only mode, we can set a lower quality for the JPEG, as it isn't going to be saved - only used for
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/Camera2Settings.java
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/Camera2Settings.java
+@@ -30,7 +30,7 @@
+     // keys that we need to store, to pass to the stillBuilder, but doesn't need to be passed to previewBuilder (should set sensible defaults)
+     int rotation;
+     Location location;
+-    byte jpeg_quality = 90;
++    byte jpeg_quality = 95;
+ 
+     // keys that we have passed to the previewBuilder, that we need to store to also pass to the stillBuilder (should set sensible defaults, or use a has_ boolean if we don't want to set a default)
+     int scene_mode = CameraMetadata.CONTROL_SCENE_MODE_DISABLED;

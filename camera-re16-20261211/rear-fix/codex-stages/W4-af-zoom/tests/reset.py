@@ -1,0 +1,30 @@
+from windows import *
+with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+    af_oracle.P=Path(tmp)
+    p=Probe().prepare_af().prepare_frame()
+p.monitor()
+v=struct.pack('<5f',.375,.375,.25,.25,4)
+p.u.mem_write(p.settings+0x338,v)
+print(p.frame(1,active=0)['window'])
+print(p.frame(2)['window'])
+p.call(0x48b41c,p.af)
+p.u.mem_write(p.af,bytes(0xdc))
+assert p.call(0x48b200,p.af,p.converted+0x1f8,p.lens)==p.af
+assert not p.call(0x48b310,p.af)
+p.call(0x48c71c,p.settings)
+p.u.mem_write(p.statistics+0x2e4,bytes(1))
+p.u.mem_write(p.statistics+0x314,bytes(5))
+def grid():
+    return struct.unpack('<4f2I',p.u.mem_read(p.af+0x9c,24))
+print('reset',grid())
+assert grid()[4:]==(1,1)
+p.u.mem_write(p.settings+0x338,v)
+p.w32(p.settings+0xbc,1)
+p.frame(2,active=0)
+print('primed',grid())
+assert grid()[4:]==(14,14)
+p.u.mem_write(p.statistics+0x2e4,b'\1')
+p.u.mem_write(p.statistics+0x314,b'\1\0\1\1\1')
+next_frame=p.frame(3)
+print(next_frame)
+assert next_frame['input_regions']==196 and p.u.mem_read(p.r32(p.af+8)+0x14,1)==b'\1'
