@@ -1,0 +1,21 @@
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -333,6 +333,9 @@
+     }
+ 
+     // The vendor property is readable by the camera service, not by an app UID.
++    // ARC reply v6 width bits 0..6. Java reserves bit 0 for output_bytes.
++    private static final int ARC_V6_WIDTH_MASK = (1 << 7) - 1;
++
+     private static int queryWindowsFeatures() {
+         try (LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_SEQPACKET)) {
+             socket.connect(new LocalSocketAddress("talkman_arc", LocalSocketAddress.Namespace.ABSTRACT));
+@@ -348,7 +351,7 @@
+             if (r.getInt(0) != 0x43524154 || r.getInt(4) != 6 || r.getInt(8) != seq
+                     || r.getInt(12) != 0) return 0;
+             // Width was reserved in v6. Legacy daemons return zero there.
+-            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & 127) << 1);
++            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & ARC_V6_WIDTH_MASK) << 1);
+         } catch (Exception e) {
+             return 0;
+         }

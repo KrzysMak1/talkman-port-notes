@@ -95,7 +95,7 @@ Placeholders `$WORK`, `$PROJECT`, `$HOME`, `<SERIAL>`, `<SHA>` replace private v
 | `camera-re13-20261207/` | HDR render rebase and four known camera fixes |
 | `camera-re14-20261210/` | Native IMX230 sensor windows (Windows DCC modes) for stills and viewfinder |
 | `camera-re15-20261210/` | PDAF in the native 2496x1872 viewfinder: RAW8 transport fixed, phase format checked against Windows |
-| `camera-re16-20261211/` | Rear and front camera towards 1:1 with Windows: AEC/AWB/AF/LSC replays, ARC stills, Hill flash, DNG, HW JPEG, stages F1-F3 (`KOLEJKA-1do1.md`) |
+| `camera-re16-20261211/` | Rear and front camera towards 1:1 with Windows: AEC/AWB/AF/LSC replays, ARC stills, Hill flash, DNG, HW JPEG, stages F1-F9, N1-N6, W1-W12 and L1 (`KOLEJKA-1do1.md`) |
 
 ### Flashing
 

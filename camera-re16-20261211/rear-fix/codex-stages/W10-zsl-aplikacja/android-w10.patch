@@ -1,0 +1,170 @@
+--- a/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -3743,6 +3743,13 @@
+ {
+     CameraMetadata camMetadata;
+     const auto &capability = *gCamCapability[mCameraId];
++    // W10: no change to the framework shutter timestamp or to the current JPEG.
++    // The client keeps its own preview RAW and needs the matching metadata VFE ID.
++    if (!m_bIsVideo && talkmanZslAppEnabled(mCameraId)) {
++        const int32_t state[] = { static_cast<int32_t>(driverFrame), talkmanZslAppLag(),
++                                  talkmanFullFieldOfView(metadata) ? 1 : 0 };
++        camMetadata.update(QCAMERA3_LUMIA_ZSL_APP_STATE, state, 3);
++    }
+     const bool dngWin = hasRaw16 && talkmanDngWinEnabled(capability);
+     const bool front = capability.position == CAM_POSITION_FRONT;
+     // E5/LUKA 28: the Windows black/noise/neutral of this RAW16 frame, also handed to the ARC DNG
+@@ -6125,6 +6132,8 @@
+             sizeof(request_keys_basic)/sizeof(request_keys_basic[0]);
+     Vector<int32_t> available_request_keys;
+     available_request_keys.appendArray(request_keys_basic, request_keys_cnt);
++    if (talkmanZslAppEnabled(cameraId))
++        available_request_keys.add(QCAMERA3_LUMIA_ZSL_TRIGGER_TIME);
+     if (property_get_int32("persist.camera.talkman.windowsawb", 0) == 1) available_request_keys.add(QCAMERA3_LUMIA_KELVIN);
+     if (gCamCapability[cameraId]->supported_focus_modes_cnt > 1) {
+         available_request_keys.add(ANDROID_CONTROL_AF_REGIONS);
+@@ -6171,6 +6180,8 @@
+         available_result_keys.add(ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL);
+         available_result_keys.add(QCAMERA3_LUMIA_DNG_WIN);
+     }
++    if (talkmanZslAppEnabled(cameraId))
++        available_result_keys.add(QCAMERA3_LUMIA_ZSL_APP_STATE);
+     staticInfo.update(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS,
+             available_result_keys.array(), available_result_keys.size());
+ 
+--- a/device/msft/talkman/camera/QCamera2/HAL3/QCamera3VendorTags.cpp
++++ b/device/msft/talkman/camera/QCamera2/HAL3/QCamera3VendorTags.cpp
+@@ -98,7 +98,8 @@
+     { "kelvinRange", TYPE_INT32 },
+     { "windowsDngProfile", TYPE_BYTE },
+     { "dngWin", TYPE_BYTE },
+-    { "zslTriggerTime", TYPE_INT64 }
++    { "zslTriggerTime", TYPE_INT64 },
++    { "zslAppState", TYPE_INT32 }
+ };
+ 
+ vendor_tag_info_t *qcamera3_tag_info[QCAMERA3_SECTIONS_END -
+@@ -131,7 +132,8 @@
+     (uint32_t)QCAMERA3_LUMIA_KELVIN_RANGE,
+     (uint32_t)QCAMERA3_LUMIA_WINDOWS_DNG_PROFILE,
+     (uint32_t)QCAMERA3_LUMIA_DNG_WIN,
+-    (uint32_t)QCAMERA3_LUMIA_ZSL_TRIGGER_TIME
++    (uint32_t)QCAMERA3_LUMIA_ZSL_TRIGGER_TIME,
++    (uint32_t)QCAMERA3_LUMIA_ZSL_APP_STATE
+ };
+ 
+ const vendor_tag_ops_t* QCamera3VendorTags::Ops = NULL;
+--- a/device/msft/talkman/camera/QCamera2/HAL3/QCamera3VendorTags.h
++++ b/device/msft/talkman/camera/QCamera2/HAL3/QCamera3VendorTags.h
+@@ -128,6 +128,8 @@
+     // INT64[1] optional shutter press timestamp (CLOCK_MONOTONIC ns) for N5 ZSL
+     // frame selection (analogous to Windows KSPROPERTY_CAMERACONTROL_EXTENDED_PHOTOTRIGGERTIME).
+     QCAMERA3_LUMIA_ZSL_TRIGGER_TIME,
++    // Result INT32[3] = driver frame, lag ms (-1 when memory vetoes), full field.
++    QCAMERA3_LUMIA_ZSL_APP_STATE,
+     QCAMERA3_LUMIA_CAMERA_END
+ };
+ 
+--- a/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.cpp
++++ b/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.cpp
+@@ -301,6 +301,16 @@
+     if (camera == 0) return mode >= 1;
+     if (camera == 1) return mode >= 2;
+     return false;
++}
++
++bool talkmanZslAppEnabled(uint32_t camera) {
++    return talkmanZslEnabled(camera) && talkmanArcWin1to1Enabled() &&
++            property_get_int32("persist.vendor.camera.talkman.re16.zslapp", 0) == 1;
++}
++
++int32_t talkmanZslAppLag() {
++    if (!zslMemAvailableOk(nullptr, nullptr)) return -1;
++    return talkman_zsl_clamp_lag_ms(property_get_int32(TALKMAN_ZSL_LAG_PROP, 0));
+ }
+ 
+ bool talkmanArcHalLscEnabled(uint32_t camera) {
+--- a/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.h
++++ b/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.h
+@@ -22,6 +22,8 @@
+ bool talkmanArcWorkerEnabled();
+ bool talkmanArcWin1to1Enabled();
+ int talkmanZslProp();
++bool talkmanZslAppEnabled(uint32_t camera);
++int32_t talkmanZslAppLag();
+ bool talkmanZslEnabled(uint32_t camera);
+ void talkmanArcHeartbeat(uint32_t camera);
+ void talkmanArcNotifyLifecycle(uint32_t camera, bool open);
+--- a/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -752,7 +752,15 @@
+    const int lsc_request=n==(ssize_t)sizeof(q)&&q.version==7&&q.camera==0&&nfd==3&&use_analyzer()&&
+                    prop_on(ARC_LSC_PROP)&&!fstat(fds[2],&lsc_stat)&&
+                    lsc_stat.st_size==17*13*4*(off_t)sizeof(float);
+-   int valid=n==(ssize_t)sizeof(q)&&q.magic==TALKMAN_ARC_MAGIC&&camera<=1&&(zoom[0]||lsc_request||
++   /* W10 v10: same two FDs as v1. The sequence is the selected VFE ID.
++    * Only an exact N6 binding may render this historical RAW. */
++   char zsl_mode[PROP_VALUE_MAX]={0};
++   if(q.version==10)__system_property_get("persist.vendor.camera.talkman.re16.zsl",zsl_mode);
++   const int history=q.version==10&&n==(ssize_t)sizeof(q)&&from_apps&&nfd==2&&
++       q.camera<=1&&q.sequence&&use_analyzer()&&prop_on(ARC_WIN1TO1_PROP)&&
++       prop_on("persist.vendor.camera.talkman.re16.zslapp")&&
++       (!strcmp(zsl_mode,"2")||(!camera&&!strcmp(zsl_mode,"1")));
++   int valid=n==(ssize_t)sizeof(q)&&q.magic==TALKMAN_ARC_MAGIC&&camera<=1&&(history||zoom[0]||lsc_request||
+     ((q.version==TALKMAN_ARC_VERSION&&q.camera<=1&&nfd==2)||(q.version==2&&((mode==3&&count==3)||(mode==2&&count==2)||llf)&&nfd==count+1)));
+    /* v5 (R19): single still -> the Windows DNG file (variable size) in the output memfd; opt-in
+     * persist.camera.talkman.arc_dng=1. Reply width/height = RAW size, output_bytes = DNG size. */
+@@ -811,14 +819,21 @@
+     /* W2: when arcwin1to1=1 is combined with legacy arclsc=1, the APK sends v7
+      * (lsc_request) for rear single stills. Let arcwin1to1 win over v7 too; when
+      * arcwin1to1=0, lsc_request keeps its exact pre-W2 path. */
+-    const int win1to1=prop_on(ARC_WIN1TO1_PROP)&&(q.version==TALKMAN_ARC_VERSION||lsc_request)&&count==1&&!zoom[0]&&use_analyzer();
++    const int win1to1=prop_on(ARC_WIN1TO1_PROP)&&(q.version==TALKMAN_ARC_VERSION||lsc_request||history)&&count==1&&!zoom[0]&&use_analyzer();
+     const int live_gain=camera==0&&count==1&&(zoom[0]||use_analyzer())&&
+         (prop_on(ARC_GAIN_PROP)||(!zoom[0]&&prop_on(ARC_WIN_3A_PROP)&&!access(DIRECT_ANALYZER_EXE,X_OK)));
+     const int want_frame=(from_apps||win1to1)&&
+-        ((q.version==TALKMAN_ARC_VERSION&&(prop_on(ARC_FRAME_PROP)||win1to1))||(lsc_request&&win1to1))&&
++        ((q.version==TALKMAN_ARC_VERSION&&(prop_on(ARC_FRAME_PROP)||win1to1))||((lsc_request||history)&&win1to1))&&
+         count==1&&!zoom[0]&&use_analyzer()&&(win1to1||!access(DIRECT_ANALYZER_EXE,X_OK));
+     for(unsigned k=0;k<count&&!check;k++){check=check_packet(fds[k],camera,q.packet_bytes,&w2,&h2,llf,live_gain,want_frame,win1to1);if(!check&&k&&(w2!=w||h2!=h))check=7;w=w2;h=h2;}
+     if(lsc_request&&(w!=5344||h!=3744)&&!check)check=8;
++    if(history){
++     if(!check&&(!wmgr_active_f2_valid||wmgr_active_f2.frame!=q.sequence||
++                 wmgr_active_f2.flash_power||!talkman_arc_lsc_geometry(camera,w,h)))check=9;
++     LOG("RE16_ZSL_APP frame=%u raw_ns=%llu reason=%s",q.sequence,
++         wmgr_active_f2_valid?(unsigned long long)wmgr_active_f2.raw_ns:0ULL,
++         check?"metadata-mismatch":"bound");
++    }
+     uint64_t packet_us=trace?now_us()-request_start:0;
+     if(check)r.status=10+check;
+     else if(ftruncate(output,0))r.status=19;
+@@ -867,7 +882,9 @@
+       if(ftruncate(output,(off_t)w*h*3/2))r.status=19;
+       else {
+        int hal_grid=-1;
+-       if(win1to1&&talkman_arc_lsc_geometry(camera,w,h)){
++       /* Live LSC may already describe a later exposure. Use the selected RAW
++        * or the HAL grid indexed by that same timestamp. */
++       if(!history&&win1to1&&talkman_arc_lsc_geometry(camera,w,h)){
+         hal_grid=arc_live_windows_lsc_fd(camera);
+         if(hal_grid>=0)raw_lsc_active=1;
+        }
+@@ -888,6 +905,10 @@
+             (unsigned long long)raw_ns,hal_grid>=0?"matched":"missing",camera);
+        }
+        int used_lsc=(win1to1&&hal_grid>=0)?hal_grid:(lsc_request?fds[2]:hal_grid);
++       if(history&&used_lsc<0){
++        LOG("RE16_ZSL_APP frame=%u reason=no-lsc",q.sequence);
++        r.status=23;
++       }else{
+        const int warm=supervise?run_persistent_analyzer(camera,fds[0],output,w,h,
+                &r.elapsed_ms,used_lsc,q.sequence,deadline):-1;
+        if(!warm)r.status=0;
+@@ -899,6 +920,7 @@
+         r.status=22;
+        }else
+         r.status=run_analyzer(camera,fds[0],output,w,h,&r.elapsed_ms,used_lsc,deadline);
++       }
+        if(hal_grid>=0)close(hal_grid);
+       }
+      }else r.status=run_child(camera,fds[0],output,&r.elapsed_ms);

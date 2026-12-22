@@ -1,0 +1,59 @@
+diff -ruN a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml	2026-12-17 18:23:30.917124696 +0100
++++ b/app/src/main/AndroidManifest.xml	2026-12-19 14:47:20.931191893 +0100
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:versionCode="9662"
+-    android:versionName="1.56.2-lumia.46-re16-e8b"
++    android:versionCode="9663"
++    android:versionName="1.56.2-lumia.47-re16-n3"
+     android:installLocation="auto"
+     tools:ignore="GoogleAppIndexingWarning">
+     <!-- ignore GoogleAppIndexingWarning as we don't want to implement that -->
+diff -ruN a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/Camera2Settings.java b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/Camera2Settings.java
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/Camera2Settings.java	2026-11-13 14:59:26.642055913 +0100
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/Camera2Settings.java	2026-12-19 14:47:20.919630628 +0100
+@@ -30,7 +30,7 @@
+     // keys that we need to store, to pass to the stillBuilder, but doesn't need to be passed to previewBuilder (should set sensible defaults)
+     int rotation;
+     Location location;
+-    byte jpeg_quality = 90;
++    byte jpeg_quality = 95;
+ 
+     // keys that we have passed to the previewBuilder, that we need to store to also pass to the stillBuilder (should set sensible defaults, or use a has_ boolean if we don't want to set a default)
+     int scene_mode = CameraMetadata.CONTROL_SCENE_MODE_DISABLED;
+diff -ruN a/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java b/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java
+--- a/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java	2026-12-14 18:02:02.256343261 +0100
++++ b/app/src/main/java/net/sourceforge/opencamera/MyApplicationInterface.java	2026-12-19 14:47:20.918878813 +0100
+@@ -657,7 +657,7 @@
+     private int getSaveImageQualityPref() {
+         if( MyDebug.LOG )
+             Log.d(TAG, "getSaveImageQualityPref");
+-        String image_quality_s = sharedPreferences.getString(PreferenceKeys.QualityPreferenceKey, "90");
++        String image_quality_s = sharedPreferences.getString(PreferenceKeys.QualityPreferenceKey, "95");
+         int image_quality;
+         try {
+             image_quality = Integer.parseInt(image_quality_s);
+@@ -665,7 +665,7 @@
+         catch(NumberFormatException exception) {
+             if( MyDebug.LOG )
+                 Log.e(TAG, "image_quality_s invalid format: " + image_quality_s);
+-            image_quality = 90;
++            image_quality = 95;
+         }
+         if( isRawOnly() ) {
+             // if raw only mode, we can set a lower quality for the JPEG, as it isn't going to be saved - only used for
+diff -ruN a/app/src/main/res/xml/preferences_sub_photo.xml b/app/src/main/res/xml/preferences_sub_photo.xml
+--- a/app/src/main/res/xml/preferences_sub_photo.xml	2026-10-29 18:45:59.569042356 +0100
++++ b/app/src/main/res/xml/preferences_sub_photo.xml	2026-12-19 14:47:20.918561565 +0100
+@@ -33,7 +33,7 @@
+         android:key="preference_quality"
+         android:title="@string/preference_quality"
+         android:summary="@string/preference_quality_summary"
+-        android:defaultValue="90"
++        android:defaultValue="95"
+         />
+ 
+     <ListPreference

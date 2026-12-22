@@ -1,0 +1,52 @@
+--- a/android-19/device/msft/talkman/camera/windows_gamma/isp_ioctl_observer.c
++++ b/android-19/device/msft/talkman/camera/windows_gamma/isp_ioctl_observer.c
+@@ -11,6 +11,7 @@
+ #include "../preview_diagnostics.h"
+ #include <android/log.h>
+ #include "vfe_frame_event_core.h"
++#include "windows_la40_frame.h"
+ #include <dlfcn.h>
+ #include "../sensor_ack/dng_frame.h"
+ #include "contrast_ioctl_observer.h"
+@@ -143,8 +144,10 @@
+  if(result||request!=VFE_EVENT_DEQUEUE_REQUEST||!argument)return result;
+  int saved=errno;
+  char value[PROP_VALUE_MAX]={0};
+- if(__system_property_get(DNG_FRAME_PROP,value)==1&&value[0]=='1'&&
+-    __system_property_get("persist.vendor.camera.talkman.re16.dngwin",value)==1&&value[0]=='1'){
++ const int framed=re16_frame_la_on()&&__system_property_get(TALKMAN_RE16_LA40_PROP,value)==1&&value[0]=='1';
++ const int dng=__system_property_get(DNG_FRAME_PROP,value)==1&&value[0]=='1'&&
++    __system_property_get("persist.vendor.camera.talkman.re16.dngwin",value)==1&&value[0]=='1';
++ if(dng||framed){
+   struct vfe_event32 event;
+   memcpy(&event,argument,sizeof event);
+   if(event.type==VFE_KERNEL_PIX_EPOCH0&&!event.id){
+@@ -152,7 +155,8 @@
+    memcpy(&p,event.payload,sizeof p);
+    uint64_t us=(uint64_t)p.mono_sec*1000000u+p.mono_usec;
+    if(p.frame&&p.mono_sec>=0&&p.mono_usec>=0&&p.mono_usec<1000000&&us&&us<=vfe_observe_now()){
+-    void *lib=dlopen("libtalkman_sensor_ack.so",RTLD_NOW|RTLD_NOLOAD);
++    if(framed)re16_pix_stamp(fd,p.frame,us,NULL);
++    void *lib=dng?dlopen("libtalkman_sensor_ack.so",RTLD_NOW|RTLD_NOLOAD):NULL;
+     if(lib){
+      void (*emit)(uint32_t,uint64_t)=dlsym(lib,"talkman_dng_pix_v1");
+      if(emit)emit(p.frame,us);
+@@ -204,7 +208,8 @@
+  struct re16_ioctl_plan *re16_plan=NULL;
+  struct re16_single_modcfg re16_single={0};
+  if(request==VFE_NATIVE_LIST_REQUEST||request==WINSRGB_SINGLE_REQUEST){
+-  int vib_on=re16_ioctl_prop_on(TALKMAN_RE16_VIBRANCE_PROP);
++  int vib_on=re16_ioctl_prop_on(TALKMAN_RE16_VIBRANCE_PROP)&&
++      !re16_ioctl_prop_on("persist.vendor.camera.talkman.re16.yboost");
+   int srgb_on=re16_ioctl_prop_on(TALKMAN_RE16_SRGB_PROP);
+   int la40_on=re16_ioctl_prop_on(TALKMAN_RE16_LA40_PROP);
+   int ltmwin_on=re16_ioctl_prop_on(TALKMAN_LTMWIN_PROP);
+@@ -230,7 +235,7 @@
+    }
+   }else if(request==WINSRGB_SINGLE_REQUEST&&(vib_on||la40_on||abfoff_on||chromaoff_on)&&argument){
+    uint32_t bits=(vib_on?TALKMAN_VFE44_MODCFG_SCE_BIT:0u)|
+-                 (la40_on?TALKMAN_VFE44_MODCFG_LA_BIT:0u);
++                 (la40_on&&!re16_frame_la_on()?TALKMAN_VFE44_MODCFG_LA_BIT:0u);
+    int abf_hit=0,csmce_hit=0,sce_hit=0;
+    if(re16_prepare_single_modcfg_n1(argument,bits,abfoff_on,chromaoff_on,vib_on,
+                                     &re16_single,&abf_hit,&csmce_hit,&sce_hit)){

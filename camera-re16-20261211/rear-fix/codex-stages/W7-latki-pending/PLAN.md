@@ -1,0 +1,11 @@
+# W7 • Codex (W7)
+- [x] Potwierdzić stan W1, blokady, kopie i test usterki W6.
+- [x] Zintegrować 0x3028, sprawdzić dekoder i zbudować boot metodą W1. Porównać DTB i ABI.
+- [x] Zintegrować SELinux, odtworzyć krawędzie Ninja, sprawdzić certyfikat, seapp, link i różnicę neverallow względem W1.
+- [x] Zbudować i podpisać APK 9665 z kopii W1. Zweryfikować maskę, wersję i podpis.
+- [x] Spakować zmiany po W4, sprawdzić kopie, awarie i powrót offline. Regresje, procedura, kolejka i raport.
+  - [x] Wznowić od gotowych artefaktów i pierwszej symulacji transferu.
+  - [x] Zweryfikować zestaw, scenariusze odmowy i powrót po częściowym zapisie.
+  - [x] Powtórzyć kontrole artefaktów i regresje COMMON, opisać test na urządzeniu.
+  - [x] Zaktualizować kolejkę i LUKI, zamknąć raport i zwolnić blokady.
+  - [x] Po przeglądzie sprawdzić obcy obraz z identycznym ogonem i obcy plik vendor podczas rollbacku, następnie ponowić cały zestaw.

@@ -1,0 +1,59 @@
+diff -ruN '--exclude=*.orig' a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml	2026-12-19 14:47:20.931191893 +0100
++++ b/app/src/main/AndroidManifest.xml	2026-12-19 20:28:45.815266776 +0100
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:versionCode="9663"
+-    android:versionName="1.56.2-lumia.47-re16-n3"
++    android:versionCode="9664"
++    android:versionName="1.56.2-lumia.48-re16-w1"
+     android:installLocation="auto"
+     tools:ignore="GoogleAppIndexingWarning">
+     <!-- ignore GoogleAppIndexingWarning as we don't want to implement that -->
+diff -ruN '--exclude=*.orig' a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java	2026-12-14 18:02:02.256846011 +0100
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java	2026-12-19 20:28:45.812296091 +0100
+@@ -1564,6 +1564,8 @@
+                     windowsStillLsc = (features & 8) != 0;
+                     windowsRearStill = (features & 16) != 0;
+                 });
++            } else if ("talkman".equals(Build.DEVICE) && "1".equals(cameraIdS)) {
++                LumiaWindowsArc.queryFrontStrictMatchAsync();
+             }
+             manager.openCamera(cameraIdS, myStateCallback, handler);
+             if( MyDebug.LOG )
+diff -ruN '--exclude=*.orig' a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java	2026-12-17 18:21:26.616691993 +0100
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java	2026-12-19 20:28:45.813246925 +0100
+@@ -313,12 +313,19 @@
+         strictModeExecutor.execute(() -> {
+             int features = queryWindowsFeatures();
+             useSingleLsc = (features & 8) != 0;
+-            strictRawMatch = (features & 16) != 0;
++            strictRawMatch = (features & (16 | 128)) != 0;
+             hwJpegAvailable = (features & 32) != 0;
+             result.accept(features);
+         });
+     }
+ 
++    public static void queryFrontStrictMatchAsync() {
++        strictModeExecutor.execute(() -> {
++            int features = queryWindowsFeatures();
++            if ((features & 128) != 0) strictRawMatch = true;
++        });
++    }
++
+     private static boolean setCapturePlanMode(int camera, int mode) {
+         // ARC v3 reports status 3 if writing succeeded before the worker's first snapshot.
+         ByteBuffer reply = bracketing(camera, mode, true);
+@@ -341,7 +348,7 @@
+             if (r.getInt(0) != 0x43524154 || r.getInt(4) != 6 || r.getInt(8) != seq
+                     || r.getInt(12) != 0) return 0;
+             // Width was reserved in v6. Legacy daemons return zero there.
+-            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & 31) << 1);
++            return (r.getInt(16) == 1 ? 1 : 0) | ((r.getInt(20) & 127) << 1);
+         } catch (Exception e) {
+             return 0;
+         }

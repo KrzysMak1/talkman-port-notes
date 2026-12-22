@@ -1,0 +1,11 @@
+--- a/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
++++ b/drivers/media/platform/msm/camera_v2/sensor/msm_sensor.c
+@@ -145,7 +145,7 @@
+ 		case 0x0205: ag = (ag & 0xff00) | (regs[i].reg_data & 0xff); break;
+ 		case 0x020e: dg = (dg & 0x00ff) | ((regs[i].reg_data & 0xff) << 8); break;
+ 		case 0x020f: dg = (dg & 0xff00) | (regs[i].reg_data & 0xff); break;
+-		case 0x3100: shift = regs[i].reg_data & 0x07; break;
++		case 0x3028: if (!cam) shift = regs[i].reg_data & 0x07; break;
+ 		}
+ 	}
+ 	if (!hold_rel || !lines)

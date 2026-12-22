@@ -16,6 +16,7 @@ Szybkie wyłączenie wszystkich poprawek RE16: ustawić każdy `persist.vendor.c
 Każdy katalog `camera-re16-20261211/rear-fix/deploy-*/phone-backup/` zawiera pliki z telefonu sprzed danego wgrania; `deploy.sh` wgrywa `new/`. Powrót do stanu sprzed pakietu = wgrać pliki z jego `phone-backup/` (te same ścieżki) i restart.
 | Pakiet | Wgrany | Kopia sprzed | Zawartość |
 |---|---|---|---|
+| [phone/deploy-F5](phone/deploy-F5/) | 18.12 15:51 | 30 plików | F1–F5 offline (icarosd/analyzer/dng, HAL3, gamma, af/awb/lsc, awbd, sensor_ack, 16 chromatix CPP, init rc, sepolicy, property_contexts). Powrót: `phone/deploy-F5/rollback.sh`. Boot i aplikacja (9662) bez zmian. |
 | deploy-1213c | 13.12 11:18 | 9 plików | poprawki po scenie (HAL3, af/awb/color/gamma, afd/awbd, icarosd) |
 | deploy-1213b | 13.12 10:35 | 2 | HAL3 z DNG (luka 28) |
 | deploy-1213a | 13.12 09:34 | 3 | start aparatów runda 4 |

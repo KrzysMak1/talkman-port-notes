@@ -64,3 +64,36 @@ A 10/10 rc=0, NV12 SHA-256 `44361d0b4e963b16c3ecbc01877b6d1148c57c3858cd98c21d1c
 **Testy.** tests/front.sh w przygotowaniu rc=2 (brak nowego nagłówka, następnie skryptu), porównanie rc=1 → 0. Rzeczywisty worker hosta ASan/UBSan, oryginalna para Icaros, FA oraz błędne pola, stare czasy, zła kalibracja, plik skrócony, checksum, bramki 0, brak mapy. Potwierdzono identyczny RAW i wyjściowe S/O, neutral i czerń z rekordu. FA ma registers=0, nie jest pomiarem K1 na sprzęcie. Moduły camera.msm8992.so, talkman-icarosd i talkman-icaros-dng oraz Analyzer F1b/F3.
 
 **Telefon.** Sceny B i A, osobne starty usług z dngfront 0/1 i ustawieniami wyżej. Bez zoomu, JPEG+DNG, przed zapisaniem DNG sprawdzić w kolejności logów RE16_ARC_HAL_LSC sent=1, grid=matched camera=1, RE16_DNG_LSC saved=1, DNGWIN_META match=1 source=hal camera=1 opcode=1, ARC_DNG status=0 i DNG_APPLIED. Sprawdzić zgodność raw_ns. Powtórzyć bez renderu lub z brakiem siatki (opcode=0). Zebrać log, DNG, JPEG, dngwin-meta-front.bin, dng-front-lsc.bin, pakiet, Kurre i mapę F1b. Sprawdzić dng_validate -v, CFA, cztery czernie, neutral, mapę, piksele, biel i rogi po wywołaniu.
+
+## STAN ETAPU: zakończony offline
+
+**E9a** · W dodatkowej próbie Mesa dla obu kamer (rc=0) do końca init było 30 kompilacji i 0 linkowań. Wszystkie 22 linkowania nastąpiły później. **K1 częściowo** · HAL może użyć rejestrów bez ISO. Test z kontrolowanym ACK dla czasu FA przeszedł od PIX przez DWM1 do DNG (rc=0). AG/DG 1024/320 dały BlackLevel 64 wobec 66 dla 1024/256 przy identycznym RAW. Fizyczne zastosowanie nastaw wymaga telefonu. **I5/K2** · Zgodność OpcodeList2 potwierdzona dla próbki. Bez dopasowanej mapy przed zapisem DNG tag jest pomijany. Testy sprzętowe są w [kolejce](../../../KOLEJKA-1do1.md).
+
+**Build** · Analyzer ARM rc=0. `m -j12` rc=1 (piaskownica, gniazdo Soong, `setsockopt EPERM`). Ninja z istniejącego grafu rc=0/0/0/0 (34, 15, 20 kroków i kontrola bez zmian). [modules.sha256](modules.sha256) względem `android-19/out/target/product/talkman/`, `sha256sum -c` rc=0, 6/6.
+
+| Moduł | SHA-256 (16 znaków) |
+|---|---|
+| `vendor/bin/talkman-icarosd` | `1d7d81949d81aea0` |
+| `vendor/bin/talkman-icaros-dng` | `a19df8b20a59b0f9` |
+| `vendor/bin/talkman-icaros-direct-analyzer` | `100803b4a73a0792` |
+| `vendor/lib/libtalkman_sensor_ack.so` | `5af1e2e57681a0bb` |
+| `vendor/lib/libtalkman_windows_gamma.so` | `0cdec8699d253537` |
+| `vendor/lib/hw/camera.msm8992.so` | `e84a053369c70c9a` |
+
+**Końcowe wyniki run-checks.sh** · Kody skryptów przed uwzględnieniem prób pomocniczych. [F3](logs/F3-verified.log) · [regresje](logs/regress.log) · [E3 i E7](logs/regress-extra.log) · [ograniczenia hosta](logs/host-limits.log).
+
+| Etap | rc | Wynik |
+|---|---:|---|
+| F3 | 0 | Powtórny replay FA/A, K1, DNG przodu, ASan/UBSan i DNG E5 991/991 |
+| F2 | 0 | W tym aktualna polityka SELinux |
+| F1 | 0 | OK |
+| F1b | 0 | OK |
+| E5 | 1 | Tylko piaskownica. `process_vm_readv` na własnym procesie zwraca EPERM. sRGB i LA40 przeszły z adapterem F1b, całe E5 z adapterem rc=0. |
+| E7 | 1 | Wyłącznie dwa porównania boot z wyłączonym archiwum. Lokalne SHA, ramdisk, kernel i parametry rc=0. |
+| E8 | 1 | Oczekiwane różnice SHA sepolicy po F2 i icarosd po F1b/F3. Ponadto ograniczenia hosta, wyłączone porównanie archiwalne i rc=1 z E7. |
+| E3 | 0 | OK |
+| codex-p2 | 0 | OK |
+| neon-p3 | 0 | OK |
+| front-colour-start | 0 | OK |
+
+**E8** · Różnice SHA wynikają ze zmian kodu i polityki. W piaskownicy build hosta rc=0, demon 32-bit kończy się sygnałem SIGSYS (−31), osobna próba bind AF_UNIX zwraca EPERM. Test end-to-end nie doszedł do wymiany danych. Testy logiki i blokady przeszły. Porównania archiwalne E7/E8 zatrzymano przed odczytem (rc=125 pojedynczej kontroli). Lokalna kontrola czterech reguł E8 rc=0. Bez ADB, flashowania i commitów.

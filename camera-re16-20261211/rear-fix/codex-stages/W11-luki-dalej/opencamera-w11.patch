@@ -1,0 +1,139 @@
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1,8 +1,8 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+     xmlns:tools="http://schemas.android.com/tools"
+-    android:versionCode="9666"
+-    android:versionName="1.56.2-lumia.50-re16-w10"
++    android:versionCode="9667"
++    android:versionName="1.56.2-lumia.51-re16-w11"
+     android:installLocation="auto"
+     tools:ignore="GoogleAppIndexingWarning">
+     <!-- ignore GoogleAppIndexingWarning as we don't want to implement that -->
+--- a/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
++++ b/app/src/main/java/net/sourceforge/opencamera/LumiaWindowsArc.java
+@@ -122,7 +122,7 @@
+     }
+ 
+     public static boolean offerZsl(Image image, CaptureResult result, String cameraId,
+-                                   int frame, int orientation, long trigger) {
++                                   int frame, int orientation, long trigger, boolean realtime) {
+         Long ns = result.get(CaptureResult.SENSOR_TIMESTAMP);
+         if (ns == null || ns <= 0 || ns != image.getTimestamp() || frame <= 0) return false;
+         long s;
+@@ -137,7 +137,8 @@
+         p.exifFlash = 0x10; // only OFF and no fired/partial frame passed the controller
+         p.zslFrame = frame;
+         p.zslDeltaNs = ns - trigger;
+-        p.zslWallMs = System.currentTimeMillis() - (System.nanoTime() - ns) / 1_000_000L;
++        long sensorNow = realtime ? android.os.SystemClock.elapsedRealtimeNanos() : System.nanoTime();
++        p.zslWallMs = System.currentTimeMillis() - (sensorNow - ns) / 1_000_000L;
+         p.zslEv = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION);
+         p.zslWb = result.get(CaptureResult.CONTROL_AWB_MODE);
+         synchronized (lock) {
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/CameraController2.java
+@@ -1009,6 +1009,8 @@
+ 
+     // One preview + RAW request at a time. Never attach RAW to the repeating
+     // request: the full sensor must be unpacked even if the image is discarded.
++    // NIE 1:1 z Windows. Camera2 sampling interval 100 ms, timeout 1.5 s,
++    // reservation lifetime 10 s. These limits belong to this reader only.
+     private void sampleZsl(CameraCaptureSession session, CaptureResult preview) {
+         synchronized (background_camera_lock) {
+             if (session != captureSession || app_is_paused || lumiaViewfinderPaused || zslHistory == null || lumiaSession != LUMIA_SESSION_DEFAULT
+@@ -1108,12 +1110,21 @@
+         }
+     }
+ 
++    private boolean zslRealtime() {
++        // Only the Talkman private vendor tag enables this path. Its UNKNOWN
++        // source is the VFE buf_time (ktime_get_ts). REALTIME includes suspend.
++        Integer source = characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
++        return Integer.valueOf(CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME).equals(source);
++    }
++
+     public void zslPress(long pressNs) {
+         synchronized (background_camera_lock) {
+             if (zslHistory == null) return;
+             if (zslTime != 0) resetZsl();
+             String reason = zslVeto();
+-            final long trigger = pressNs > 0 ? pressNs : System.nanoTime();
++            long mono = System.nanoTime();
++            final long trigger = ZslHistory.sensorPress(pressNs > 0 ? pressNs : mono,
++                    mono, android.os.SystemClock.elapsedRealtimeNanos(), zslRealtime());
+             zslTime = trigger;
+             if (reason == null) {
+                 zslSelected = zslHistory.take(trigger, zslLag);
+@@ -1155,7 +1166,7 @@
+         try {
+             Integer rotation = live.captureResult.getRequest().get(CaptureRequest.JPEG_ORIENTATION);
+             return LumiaWindowsArc.offerZsl(picked.raw, picked.meta, cameraIdS, (int)picked.frame,
+-                    rotation == null ? 0 : rotation, trigger);
++                    rotation == null ? 0 : rotation, trigger, zslRealtime());
+         } finally {
+             picked.raw.close();
+         }
+@@ -1199,6 +1210,7 @@
+             synchronized( background_camera_lock ) {
+                 // synchronize just to be safe?
+                 capture_results.clear();
++                if (zslStandard) for (Image pending : images) pending.close();
+                 images.clear();
+             }
+         }
+@@ -1223,6 +1235,17 @@
+                     if( MyDebug.LOG )
+                         Log.d(TAG, "don't have image?!");
+                     return;
++                }
++                // A failed sample may never receive onCaptureStarted. In
++                // particular there is no timestamp blacklist for that case.
++                // Keep the result until the matching ordinary RAW arrives.
++                if (zslStandard) {
++                    Long expected = capture_results.element().get(CaptureResult.SENSOR_TIMESTAMP);
++                    while (!images.isEmpty() && !ZslHistory.sameRaw(images.element().getTimestamp(), expected)) {
++                        images.remove().close();
++                        Log.w(TAG, "RE16_ZSL_APP reason=unmatched-raw");
++                    }
++                    if (images.isEmpty()) return;
+                 }
+                 capture_result = capture_results.remove();
+                 image = images.remove();
+@@ -1336,7 +1359,8 @@
+                             return;
+                         }
+                         if (zslPending != null && zslPending.image == null &&
+-                                (zslPending.timestamp == 0 || zslPending.timestamp == acquired.getTimestamp())) {
++                                ((zslPending.timestamp == 0 && picture_cb == null) ||
++                                 zslPending.timestamp == acquired.getTimestamp())) {
+                             zslPending.image = acquired;
+                             zslPending.finish();
+                             return;
+@@ -1499,7 +1523,7 @@
+         synchronized( lumia_fnf_lock ) {
+             if( !lumia_fnf_pending || lumia_fnf_image != null
+                     || (lumia_fnf_ts != -1 && image.getTimestamp() != lumia_fnf_ts)
+-                    || (!lumia_order_fnf && lumia_fnf_ts == -1) )
++                    || ((!lumia_order_fnf || (zslStandard && zslNext == Long.MAX_VALUE)) && lumia_fnf_ts == -1) )
+                 return false;
+             lumia_fnf_image = image;
+         }
+--- a/app/src/main/java/net/sourceforge/opencamera/cameracontroller/ZslHistory.java
++++ b/app/src/main/java/net/sourceforge/opencamera/cameracontroller/ZslHistory.java
+@@ -23,6 +23,14 @@
+     ZslHistory(int maxImages) {
+         // Leave a slot for acquisition. No extra reader or HardwareBuffer.
+         limit = Math.max(0, Math.min(2, maxImages - 1));
++    }
++
++    static long sensorPress(long pressNs, long monoNs, long bootNs, boolean realtime) {
++        return realtime ? bootNs - (monoNs - pressNs) : pressNs;
++    }
++
++    static boolean sameRaw(long imageNs, Long resultNs) {
++        return imageNs > 0 && resultNs != null && imageNs == resultNs;
+     }
+ 
+     static String reject(boolean video, boolean dng, boolean burst, boolean flash,

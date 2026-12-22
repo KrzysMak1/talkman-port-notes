@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Rear prop A/B in owner's scene 13.12 (Wi-Fi adb). Run from phone/.
-cd "$(dirname "$0")/.."; export LUMIA=${LUMIA:-10.4.18.135:5555}
+cd "$(dirname "$0")/.."; export LUMIA=${LUMIA:-<PHONE-IP>:5555}
 V=persist.vendor.camera.talkman.re16
 run(){ adb -s $LUMIA shell -n 'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard' >/dev/null 2>&1; bash shoot.sh "scene-1213/$1" "$2" 2>&1 | tail -1; for f in jpg logcat.txt png props.txt dmesg.txt; do [ -f "scene-1213/$1.$f" ] || true; done; }
 run R00-base ""

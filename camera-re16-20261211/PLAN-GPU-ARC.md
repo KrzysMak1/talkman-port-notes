@@ -138,7 +138,7 @@ Wspólne zasady dla wszystkich etapów (jak `rear-fix/codex-stages/COMMON.md`): 
 
 ### E9b. Zimny start: pamięć podręczna binariów shaderów i zbędny narzut
 
-**F3 · [pomiar offline](rear-fix/codex-stages/F3-dng-pomiar/RAPORT.md)** Mediany z 10 uruchomień FA/A. 30 kompilacji + 22 linkowania zajęły 26,58/26,91 ms, EGL 27,63/28,75 ms. NV12 zgodny z F1b w 20/20 prób. Cache mierzyć także w Feed, nie tylko w init. Sprawdzić formaty na Adreno.
+**F3 · [pomiar offline](rear-fix/codex-stages/F3-dng-pomiar/RAPORT.md)** Mediany z 10 uruchomień FA/A. 30 kompilacji + 22 linkowania zajęły 26,58/26,91 ms, EGL 27,63/28,75 ms. NV12 zgodny z F1b w 20/20 prób. W osobnej próbie na każdą kamerę Mesa zgłosiła jeden format binarny. Do końca init wykonano 30 kompilacji i 0 linkowań. Wszystkie 22 programy podlinkowano później. Mierzyć cache także po init i sprawdzić formaty na Adreno.
 
 - **Cel:** skrócić `engine_init` i pierwsze rysowania przez zapisanie linkowanych programów GL (`glGetProgramBinary`/`glProgramBinary`, rozszerzenie rdzenia ES 3.0) w pliku w `/data/vendor/camera/...`, kluczowanym sumą SHA-256 źródła GLSL i napisami `GL_RENDERER`, `GL_VERSION`; unieważnianie przy zmianie sterownika; opcjonalnie rozgrzanie wszystkich 57 shaderów na raz. Do tego usunięcie lub zbramkowanie diagnostyki w produkcyjnym workerze (hash, zrzuty) o ile E9a to potwierdzi.
 - **Pliki:** `private_d3d11_gles.h` (linie 278, 333-337, 419), harness, `sepolicy/hal_camera.te` (zapis do katalogu pamięci podręcznej), propy.
@@ -150,7 +150,7 @@ Wspólne zasady dla wszystkich etapów (jak `rear-fix/codex-stages/COMMON.md`): 
 
 ### E9d. CPU: kręcenie wątków, powinowactwo, taktowanie
 
-**F3 · [pomiar offline](rear-fix/codex-stages/F3-dng-pomiar/RAPORT.md)** Feed (mediany 11,17/17,38 s FA/A, p90 11,33/17,49 s) dominuje w emulacji jednowątkowej. Nie wynika z tego koszt aktywnego oczekiwania ani zysk z A57. Zebrać równocześnie user_us, sys_us, temperatury i maski TID na urządzeniu.
+**F3 · [pomiar offline](rear-fix/codex-stages/F3-dng-pomiar/RAPORT.md)** Feed (mediany 11,17/17,38 s FA/A, p90 11,33/17,49 s) dominuje w emulacji jednowątkowej. W osobnym śladzie Mesa najwięcej czasu zajęło glDrawElementsBaseVertex (698/1314 wywołań, 474/713 ms FA/A). Są to czasy wywołań hosta. Nie wynika z tego koszt aktywnego oczekiwania ani zysk z A57. Zebrać równocześnie user_us, sys_us, temperatury i maski TID na urządzeniu.
 
 - **Cel:** zmniejszyć zużycie CPU i czas jądra bez zmiany wyniku. Zakres: (a) `private_vcomp.h`: po krótkim aktywnym oczekiwaniu przejście na `futex`/zmienną warunkową (wyniki z VCOMP już bitowo jak 1 wątek, wg `progress.md`); (b) powinowactwo workera i wątku GL do A57 (rdzenie 4 i 5) lub użycie klasy `foreground`/`top-app`-podobnej, jeśli E9a potwierdzi, że worker działa na A53; (c) podbicie taktowania na czas zdjęcia przez istniejący HAL zasilania (`power/HintConfig`), zakres do uzgodnienia z właścicielem (ciepło 49,5 °C wg RAPORT-STANU); (d) jeśli czas jądra pochodzi ze strzeżonej sterty (mmap/mprotect), zamiana na alokator produkcyjny (`PRIVATE_FAST_CRT` już jest, więc E9a ma wskazać, co jeszcze).
 - **Zależności:** E9a (bez danych nie wiadomo, co zmieniać). Pokrywa się z luką A6 (rdzenie A53 demona aparatu): jedna zmiana w `init.talkman.camera.rc` i pomiar powinny być rozważone razem.

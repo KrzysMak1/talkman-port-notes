@@ -37,7 +37,7 @@ adb shell "setprop $P.hillflash 1"          # uruchamia talkman-hill-setup.sh
 adb logcat -d -s talkman-hill | tail -20
 adb shell cat /sys/module/msm_flash/parameters/hill_win_status
 ```
-Oczekiwane: `nvm: rc=0 pages=0xf nibble=ok …`, `table loaded from /data/vendor/camera/hill_btable.txt`, `applied: stage=1 mode=0 …`; w statusie `nvm_state=1`, `nvm_crc=5a4f4976`, `table_nvm=5a4f4976`, `table_n=200`, `cap_ma=150`, `fired=0`. Brak światła, prąd/temperatura bez zmian. W dmesg `TALKMAN_HILL_NVM_DONE rc=0 pages=0xf nibble=ok standby=ok` i `TALKMAN_HILL_WIN table loaded n=200 nvm=5a4f4976`. Zrzut NVM porównać z `E6d-hill-nvm/nvm-dumps/hill-nvm-1.bin` (`hill_nvm` param: te same 128 znaków hex).
+Oczekiwane: `nvm: rc=0 pages=0xf nibble=ok …`, `table loaded from /data/vendor/camera/hill_btable.txt`, `applied: stage=1 mode=0 …`; w statusie `nvm_state=1`, `nvm_crc=<UNIT-DATA>`, `table_nvm=<UNIT-DATA>`, `table_n=200`, `cap_ma=150`, `fired=0`. Brak światła, prąd/temperatura bez zmian. W dmesg `TALKMAN_HILL_NVM_DONE rc=0 pages=0xf nibble=ok standby=ok` i `TALKMAN_HILL_WIN table loaded n=200 nvm=<UNIT-DATA>`. Zrzut NVM porównać z `E6d-hill-nvm/nvm-dumps/hill-nvm-1.bin` (`hill_nvm` param: te same 128 znaków hex).
 STOP: `TALKMAN_HILL_NVM_REFUSED`, `table REJECTED`, `nvm_state` ≠ 1, rozbieżność NVM z zapisem E6d, jakiekolwiek światło.
 
 ## Krok 3 – kafelek latarki, torch poziom 1 (pierwsze światło Hill)

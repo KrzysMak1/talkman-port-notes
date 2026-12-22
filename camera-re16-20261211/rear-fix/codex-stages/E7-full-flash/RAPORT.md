@@ -80,7 +80,7 @@ Pewność sprzętowa: **semantyka licznika [4:0] w trybie `0xE7` nie była mierz
 | `modules/vendor/lib/libflash_hill.so` (= E6) | `7a7e20e2016bc682013728c2f56ce1f8752ab83dac02d1e317ae2c8b458e19a3` |
 | `modules/vendor/bin/talkman-hill-setup.sh` | `dc563a0b160b70e0d8945aeb781cc9dba44ca585276b8b588b71edc2c1387fda` |
 | `modules/vendor/etc/init/talkman-hill-flash.rc` | `dd2bdec5166d54fafdf73502fc962c1b85ddb60a093dbb7cf831d6d9226f7dfa` |
-| `calib/btable-owner.txt` (LOCAL-ONLY; nvm=5a4f4976) | `<SHA256>` |
+| `calib/btable-owner.txt` (LOCAL-ONLY; nvm=<UNIT-DATA>) | `<SHA256>` |
 Wszystkie w `SHA256SUMS`; pakiet: `deploy/{files.txt,new/,new.sha256,deploy.sh,rollback.sh}`. Odtworzenie: `scripts/build-kernel.sh hill` (w `build-host/run-ubuntu`) → `scripts/pack-variant-boot.sh`; vendor jak w sekcji 6; tablica: `tools/build_model.py` + `tools/hill_btable.py gen`.
 
 ## 8. Pliki zmienione w drzewie (łatki: `patches/01-kernel-hill-win-flash.patch`, `02-vendor-hill-win-flash.patch`; kopie sprzed: `orig/`)

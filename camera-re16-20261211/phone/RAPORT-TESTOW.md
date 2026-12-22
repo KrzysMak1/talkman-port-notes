@@ -158,7 +158,7 @@ Wgrane: 17 plików (HAL3, windows_af/afd, gamma, awbd, 12× chromatix cpp) + boo
 - frontstart=1, rearstart=0 zostawione. Zapis w front-colour-start/RAPORT.md i LUKI.md (wiersz 31): start aparatów to heurystyka, nie 1:1 z Windows – do przyszłych prac (dekompilacja startu podglądu Icaros/LumiaDeviceMFT/qccamcore).
 
 ## ADB przez Wi‑Fi (13.12, 09:50)
-- Za zgodą właściciela: `persist.adb.tcp.port=5555` (na stałe). Adres w sieci domowej: 10.4.18.135:5555 (DHCP – może się zmienić). Skrypty: `LUMIA=10.4.18.135:5555 bash shoot.sh ...`, `fsab.sh`, `run-test.sh`. Pobieranie ~6 MB/s. Cofnięcie: `setprop persist.adb.tcp.port ""` + restart.
+- Za zgodą właściciela: `persist.adb.tcp.port=5555` (na stałe). Adres w sieci domowej: <PHONE-IP>:5555 (DHCP – może się zmienić). Skrypty: `LUMIA=<PHONE-IP>:5555 bash shoot.sh ...`, `fsab.sh`, `run-test.sh`. Pobieranie ~6 MB/s. Cofnięcie: `setprop persist.adb.tcp.port ""` + restart.
 - 13.12 10:35: Living Images wyłączone w preferencjach aplikacji (lumia_{0,1}_living_images=off), patrz scene-1213/WNIOSKI.md.
 
 ## Pakiet 1213b (13.12, 10:37): HAL z DNG (luka 28, re16.dngwin, domyślnie 0)
@@ -168,4 +168,4 @@ Wgrane: 17 plików (HAL3, windows_af/afd, gamma, awbd, 12× chromatix cpp) + boo
 ## Pakiet 1213c (13.12, 11:17): poprawki po scenie (Codex scene-fixes), moduły vendor
 - 8 plików (camera.msm8992, windows_af/awb/color/gamma, stock-awbd/afd, talkman-icarosd), sumy OK; nowe propy re16: arcgain, srgb(full), videocropaf, arcdirect, quietpreview – domyślnie 0. Łatki aplikacji (arclsc, videostart, stillfast, EXIF) czekają na APK podpisany kluczem właściciela.
 - Po restarcie: zdjęcie tyłu zapisane (13 s), 0 crashy; obraz czarny – soczewka zasłonięta (telefon na kablu, AE ISO1600 1/15 s), nie błąd.
-- Wi‑Fi: po restarcie port 5555 NIE nasłuchuje mimo persist.adb.tcp.port=5555 (Android 12 adbd go nie czyta); trzeba `adb -s <SERIAL> tcpip 5555` przez USB. DHCP zmienił adres na 10.4.18.127.
+- Wi‑Fi: po restarcie port 5555 NIE nasłuchuje mimo persist.adb.tcp.port=5555 (Android 12 adbd go nie czyta); trzeba `adb -s <SERIAL> tcpip 5555` przez USB. DHCP zmienił adres na <PHONE-IP>.

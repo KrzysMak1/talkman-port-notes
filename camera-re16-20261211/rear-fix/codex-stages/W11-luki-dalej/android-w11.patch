@@ -1,0 +1,204 @@
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp
+@@ -618,12 +618,14 @@
+     if (!mYBoost) mYBoost = new (std::nothrow) TalkmanYBoost;
+     if (!mYBoost) return;
+     int inv = mMemory.invalidateCache(index);
++    const bool cpuLine = property_get("persist.vendor.camera.talkman.re16.vibcpu",
++                                      prop, "0") == 1 && prop[0] == '1';
+     bool applied = !inv && mYBoost->apply(base+y.len,uv.len,mWidth,mHeight,uv.stride,
+-                                         hw->cameraId(),gain);
++                                         hw->cameraId(),gain,cpuLine);
+     int clean = applied ? mMemory.cleanInvalidateCache(index) : 0;
+     if (log) ALOGI("RE16_YBOOST camera=%u frame=%u source=%u totalQ8=%u video=%d "
+-                   "applied=%d inv=%d clean=%d",hw->cameraId(),frame,source,gain,
+-                   mStreamType == CAM_STREAM_TYPE_VIDEO,applied,inv,clean);
++                   "applied=%d inv=%d clean=%d cpuLine=%d",hw->cameraId(),frame,source,gain,
++                   mStreamType == CAM_STREAM_TYPE_VIDEO,applied,inv,clean,cpuLine);
+ }
+ 
+ void QCamera3RegularChannel::applyPreviewClarity(QCamera3Stream *stream,
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.cpp
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_arc_hal.cpp
+@@ -309,7 +309,21 @@
+ }
+ 
+ int32_t talkmanZslAppLag() {
+-    if (!zslMemAvailableOk(nullptr, nullptr)) return -1;
++    // NIE 1:1 z Windows. W2 memory floor for app sampling only. Do not
++    // reuse this cached preview hint when allocating a HAL RAW slot.
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static uint64_t checked;
++    static bool valid, allowed;
++    pthread_mutex_lock(&lock);
++    const uint64_t now = nowMs();
++    if (!valid || now < checked || now - checked >= 1000) {
++        checked = now;
++        allowed = zslMemAvailableOk(nullptr, nullptr);
++        valid = true;
++    }
++    const bool ok = allowed;
++    pthread_mutex_unlock(&lock);
++    if (!ok) return -1;
+     return talkman_zsl_clamp_lag_ms(property_get_int32(TALKMAN_ZSL_LAG_PROP, 0));
+ }
+ 
+--- a/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_yboost.h
++++ b/android-19/device/msft/talkman/camera/QCamera2/HAL3/talkman_yboost.h
+@@ -40,14 +40,16 @@
+     }
+ public:
+     bool apply(uint8_t *uv, size_t bytes, unsigned w, unsigned h, unsigned stride,
+-               unsigned camera, unsigned gain) {
++               unsigned camera, unsigned gain, bool cpuLine = false) {
+         if (!uv || camera > 1 || gain < 256 || !w || !h || ((w|h)&1u) ||
+             stride < w || uint64_t(stride)*(h/2) > bytes) return false;
+         // 0x100cf1e8 calls 0x100ce068 (first knee >= input).
+         const unsigned strength = gain <= 2048 ? 35 : gain <= 4096 ? 40 :
+                                   gain <= 8192 ? 30 : gain <= 16384 ? 20 : 10;
+         const unsigned skin = gain <= 4096 ? 15 : 10;
+-        const float sat = windows_sat_gain(camera, gain);
++        // W11: Icaros 0x1013bc84, format 0x16, returns directly after
++        // 0x1013bd28. The separate F7 saturation pass is NIE 1:1 z Windows.
++        const float sat = cpuLine ? 1.f : windows_sat_gain(camera, gain);
+         if (strength != lastStrength || skin != lastSkin || sat != lastSat) {
+             for (int v=-128; v<128; ++v)
+                 for (int u=-128; u<128; ++u)
+--- a/android-19/device/msft/talkman/camera/windows_arc/arc_windows_lsc.inc
++++ b/android-19/device/msft/talkman/camera/windows_arc/arc_windows_lsc.inc
+@@ -25,6 +25,10 @@
+     struct talkman_awb_request *q=malloc(sizeof(*q));
+     if(!q||!arc_bg(camera,h,pixels,linear.black,q))return 4;
+     q->gain_cap_q8=talkman_wb_cap(0);
++    q->windows_mode=arc_lsc_preset(camera,h);
++    if(q->windows_mode)
++        LOG("RE16_ARC_LSC_WB camera=%u raw_ns=%llu mode=%u",camera,
++            (unsigned long long)h[11]<<32|h[10],q->windows_mode);
+     struct original_awb_engine engine={.startup_no_iir=1};
+     struct talkman_awb_reply wb={0};
+     if(original_awb_construct(&engine)||original_awb_frame(&engine,q,&wb))return 5;
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman-icarosd.rc
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman-icarosd.rc
+@@ -1,7 +1,3 @@
+-# Upgrade from W8 leaves the executable with its old xattr until reboot.
+-on post-fs
+-    restorecon /vendor/bin/talkman-icarosd
+-
+ service talkman-icarosd /vendor/bin/talkman-icarosd
+     class late_start
+     user camera
+--- a/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
++++ b/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c
+@@ -564,8 +564,22 @@
+  return rc;
+ }
+ #include "talkman_arc_hal_lsc.inc"
++static unsigned arc_lsc_preset(unsigned camera,const uint32_t *h);
+ #include "arc_windows_lsc.inc"
+ #include "talkman_arc_worker_mgr.inc"
++
++/* Run3A 0x45237e passes the settings AWB input to 0x4977b8.
++ * Require agreement with the v2 record: EV-only words can contain ISO
++ * in the same bits. Never infer a preset from a high ISO or the live VF. */
++static unsigned arc_lsc_preset(unsigned camera,const uint32_t *h)
++{
++ const struct arc_frame_v2 *f=&wmgr_active_f2;
++ if(!wmgr_active_f2_valid || f->camera!=camera || !(f->has_ev_awb&2u) ||
++    f->flash_power || f->raw_ns!=(((uint64_t)h[11]<<32)|h[10]) ||
++    f->awb_mode<1 || f->awb_mode>4 || TALKMAN_ARC_W8_AWB(h[8])!=f->awb_mode ||
++    !prop_on("persist.vendor.camera.talkman.re16.arclscwb"))return 0;
++ return f->awb_mode;
++}
+ 
+ /* Called only for a single full-size v1 app capture. Keep explicit packet
+  * gains and legacy gain derivation intact when the HAL record is missing. */
+@@ -835,7 +849,7 @@
+          check?"metadata-mismatch":"bound");
+     }
+     uint64_t packet_us=trace?now_us()-request_start:0;
+-    if(check)r.status=10+check;
++    if(check)r.status=check==9?1001:10+check;
+     else if(ftruncate(output,0))r.status=19;
+     else{
+      if(count>1){
+@@ -896,7 +910,7 @@
+         if(win1to1&&hal_grid>=0)
+          LOG("RE16_ARC_WIN1TO1_LSC camera=%u source=raw-qccamcore",camera);
+        }
+-       if(hal_grid<0&&(from_apps||win1to1)&&!lsc_request&&q.version==TALKMAN_ARC_VERSION&&
++       if(hal_grid<0&&(from_apps||win1to1)&&!lsc_request&&(q.version==TALKMAN_ARC_VERSION||history)&&
+           talkman_arc_lsc_geometry(camera,w,h)&&
+           (prop_on(camera?ARC_FRONT_COLOR_PROP:TALKMAN_ARC_HAL_LSC_PROP)||win1to1)){
+         uint64_t raw_ns=0;
+@@ -907,7 +921,7 @@
+        int used_lsc=(win1to1&&hal_grid>=0)?hal_grid:(lsc_request?fds[2]:hal_grid);
+        if(history&&used_lsc<0){
+         LOG("RE16_ZSL_APP frame=%u reason=no-lsc",q.sequence);
+-        r.status=23;
++        r.status=1002;
+        }else{
+        const int warm=supervise?run_persistent_analyzer(camera,fds[0],output,w,h,
+                &r.elapsed_ms,used_lsc,q.sequence,deadline):-1;
+--- a/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
++++ b/android-19/device/msft/talkman/camera/windows_color/windows_color_bridge.c
+@@ -290,6 +290,7 @@
+  float native_matrix[9];for(unsigned i=0;i<9;++i)native_matrix[i]=(float)matrix[i]/16384.0f;
+  float base_matrix[9];memcpy(base_matrix,native_matrix,sizeof(base_matrix));
+  float saturation=1;
++ int sat_q8=0;
+  int yboost=yboost_enabled();
+  int re16_vib=!yboost&&re16_vibrance_enabled();
+  if(re16_vib){
+@@ -321,7 +322,11 @@
+   if(sat[0]=='1'&&!sat[1]&&original_gain){
+    unsigned ag=(uint32_t)(components>>32),dg=(uint32_t)components;
+    if(ag>=256&&ag<=4096&&dg>=256&&dg<=65535){
+-    unsigned total=(ag*dg+128)/256;
++    /* Icaros 0x100cf2c4..2d6. Keep the effect out of Camera2's CCM.
++     * NIE 1:1 z Windows: legacy winsat still works before gamma. */
++    char exact[PROP_VALUE_MAX]={0};
++    sat_q8=__system_property_get("persist.vendor.camera.talkman.re16.satq8",exact)==1 && exact[0]=='1';
++    unsigned total=sat_q8?windows_vibrance_total_gain_q8(ag,dg):(ag*dg+128)/256;
+     saturation=windows_sat_gain(sensor,total);
+     if(saturation!=1)windows_sat_matrix(native_matrix,saturation);
+    }
+@@ -353,7 +358,7 @@
+    * coefficients as the hardware path. Its native trigger performs the
+    * usual Q7 rational conversion. Never change the original AWB event.
+    */
+-  memcpy((uint8_t *)state+0xcec,(re16_vib||re16_srgb)?base_matrix:native_matrix,sizeof(base_matrix));
++  memcpy((uint8_t *)state+0xcec,(re16_vib||re16_srgb||sat_q8)?base_matrix:native_matrix,sizeof(base_matrix));
+   *(uint32_t *)((uint8_t *)context+0x48)=1;
+   pthread_mutex_unlock(lock);
+   if(saturation!=1&&trace)
+--- a/android-19/device/msft/talkman/sepolicy/file_contexts
++++ b/android-19/device/msft/talkman/sepolicy/file_contexts
+@@ -273,7 +273,7 @@
+ /persist/wlan_mac\.bin             u:object_r:persist_wifi_file:s0
+ /persist/sensorcal\.json           u:object_r:persist_sensortool_file:s0
+ /persist/camera(/.*)?              u:object_r:persist_camera_file:s0
+-# ROM 24.11.2026: labels as on the phone (20.11 backup, debugfs); icarosd runs via seclabel u:r:camera:s0.
++# W9: dedicated init transition for the ARC daemon, helpers inherit talkman_arc.
+ /vendor/bin/talkman-icarosd    u:object_r:talkman_arc_exec:s0
+ /vendor/bin/talkman-icaros(-arc|-gpu|-analyzer|-fnf|-hdr)    u:object_r:vendor_file:s0
+ /vendor/etc/camera/windows-(crt-mapped|icaros-mapped|factory-front|factory-rear)\.bin    u:object_r:vendor_file:s0
+--- a/android-19/device/msft/talkman/sepolicy/lumia_camera_app.te
++++ b/android-19/device/msft/talkman/sepolicy/lumia_camera_app.te
+@@ -31,3 +31,17 @@
+ r_dir_file(talkman_arc, sysfs_camera)
+ get_prop(talkman_arc, vendor_talkman_camera_prop)
+ set_prop(talkman_arc, vendor_talkman_camera_boost_prop)
++
++# W11: callService() connects to windows-arc.sock via SOCK_SEQPACKET
++# (unix_stream_socket). Restrict write to this named socket.
++type talkman_arc_socket, file_type, data_file_type;
++type_transition talkman_arc vendor_camera_data_file:sock_file talkman_arc_socket "windows-arc.sock";
++allow talkman_arc talkman_arc_socket:sock_file create_file_perms;
++allow { cameraserver hal_camera_default } talkman_arc_socket:sock_file write;
++
++# Private memfds (arc-live-win-lsc) and the worker's PE loader switching
++# anonymous pages from RW to RX. protect_extra() explicitly rejects W+X.
++type talkman_arc_tmpfs, file_type;
++tmpfs_domain(talkman_arc)
++allow talkman_arc talkman_arc_tmpfs:file { open setattr };
++allow talkman_arc self:process execmem;

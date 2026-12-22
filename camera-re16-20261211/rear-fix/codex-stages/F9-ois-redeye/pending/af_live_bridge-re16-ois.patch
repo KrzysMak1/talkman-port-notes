@@ -1,0 +1,34 @@
+--- a/device/msft/talkman/camera/windows_af/af_live_bridge.c
++++ b/device/msft/talkman/camera/windows_af/af_live_bridge.c
+@@ -89,7 +89,8 @@
+ #define AF_RESTORE_WAIT_FRAMES 120u
+ #define AF_RESTORE_MAX_TIMEOUTS 2
+ #define OIS_RUNTIME "/sys/module/msm_actuator/parameters/talkman_eaca_ois_runtime"
+-static int windows_ois_enabled(void){return af_opt_in("persist.camera.talkman.winois");}
++static int re16_ois_enabled(void){return af_opt_in("persist.vendor.camera.talkman.re16.ois");}
++static int windows_ois_enabled(void){return af_opt_in("persist.camera.talkman.winois")||re16_ois_enabled();}
+ static int windows_ois_send(char command){
+  int fd=open(OIS_RUNTIME,O_WRONLY|O_CLOEXEC);
+  if(fd<0){
+@@ -106,8 +107,10 @@
+ static void windows_ois_apply(const struct af_live *s,uint32_t mode){
+  if(!s->owned||mode<1||mode>3)return;
+  int rc=talkman_ois_request(mode,windows_ois_send);
+- LOG("WINOIS_REQUEST runmode=%u use=%s result=%d",mode,
+-      mode==1?"viewfinder":mode==2?"video":"still",rc);
++ const char *use=mode==1?"viewfinder":mode==2?"video":"still";
++ LOG("WINOIS_REQUEST runmode=%u use=%s result=%d",mode,use,rc);
++ if(re16_ois_enabled())
++  LOG("RE16_OIS_REQUEST runmode=%u use=%s cmd=%c result=%d",mode,use,(char)('3'+mode),rc);
+ }
+ static int af_roi_supported(const struct af_live *s){
+  return s->roi_ok&&(!s->roi_extended||af_regions_enabled());
+@@ -526,7 +529,7 @@
+     restore(s,out,"CAF-runmode-change",get32(obj,0x5984));
+    }
+    if(windows_ois_enabled())windows_ois_apply(s,mode);
+-   else {
++   else if(s->owned){
+     int fd=open(OIS_RUNTIME,O_WRONLY|O_CLOEXEC);
+     if(fd>=0){const char *v=mode==2?"2":"1";ssize_t n=write(fd,v,1);close(fd);
+      LOG("WINDOWS_OIS_RUNMODE runmode=%u ois=%s result=%zd",mode,mode==2?"video":"viewfinder-still",n);}
