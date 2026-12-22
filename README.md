@@ -11,6 +11,41 @@ serial numbers and similar) was removed.
 
 Most reports are written in **Polish**; prompts and some reports are in English.
 
+State of this page: 22 December 2026.
+
+**Quick links:** [where to start](#where-to-start) · [main results](#main-results-so-far) ·
+[index](#index) · [ROM status](https://github.com/KrzysMak1/android_device_msft_talkman#status-at-a-glance)
+
+## Where to start
+
+| You want to know | Read |
+|---|---|
+| What works on the phone now | [status table of the device repository](https://github.com/KrzysMak1/android_device_msft_talkman#status-at-a-glance) |
+| Every hardware part, checked one by one (3 Dec 2026, Polish) | [RAPORT-SPRZETU-12L-20261203.md](android-19-port/RAPORT-SPRZETU-12L-20261203.md) |
+| How the move to Android 12L was done (Polish) | [android-19-port/README.md](android-19-port/README.md) |
+| How the Windows camera works inside, with code addresses | [camera-re16-20261211/README.md](camera-re16-20261211/README.md) and its `specs/` |
+| How our camera still differs from Windows (17 Dec 2026, Polish) | [ROZNICE-APARAT-vs-WINDOWS.md](camera-re16-20261211/ROZNICE-APARAT-vs-WINDOWS.md) |
+| Camera work queue and test results up to 21 Dec 2026 (Polish) | [KOLEJKA-1do1.md](camera-re16-20261211/KOLEJKA-1do1.md) |
+| Why VoLTE does not work | [telephony-20261206](android-19-port/telephony-20261206) and `tel1` to `tel5` |
+| Why Android 13 is not possible | [ANDROID-13-PLUS-EBPF-ZRODLA-20261204.md](android-19-port/ANDROID-13-PLUS-EBPF-ZRODLA-20261204.md) |
+
+A report describes the day in its name. When two reports disagree, trust the newer one, and trust
+the code repositories over both.
+
+## Main results so far
+
+- **Android 12L on a 3.10 kernel.** Networking runs without eBPF and the app freezer uses cgroup v1.
+- **Windows camera algorithms on Android.** Exposure, white balance, autofocus, lens shading, colour
+  and Rich Capture run the original Windows math with the phone's own calibration.
+- **The lens did not move at first** because its motor had no power in the device tree. After the
+  fix, the phase data for PDAF follows the lens
+  ([rear-fix/pdaf](camera-re16-20261211/rear-fix/pdaf)).
+- **Focus at zoom and in dim light** was reproduced and fixed on the phone (20 Dec 2026).
+- **Flash.** The three-LED driver lights the torch in seven levels, but the photo flash with the
+  Windows profile still gives no light.
+- **VoLTE is closed.** The modem firmware has no IMS profile for the tested carrier and does not accept
+  the settings that would add one.
+
 ## Related repositories
 
 | Repository | Branch | Role |
@@ -95,7 +130,22 @@ Placeholders `$WORK`, `$PROJECT`, `$HOME`, `<SERIAL>`, `<SHA>` replace private v
 | `camera-re13-20261207/` | HDR render rebase and four known camera fixes |
 | `camera-re14-20261210/` | Native IMX230 sensor windows (Windows DCC modes) for stills and viewfinder |
 | `camera-re15-20261210/` | PDAF in the native 2496x1872 viewfinder: RAW8 transport fixed, phase format checked against Windows |
-| `camera-re16-20261211/` | Rear and front camera towards 1:1 with Windows: AEC/AWB/AF/LSC replays, ARC stills, Hill flash, DNG, HW JPEG, stages F1-F9, N1-N6, W1-W12 and L1 (`KOLEJKA-1do1.md`) |
+| `camera-re16-20261211/` | Rear and front camera towards 1:1 with Windows (details below) |
+
+#### Inside `camera-re16-20261211/`
+
+| Path | Content |
+|---|---|
+| `specs/`, `v2/specs/` | how each Windows camera block works |
+| `rear-fix/pdaf`, `rear-fix/af`, `rear-fix/front`, ... | fixes by topic |
+| `rear-fix/codex-stages/E1`-`E8` | ARC stills, front start, AF/AWB/LSC, speed, colour, flash, hardware JPEG |
+| `rear-fix/codex-stages/F1`-`F11` | scene fixes, DNG, dead pixels, flash white balance, ARC inputs, stabilisation, ZSL design |
+| `rear-fix/codex-stages/W1`-`W12` | install packages, low memory, noise reduction, AF at zoom and in the dark, photo time, ZSL in the app |
+| `rear-fix/codex-stages/L1` | flash LEDs |
+| `rear-fix/codex-stages/WGRANIE-*` | what was installed together, with the order and the way back |
+
+Each stage folder has a `RAPORT.md`. "Offline" in a report means that the code passed tests on a PC
+or in an ARM emulator, not on the phone.
 
 ### Flashing
 
