@@ -1,0 +1,966 @@
+--- a/talkman_diagpack.h
++++ b/talkman_diagpack.h
+@@ -1,18 +1,25 @@
+ /* W13 re16.diagpack: data collection only, never changes an image or a control.
+  * persist.vendor.camera.talkman.re16.diagpack=1 appends binary records to
+- * /data/vendor/camera/diag/<tag>-<slot>.tkdg. Each tag keeps TKD_SLOTS files of
+- * at most TKD_FILE_LIMIT bytes; the oldest is overwritten. With the property
+- * unset the only cost is one property lookup at each hook.
+- * Reader: stage W13 tests/analiza/tkdg.py. */
++ * /data/vendor/camera/diag/<tag>-<slot>.tkdg. Each tag keeps a ring of files of
++ * at most TKD_FILE_LIMIT bytes (TKD_SLOTS of them, or re16.diagmb megabytes per
++ * tag); the oldest is overwritten. W13b: hooks only copy the record into a
++ * bounded queue, one writer thread per tag does the file I/O, so no camera lock
++ * is held across a write. Records that do not fit (queue full, disk nearly full,
++ * open or write error) are counted and reported in TKD_DROPPED records.
++ * With the property unset the only cost is one property lookup at each hook.
++ * Reader: stage W13b tests/analiza/tkdg.py. */
+ #ifndef TALKMAN_DIAGPACK_H
+ #define TALKMAN_DIAGPACK_H
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <sys/statvfs.h>
+ #include <sys/system_properties.h>
+ #include <sys/types.h>
+ #include <sys/uio.h>
+@@ -26,7 +33,17 @@
+ #ifndef TKD_FILE_LIMIT
+ #define TKD_FILE_LIMIT (16u << 20)
+ #endif
+-#define TKD_SLOTS 4u
++#define TKD_MB_PROP "persist.vendor.camera.talkman.re16.diagmb" /* per tag */
++#ifndef TKD_SLOTS
++#define TKD_SLOTS 16u
++#endif
++#define TKD_SLOTS_MAX 64u
++#ifndef TKD_QUEUE_LIMIT
++#define TKD_QUEUE_LIMIT (12u << 20)
++#endif
++#ifndef TKD_MIN_FREE
++#define TKD_MIN_FREE (512ull << 20) /* stop writing below this much free space */
++#endif
+ #define TKD_VERSION 1u
+ #define TKD_RECORD_MAGIC 0x52444b54u /* "TKDR" */
+ #define TKD_PAYLOAD_MAX (1u << 20)
+@@ -37,7 +54,16 @@
+     TKD_AF_STATS = 10,   /* struct tkd_af_stats + BF grid */
+     TKD_AF_REJECT = 11,  /* struct tkd_af_reject */
+     TKD_AE_SUBMIT = 20,  /* struct tkd_ae_submit */
++    TKD_AE_FULL = 21,    /* struct tkd_ae_full + 8 * rows * cols u32 */
++    TKD_AEC_REQUEST = 22, /* struct tkd_aec_exchange + the WAE1 request sent to the Windows worker */
++    TKD_AEC_REPLY = 23,   /* struct tkd_aec_exchange + the worker's reply */
+     TKD_SENSOR_ACK = 30, /* struct tkd_sensor_ack */
++    TKD_DROPPED = 40,    /* struct tkd_dropped, totals of this writer */
++    TKD_GYRO = 50,       /* struct tkd_gyro */
++    TKD_OIS = 51,        /* struct tkd_ois */
++    TKD_ISP_LIST = 60,   /* struct tkd_isp_list [+ commands + data] */
++    TKD_ISP_EVENT = 61,  /* struct tkd_isp_event */
++    TKD_CPP = 70,        /* struct tkd_cpp [+ message words] */
+ };
+ 
+ struct tkd_file_header {
+@@ -108,15 +134,67 @@
+     uint64_t done_us; /* completion of the CCI write (CLOCK_MONOTONIC) */
+ };
+ 
++struct tkd_ae_full {
++    uint32_t profile, session, cols, rows;
++    uint32_t still_window, reserved; /* 1: kept or forced because of a still request */
++};
++struct tkd_aec_exchange {
++    uint32_t profile, error, still, index; /* index counts exchanges since the engine started */
++};
++struct tkd_dropped {
++    uint64_t records, bytes;
++};
++struct tkd_gyro {
++    uint64_t sensor_ns, boot_minus_mono_ns; /* sensor stamp is CLOCK_BOOTTIME */
++    float rate[3];                          /* rad/s */
++    uint32_t reserved;
++};
++struct tkd_ois {
++    uint32_t runmode, re16;
++    int32_t result;
++};
++struct tkd_isp_list { /* one node of a reg_cfg ioctl, as sent to the VFE driver */
++    uint32_t sequence, fd, node, num_cfg;
++    uint32_t cmd_len, hash, full, unreadable;
++};
++struct tkd_isp_event {
++    uint32_t kind, kernel_frame, source, queue_sequence; /* kind 2 REG_UPDATE, 3 EPOCH0 */
++    uint64_t kernel_mono_us;
++};
++struct tkd_cpp {
++    int32_t frame_id;
++    uint32_t identity, inst_id, client_id;
++    uint32_t frame_type, num_strips, feature_mask, msg_len;
++    uint32_t hash, full;
++};
++
++struct tkd_node {
++    struct tkd_node *next;
++    uint32_t bytes, reserved; /* record header and payload follow */
++};
+ struct tkd_writer {
+     const char *tag;
+     pthread_mutex_t lock;
++    pthread_cond_t wake, idle;
++    struct tkd_node *head, *tail;
++    uint64_t queued, dropped, dropped_bytes, reported;
++    int busy, started;
++    uint32_t pid, epoch; /* epoch changes with every new file */
++    /* owned by the writer thread */
+     int fd;
+-    uint32_t slot, pid;
++    uint32_t slot;
+     uint64_t bytes;
+ };
+-#define TKD_WRITER(name, tag_text) \
+-    static struct tkd_writer name = {tag_text, PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0}
++#define TKD_WRITER(name, tag_text)                                                       \
++    static struct tkd_writer name = {tag_text,   PTHREAD_MUTEX_INITIALIZER,              \
++                                     PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, \
++                                     NULL,       NULL,                                   \
++                                     0,          0,                                      \
++                                     0,          0,                                      \
++                                     0,          0,                                      \
++                                     0,          0,                                      \
++                                     -1,         0,                                      \
++                                     0}
+ 
+ static inline int tkd_enabled(void)
+ {
+@@ -129,12 +207,22 @@
+     clock_gettime(clock, &t);
+     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+ }
++static inline uint32_t tkd_slots(void)
++{
++    char value[PROP_VALUE_MAX] = {0};
++    if (__system_property_get(TKD_MB_PROP, value) > 0) {
++        const unsigned long mb = strtoul(value, NULL, 10);
++        if (mb >= 64)
++            return mb / 16 > TKD_SLOTS_MAX ? TKD_SLOTS_MAX : (uint32_t)(mb / 16);
++    }
++    return TKD_SLOTS;
++}
+ /* First file of a process: a missing slot, else the least recently written one. */
+-static inline uint32_t tkd_first_slot(const char *tag)
++static inline uint32_t tkd_first_slot(const char *tag, uint32_t slots)
+ {
+     uint32_t best = 0;
+     uint64_t oldest = ~0ull;
+-    for (uint32_t i = 0; i < TKD_SLOTS; i++) {
++    for (uint32_t i = 0; i < slots; i++) {
+         char path[160];
+         struct stat st;
+         snprintf(path, sizeof(path), TKD_DIR "/%s-%u.tkdg", tag, i);
+@@ -148,13 +236,19 @@
+     }
+     return best;
+ }
+-static inline int tkd_open_locked(struct tkd_writer *w, uint32_t slot)
++/* Writer thread only. */
++static inline int tkd_open_file(struct tkd_writer *w, uint32_t slot)
+ {
+     char path[160];
+     if (w->fd >= 0)
+         close(w->fd);
+     w->fd = -1;
+     mkdir(TKD_DIR, 0770);
++    struct statvfs fs;
++    const volatile uint64_t min_free = TKD_MIN_FREE;
++    /* a denied statfs must not stop the recording: only a measured shortage does */
++    if (!statvfs(TKD_DIR, &fs) && (uint64_t)fs.f_bavail * fs.f_frsize < min_free)
++        return -1;
+     snprintf(path, sizeof(path), TKD_DIR "/%s-%u.tkdg", w->tag, slot);
+     const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0640);
+     if (fd < 0)
+@@ -168,37 +262,212 @@
+     }
+     w->fd = fd;
+     w->slot = slot;
+-    w->pid = (uint32_t)getpid();
+     w->bytes = sizeof(h);
++    __atomic_add_fetch(&w->epoch, 1u, __ATOMIC_RELAXED);
+     return 0;
+ }
+-/* Appends one record made of a fixed part and an optional tail. Never fails the caller. */
+-static inline void tkd_write(struct tkd_writer *w, uint16_t type, uint32_t frame,
+-                             const void *data, uint32_t length, const void *tail, uint32_t tail_length)
++/* Writer thread only; 0 when the record reached the file. */
++static inline int tkd_put(struct tkd_writer *w, const void *record, uint32_t bytes)
+ {
+-    if (length > TKD_PAYLOAD_MAX || tail_length > TKD_PAYLOAD_MAX - length)
++    const uint32_t slots = tkd_slots();
++    int ready = w->fd >= 0;
++    if (!ready)
++        ready = !tkd_open_file(w, tkd_first_slot(w->tag, slots));
++    else if (w->bytes + bytes > TKD_FILE_LIMIT)
++        ready = !tkd_open_file(w, (w->slot + 1u) % slots);
++    if (!ready)
++        return -1;
++    if (write(w->fd, record, bytes) != (ssize_t)bytes) {
++        close(w->fd); /* disk full or similar: start a new file at the next record */
++        w->fd = -1;
++        return -1;
++    }
++    w->bytes += bytes;
++    return 0;
++}
++static inline void *tkd_thread(void *arg)
++{
++    struct tkd_writer *w = (struct tkd_writer *)arg;
++    pthread_mutex_lock(&w->lock);
++    for (;;) {
++        while (!w->head) {
++            w->busy = 0;
++            pthread_cond_broadcast(&w->idle);
++            pthread_cond_wait(&w->wake, &w->lock);
++        }
++        struct tkd_node *node = w->head;
++        w->head = node->next;
++        if (!w->head)
++            w->tail = NULL;
++        w->queued -= node->bytes;
++        w->busy = 1;
++        pthread_mutex_unlock(&w->lock);
++        const int failed = tkd_put(w, node + 1, node->bytes);
++        pthread_mutex_lock(&w->lock);
++        if (failed) {
++            w->dropped++;
++            w->dropped_bytes += node->bytes;
++            __atomic_add_fetch(&w->epoch, 1u, __ATOMIC_RELAXED);
++        }
++        free(node);
++        if (!failed && w->dropped != w->reported) {
++            struct {
++                struct tkd_record r;
++                struct tkd_dropped d;
++            } __attribute__((packed)) out = {{TKD_RECORD_MAGIC, TKD_DROPPED, TKD_VERSION,
++                                              sizeof(struct tkd_dropped), 0, tkd_clock(CLOCK_MONOTONIC)},
++                                             {w->dropped, w->dropped_bytes}};
++            const uint64_t total = w->dropped;
++            pthread_mutex_unlock(&w->lock);
++            const int again = tkd_put(w, &out, sizeof(out));
++            pthread_mutex_lock(&w->lock);
++            if (!again)
++                w->reported = total;
++        }
++    }
++    return NULL; /* not reached */
++}
++/* Caller holds w->lock. */
++static inline int tkd_start_locked(struct tkd_writer *w)
++{
++    if (w->started && w->pid == (uint32_t)getpid())
++        return 0;
++    w->head = w->tail = NULL;
++    w->queued = 0;
++    w->busy = 0;
++    w->fd = -1;
++    /* the thread runs this library's code: never let it be unloaded */
++    Dl_info info;
++    if (dladdr((const void *)w, &info) && info.dli_fname)
++        dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
++    pthread_attr_t attr;
++    pthread_t thread;
++    pthread_attr_init(&attr);
++    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++    const int failed = pthread_create(&thread, &attr, tkd_thread, w);
++    pthread_attr_destroy(&attr);
++    if (failed)
++        return -1;
++    w->started = 1;
++    w->pid = (uint32_t)getpid();
++    return 0;
++}
++/* Appends one record made of several parts. Never blocks on I/O, never fails the caller. */
++static inline void tkd_write_v(struct tkd_writer *w, uint16_t type, uint32_t frame,
++                               const struct iovec *part, unsigned parts)
++{
++    uint64_t length = 0;
++    for (unsigned i = 0; i < parts; i++)
++        length += part[i].iov_len;
++    if (length > TKD_PAYLOAD_MAX)
+         return;
+     const int saved = errno;
+-    const struct tkd_record r = {TKD_RECORD_MAGIC, type, TKD_VERSION, length + tail_length,
++    const struct tkd_record r = {TKD_RECORD_MAGIC, type, TKD_VERSION, (uint32_t)length,
+                                  frame, tkd_clock(CLOCK_MONOTONIC)};
+-    const uint64_t total = sizeof(r) + (uint64_t)r.length;
+-    pthread_mutex_lock(&w->lock);
+-    int ready = w->fd >= 0 && w->pid == (uint32_t)getpid();
+-    if (!ready)
+-        ready = !tkd_open_locked(w, tkd_first_slot(w->tag));
+-    else if (w->bytes + total > TKD_FILE_LIMIT)
+-        ready = !tkd_open_locked(w, (w->slot + 1u) % TKD_SLOTS);
+-    if (ready) {
+-        struct iovec v[3] = {{(void *)&r, sizeof(r)}, {(void *)data, length},
+-                             {(void *)tail, tail_length}};
+-        if (writev(w->fd, v, tail_length ? 3 : 2) == (ssize_t)total) {
+-            w->bytes += total;
+-        } else { /* disk full or similar: start a new file at the next record */
+-            close(w->fd);
+-            w->fd = -1;
++    const uint32_t bytes = (uint32_t)(sizeof(r) + length);
++    struct tkd_node *node = (struct tkd_node *)malloc(sizeof(*node) + bytes);
++    if (node) {
++        node->next = NULL;
++        node->bytes = bytes;
++        uint8_t *at = (uint8_t *)(node + 1);
++        memcpy(at, &r, sizeof(r));
++        at += sizeof(r);
++        for (unsigned i = 0; i < parts; i++) {
++            if (part[i].iov_len)
++                memcpy(at, part[i].iov_base, part[i].iov_len);
++            at += part[i].iov_len;
+         }
+     }
++    pthread_mutex_lock(&w->lock);
++    if (node && !tkd_start_locked(w) && w->queued + bytes <= TKD_QUEUE_LIMIT) {
++        if (w->tail)
++            w->tail->next = node;
++        else
++            w->head = node;
++        w->tail = node;
++        w->queued += bytes;
++        node = NULL;
++        pthread_cond_signal(&w->wake);
++    } else {
++        w->dropped++;
++        w->dropped_bytes += bytes;
++        /* a lost record may carry content that tkd_first_seen marked as stored */
++        __atomic_add_fetch(&w->epoch, 1u, __ATOMIC_RELAXED);
++    }
+     pthread_mutex_unlock(&w->lock);
++    free(node);
+     errno = saved;
+ }
++static inline void tkd_write(struct tkd_writer *w, uint16_t type, uint32_t frame,
++                             const void *data, uint32_t length, const void *tail, uint32_t tail_length)
++{
++    if (length > TKD_PAYLOAD_MAX || tail_length > TKD_PAYLOAD_MAX - length)
++        return;
++    const struct iovec v[2] = {{(void *)data, length}, {(void *)tail, tail_length}};
++    tkd_write_v(w, type, frame, v, 2);
++}
++/* Wait until everything queued so far is on disk (tests and orderly shutdown). */
++__attribute__((unused)) static inline void tkd_flush(struct tkd_writer *w)
++{
++    pthread_mutex_lock(&w->lock);
++    while (w->started && w->pid == (uint32_t)getpid() && (w->head || w->busy))
++        pthread_cond_wait(&w->idle, &w->lock);
++    pthread_mutex_unlock(&w->lock);
++}
++static inline uint32_t tkd_epoch(struct tkd_writer *w)
++{
++    return __atomic_load_n(&w->epoch, __ATOMIC_RELAXED);
++}
++/* The HAL marks every still request by touching diag/still; the daemon keeps
++ * full statistics for a short window around it. */
++__attribute__((unused)) static inline void tkd_still_mark(void)
++{
++    const int saved = errno;
++    const int fd = open(TKD_DIR "/still", O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0660);
++    if (fd >= 0) {
++        futimens(fd, NULL);
++        close(fd);
++    }
++    errno = saved;
++}
++__attribute__((unused)) static inline int tkd_still_recent(uint32_t window_ms)
++{
++    const int saved = errno;
++    struct stat st;
++    int recent = 0;
++    if (!stat(TKD_DIR "/still", &st)) {
++        const uint64_t at = (uint64_t)st.st_mtim.tv_sec * 1000000000ull + (uint64_t)st.st_mtim.tv_nsec;
++        const uint64_t now = tkd_clock(CLOCK_REALTIME);
++        /* coarse file stamps may be a few ms ahead of the fine clock */
++        recent = now + 20000000ull >= at && now <= at + (uint64_t)window_ms * 1000000ull;
++    }
++    errno = saved;
++    return recent;
++}
++/* Remembers payloads already stored in the current file generation, so an
++ * unchanged register list or CPP message is logged by its hash only. */
++struct tkd_seen {
++    uint32_t epoch;
++    uint32_t hash[1024];
++};
++static inline uint32_t tkd_fnv(uint32_t h, const void *data, size_t length)
++{
++    const uint8_t *p = (const uint8_t *)data;
++    for (size_t i = 0; i < length; i++)
++        h = (h ^ p[i]) * 16777619u;
++    return h;
++}
++static inline int tkd_first_seen(struct tkd_seen *s, struct tkd_writer *w, uint32_t hash)
++{
++    const uint32_t epoch = tkd_epoch(w);
++    if (s->epoch != epoch) {
++        memset(s->hash, 0, sizeof(s->hash));
++        s->epoch = epoch;
++    }
++    uint32_t *slot = &s->hash[hash % 1024u];
++    if (*slot == hash)
++        return 0;
++    *slot = hash;
++    return 1;
++}
+ #endif
+--- a/windows_aec/aec_live.c
++++ b/windows_aec/aec_live.c
+@@ -252,13 +252,13 @@
+  __system_property_get("persist.camera.talkman.wingainstatswd",value);
+  return value[0]=='1'&&!value[1];
+ }
+-static int gain_stats_observe(uint32_t session,uint64_t start,uint64_t now,
++static int gain_stats_observe(unsigned profile,uint32_t session,uint64_t start,uint64_t now,
+  struct talkman_isp_program_snapshot *isp){
+  void *h=dlopen("/vendor/lib/libtalkman_windows_gamma.so",RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);
+  if(!h)return 1;
+  int (*latest)(unsigned,uint32_t,uint64_t,uint64_t,struct talkman_isp_program_snapshot *)=
+     dlsym(h,"talkman_isp_program_latest_v1");
+- const int missing=!latest||latest(0,session|0xfu,start,now,isp);
++ const int missing=!latest||latest(profile,session|0xfu,start,now,isp);
+  dlclose(h);
+  return missing;
+ }
+@@ -298,6 +298,7 @@
+       (unsigned long long)last_sum,(unsigned long long)last_count);
+  }
+ }
++#include "aec_diagstats.h"
+ /* W13 re16.diagpack: BG/BHIST of this statistics frame with the exposure that was
+  * programmed (sensor AG, DG, ET) and the ISP digital gain submitted by then. */
+ TKD_WRITER(gAeDiag,"ae");
+@@ -306,7 +307,7 @@
+  static struct tkd_ae_submit r; /* caller holds guard */
+  memset(&r,0,sizeof(r));
+  struct talkman_isp_program_snapshot isp={0};
+- r.isp_missing=gain_stats_observe(session,start,now,&isp)!=0;
++ r.isp_missing=gain_stats_observe(profile,session,start,now,&isp)!=0;
+  r.profile=profile;r.wb_mode=(uint32_t)wb_mode;r.session=session;r.exposure_us=exposure;
+  r.requested_q8=gain->requested_q8;r.analog_q8=gain->analog_q8;r.sensor_digital_q8=gain->digital_q8;
+  r.isp_effective_bits=isp.effective_bits;r.isp_generation=isp.generation;r.isp_sequence=isp.sequence;
+@@ -324,6 +325,7 @@
+   }
+  }
+  tkd_write(&gAeDiag,TKD_AE_SUBMIT,frame,&r,sizeof(r),NULL,0);
++ tkd_ae_full_grid(&gAeDiag,profile,session,frame,bg,TALKMAN_BG_REGIONS);
+ }
+ EXPORT void talkman_windows_aec_submit_v1(unsigned profile,uint64_t start,uint32_t frame,int wb_mode,
+  const struct talkman_exposure_program *program,const void *bg,const void *hist){
+@@ -344,7 +346,7 @@
+  if(diag[0]=='1'&&!diag[1])gain_stats_trace(s->session,frame,now,exposure,&program->gain,bg,hist);
+  if(compensate){
+   struct talkman_isp_program_snapshot isp={0};
+-  const int missing=gain_stats_observe(s->session,start,now,&isp);
++  const int missing=gain_stats_observe(profile,s->session,start,now,&isp);
+   const int split_domain=gain_stats_split_domain_enabled();
+   digital_q8=talkman_gain_stats_update_domain(&s->gain_stats,frame,&program->gain,missing?NULL:&isp,split_domain);
+   const int settled=digital_q8!=0;
+@@ -477,6 +479,7 @@
+  q->limits.max_exposure_us=limit;q->tail_reserved=limit;
+  struct talkman_aec_reply r={0};
+  const int valid=!calculate(c,q,&r,NULL)&&reply_valid(q,&r);
++ if(tkd_enabled())tkd_aec_exchange(&gAeDiag,q->profile,q->epoch,q->statistics.frame,q,sizeof(*q),&r,sizeof(r),!valid,1);
+  q->limits.max_exposure_us=vf_cap;q->tail_reserved=0;
+  if(!valid||get32(r.original_AE,0)<=(q->profile?66000u:0u))return (struct talkman_front_still){0};
+  uint32_t margin=((uint64_t)(q->profile?9u:20u)*q->limits.line_length*1000000u+q->limits.vt_clock-1u)/q->limits.vt_clock;
+@@ -506,6 +509,7 @@
+   struct ae_state *s=state+chosen;*q=s->queued;s->pending=0;cursor=1-chosen;pthread_mutex_unlock(&guard);
+   struct talkman_aec_reply r={0};struct talkman_micopt_lut lut={0};
+   int error=calculate(c+chosen,q,&r,frame_lut_enabled()?&lut:NULL);
++  if(tkd_enabled())tkd_aec_exchange(&gAeDiag,chosen,q->epoch,q->statistics.frame,q,sizeof(*q),&r,sizeof(r),error,0);
+   const int valid=!error&&reply_valid(q,&r);
+   const uint64_t completed=now_us();
+   struct talkman_gamma_reply gamma={0};
+--- a/windows_af/af_live_bridge.c
++++ b/windows_af/af_live_bridge.c
+@@ -113,11 +113,16 @@
+  LOG("WINOIS_RUNTIME command=%c result=%d",command,rc);
+  return rc;
+ }
++TKD_WRITER(gAfDiag,"af");
+ static void windows_ois_apply(const struct af_live *s,uint32_t mode){
+  if(!s->owned||mode<1||mode>3)return;
+  int rc=talkman_ois_request(mode,windows_ois_send);
+  const char *use=mode==1?"viewfinder":mode==2?"video":"still";
+  LOG("WINOIS_REQUEST runmode=%u use=%s result=%d",mode,use,rc);
++ if(tkd_enabled()){ /* W13b: the OIS target; lens position is not readable without the kernel */
++  const struct tkd_ois request={mode,re16_ois_enabled()?1u:0u,rc};
++  tkd_write(&gAfDiag,TKD_OIS,0,&request,sizeof(request),NULL,0);
++ }
+  if(re16_ois_enabled())
+   LOG("RE16_OIS_REQUEST runmode=%u use=%s cmd=%c result=%d",mode,use,(char)('3'+mode),rc);
+ }
+@@ -718,7 +723,6 @@
+ }
+ /* W13 re16.diagpack: the BF grid of every statistics frame with the lens and AEC
+  * state. s may be NULL (Windows AF not attached). */
+-TKD_WRITER(gAfDiag,"af");
+ static void diag_stats(const struct af_live *s,const void *stats){
+  const uint32_t flags=get32(stats,0);
+  const struct talkman_bf_frame *bf=(const void *)(uintptr_t)get32(stats,0x14);
+--- a/windows_gamma/isp_ioctl_observer.c
++++ b/windows_gamma/isp_ioctl_observer.c
+@@ -11,6 +11,7 @@
+ #include "../preview_diagnostics.h"
+ #include <android/log.h>
+ #include "vfe_frame_event_core.h"
++#include "isp_diagpack.h"
+ #include "windows_la40_frame.h"
+ #include <dlfcn.h>
+ #include "../sensor_ack/dng_frame.h"
+@@ -141,8 +142,13 @@
+ /* Capture even with quietpreview. Observe the already returned kernel
+  * payload, without consuming diagnostic tickets or issuing another ioctl. */
+ static int forward_isp_ioctl(int fd,unsigned long request,void *argument){
++ const int diag=argument&&tkd_enabled();
++ /* W13b re16.diagpack: the register/DMI lists exactly as they go to the driver. */
++ if(diag&&(request==VFE_NATIVE_LIST_REQUEST||request==WINSRGB_SINGLE_REQUEST))
++  tkd_isp_list(fd,argument,request==VFE_NATIVE_LIST_REQUEST);
+  int result=forward_isp_base(fd,request,argument);
+  if(result||request!=VFE_EVENT_DEQUEUE_REQUEST||!argument)return result;
++ if(diag)tkd_isp_event(argument);
+  int saved=errno;
+  char value[PROP_VALUE_MAX]={0};
+  const int framed=re16_frame_la_on()&&__system_property_get(TALKMAN_RE16_LA40_PROP,value)==1&&value[0]=='1';
+--- a/eis/talkman_wineis_clark.c
++++ b/eis/talkman_wineis_clark.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ #include <sys/system_properties.h>
+ #include <time.h>
++#include "talkman_cpp_diag.h"
+ 
+ #define EXPORT __attribute__((visibility("default")))
+ #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "TalkmanWineis", __VA_ARGS__)
+--- a/eis/talkman_wineis_observer.cpp
++++ b/eis/talkman_wineis_observer.cpp
+@@ -1,5 +1,6 @@
+ #include "talkman_wineis.h"
+ #include "talkman_wineis_observer.h"
++#include "../talkman_diagpack.h"
+ 
+ #include <android/frameworks/sensorservice/1.0/ISensorManager.h>
+ #include <android/log.h>
+@@ -28,6 +29,8 @@
+ 
+ #define EIS_LOG(...) __android_log_print(ANDROID_LOG_INFO, "TalkmanWinEIS", __VA_ARGS__)
+ 
++TKD_WRITER(gGyroDiag, "gyro");
++
+ constexpr auto kType = SensorType::GYROSCOPE;
+ constexpr int kPeriodUs = 5000;
+ constexpr uint32_t kFps = 30;
+@@ -54,11 +57,19 @@
+         wineis_init(&state_, width, height, width * 11 / 10, height * 11 / 10, 0.);
+     }
+ 
++    void recordGyro() { diag_ = true; } /* before the worker thread starts */
++
+     void ingest(const Event& event)
+     {
+         if (event.sensorType != kType || event.timestamp <= 0)
+             return;
+         const float axes[3] = {event.u.vec3.x, event.u.vec3.y, event.u.vec3.z};
++        if (diag_) {
++            const tkd_gyro record{static_cast<uint64_t>(event.timestamp),
++                    static_cast<uint64_t>(bootNow()) - tkd_clock(CLOCK_MONOTONIC),
++                    {axes[0], axes[1], axes[2]}, 0};
++            tkd_write(&gGyroDiag, TKD_GYRO, 0, &record, sizeof(record), nullptr, 0);
++        }
+         wineis_sample sample{};
+         sample.ns = static_cast<uint64_t>(event.timestamp);
+         for (unsigned i = 0; i < 3; ++i) {
+@@ -147,6 +158,7 @@
+     uint32_t serial_ = 0;
+     int64_t lastDriver_ = 0;
+     bool stopped_ = false;
++    bool diag_ = false;
+ };
+ 
+ class GyroCallback final : public IEventQueueCallback {
+@@ -265,14 +277,13 @@
+ }
+ }  // namespace
+ 
+-extern "C" __attribute__((visibility("default")))
+-void* wineis_observer_open(uint32_t width, uint32_t height)
++static void* startObserver(uint32_t width, uint32_t height, bool diag)
+ {
+-    if (!((width == 1920 && height == 1080) || (width == 1280 && height == 720)))
+-        return nullptr;
+     auto* observer = new (std::nothrow) Observer(width, height);
+     if (!observer)
+         return nullptr;
++    if (diag)
++        observer->recordGyro();
+     observer->incStrong(nullptr);
+     observer->incStrong(observer);
+     pthread_t thread;
+@@ -286,6 +297,22 @@
+ }
+ 
+ extern "C" __attribute__((visibility("default")))
++void* wineis_observer_open(uint32_t width, uint32_t height)
++{
++    if (!((width == 1920 && height == 1080) || (width == 1280 && height == 720)))
++        return nullptr;
++    return startObserver(width, height, false);
++}
++
++/* W13b re16.diagpack: gyroscope samples only, for any stream size. No frames
++ * are submitted, so no warp is computed. Close with wineis_observer_close. */
++extern "C" __attribute__((visibility("default")))
++void* wineis_observer_open_diag(void)
++{
++    return startObserver(1920, 1080, true);
++}
++
++extern "C" __attribute__((visibility("default")))
+ void wineis_observer_submit(void* observer, const wineis_observation* frame)
+ {
+     static_cast<Observer*>(observer)->submit(*frame);
+--- a/eis/talkman_wineis_observer.h
++++ b/eis/talkman_wineis_observer.h
+@@ -18,6 +18,8 @@
+ void *wineis_observer_open(uint32_t width, uint32_t height);
+ void wineis_observer_submit(void *observer, const wineis_observation *frame);
+ void wineis_observer_close(void *observer);
++/* Gyroscope recording for re16.diagpack; null when unavailable. */
++void *wineis_observer_open_diag(void);
+ 
+ #ifdef __cplusplus
+ }
+--- a/QCamera2/HAL3/TalkmanWineisHal.h
++++ b/QCamera2/HAL3/TalkmanWineisHal.h
+@@ -19,6 +19,44 @@
+     return strcmp(value, "1") == 0;
+ }
+ 
++/* W13b re16.diagpack: gyroscope samples into diag/gyro-*.tkdg while streams of
++ * the rear camera are configured. Independent of the wineis property. */
++class TalkmanGyroDiag {
++public:
++    ~TalkmanGyroDiag() { stop(); }
++
++    void start(bool enabled)
++    {
++        if (!enabled) {
++            stop();
++            return;
++        }
++        if (observer_)
++            return;
++        lib_ = lib_ ? lib_ : dlopen("libtalkman_wineis_observer.so", RTLD_NOW | RTLD_LOCAL);
++        if (!lib_)
++            return;
++        auto open = reinterpret_cast<decltype(&wineis_observer_open_diag)>(
++                dlsym(lib_, "wineis_observer_open_diag"));
++        observer_ = open ? open() : nullptr;
++    }
++
++    void stop()
++    {
++        if (!observer_)
++            return;
++        auto close = reinterpret_cast<decltype(&wineis_observer_close)>(
++                dlsym(lib_, "wineis_observer_close"));
++        if (close)
++            close(observer_);
++        observer_ = nullptr;
++    }
++
++private:
++    void* lib_ = nullptr; /* never closed: the sensor worker may outlive us */
++    void* observer_ = nullptr;
++};
++
+ class TalkmanWineisHal {
+ public:
+     ~TalkmanWineisHal() { stop(); }
+--- a/QCamera2/HAL3/QCamera3HWI.cpp
++++ b/QCamera2/HAL3/QCamera3HWI.cpp
+@@ -1737,6 +1737,7 @@
+     mStillStreamFloorUs = talkmanMonotonicUs();
+     const bool observeEis = m_bIsVideo && mCameraId == 0 && talkmanWineisEnabled();
+     mWineis.configure(observeEis, wineisVideoWidth, wineisVideoHeight);
++    mGyroDiag.start(mCameraId == 0 && tkd_enabled());
+     if (observeEis) {
+         const bool fullHd = wineisVideoWidth == 1920 && wineisVideoHeight == 1080;
+         const bool hd = wineisVideoWidth == 1280 && wineisVideoHeight == 720;
+@@ -3176,6 +3177,8 @@
+     pendingRequest.num_buffers = request->num_output_buffers;
+     pendingRequest.request_id = request_id;
+     pendingRequest.blob_request = blob_request;
++    if (blob_request && tkd_enabled())
++        tkd_still_mark();
+     pendingRequest.timestamp = 0;
+     pendingRequest.bUrgentReceived = 0;
+     if (request->input_buffer) {
+--- a/QCamera2/HAL3/QCamera3HWI.h
++++ b/QCamera2/HAL3/QCamera3HWI.h
+@@ -290,6 +290,7 @@
+     bool m_bEisSupportedSize;
+     bool m_bEisEnable;
+     TalkmanWineisHal mWineis;
++    TalkmanGyroDiag mGyroDiag;
+     uint8_t m_MobicatMask;
+     int8_t  m_overrideAppFaceDetection;
+ 
+--- /dev/null
++++ b/windows_gamma/isp_diagpack.h
+@@ -0,0 +1,68 @@
++/* W13b re16.diagpack: read-only copy of everything the daemon programs into the
++ * VFE (register and DMI command lists, so LTM/gamma/CC/LSC tables, bank selects,
++ * BF window, demux gain) and of the REG_UPDATE / EPOCH0 events that place them
++ * on frames. Nothing is changed; list memory is read with vfe_copy_memory. */
++#ifndef TALKMAN_ISP_DIAGPACK_H
++#define TALKMAN_ISP_DIAGPACK_H
++#include <stdlib.h>
++#include <string.h>
++#include "../talkman_diagpack.h"
++#include "vfe_frame_event_core.h"
++
++#define WINSRGB_SINGLE_REQUEST 0xc00c56c0u /* same as winsrgb_ioctl_diag.h */
++#define TKD_ISP_NODES 64u
++#define TKD_ISP_CFGS 512u          /* reg_cfg commands per node */
++#define TKD_ISP_DATA (128u << 10)  /* bytes of command data per node */
++
++TKD_WRITER(gIspDiag, "isp");
++static struct tkd_seen gIspSeen;
++
++static void tkd_isp_list(int fd, const void *argument, int list)
++{
++    static uint32_t sequence;
++    const uint32_t seq = __atomic_add_fetch(&sequence, 1u, __ATOMIC_RELAXED);
++    const int saved = errno;
++    const void *at = argument;
++    for (unsigned node = 0; at && node < TKD_ISP_NODES; node++) {
++        struct vfe_list32 n;
++        memset(&n, 0, sizeof(n));
++        if (vfe_copy_memory(&n, at, list ? sizeof(n) : sizeof(n.cfg)))
++            break;
++        struct tkd_isp_list r = {seq, (uint32_t)fd, node, n.cfg.num_cfg, n.cfg.cmd_len, 0, 0, 0};
++        const uint32_t commands = (uint32_t)n.cfg.num_cfg * sizeof(struct vfe_reg32);
++        const uint32_t data = n.cfg.cmd_len;
++        uint8_t *copy = NULL;
++        if (n.cfg.num_cfg && n.cfg.num_cfg <= TKD_ISP_CFGS && data <= TKD_ISP_DATA)
++            copy = (uint8_t *)malloc(commands + data);
++        if (copy && !vfe_copy_memory(copy, (const void *)(uintptr_t)n.cfg.commands, commands) &&
++            (!data || !vfe_copy_memory(copy + commands, (const void *)(uintptr_t)n.cfg.data, data))) {
++            r.hash = tkd_fnv(tkd_fnv(2166136261u, copy, commands), copy + commands, data);
++            r.full = (uint32_t)tkd_first_seen(&gIspSeen, &gIspDiag, r.hash);
++        } else {
++            r.unreadable = 1; /* too large or unreadable: header only */
++        }
++        const struct iovec v[2] = {{&r, sizeof(r)}, {copy, r.full ? commands + data : 0u}};
++        tkd_write_v(&gIspDiag, TKD_ISP_LIST, seq, v, 2);
++        free(copy);
++        at = list && n.next ? (const void *)(uintptr_t)n.next : NULL;
++    }
++    errno = saved;
++}
++
++/* After a successful VIDIOC_DQEVENT. */
++static void tkd_isp_event(const void *argument)
++{
++    const int saved = errno;
++    struct vfe_event32 event;
++    struct vfe_event_payload32 payload;
++    if (!vfe_copy_memory(&event, argument, sizeof(event)) &&
++        (event.type == VFE_KERNEL_REG_UPDATE || event.type == VFE_KERNEL_PIX_EPOCH0)) {
++        memcpy(&payload, event.payload, sizeof(payload));
++        const struct tkd_isp_event r = {
++            event.type == VFE_KERNEL_REG_UPDATE ? 2u : 3u, payload.frame, 0, event.sequence,
++            (uint64_t)payload.mono_sec * 1000000u + (uint64_t)payload.mono_usec};
++        tkd_write(&gIspDiag, TKD_ISP_EVENT, payload.frame, &r, sizeof(r), NULL, 0);
++    }
++    errno = saved;
++}
++#endif
+--- /dev/null
++++ b/windows_aec/aec_diagstats.h
+@@ -0,0 +1,93 @@
++/* W13b re16.diagpack: the full BG grid (8 planes: channel sums and counts) of
++ * every Nth statistics frame (re16.diagstats=N, 0 = none) and of every frame
++ * around a still request, including the last frames before it (ZSL). The
++ * 16x12 block means in TKD_AE_SUBMIT stay as they were. Caller serialises. */
++#ifndef TALKMAN_AEC_DIAGSTATS_H
++#define TALKMAN_AEC_DIAGSTATS_H
++#include <stdlib.h>
++#include <string.h>
++#include "../talkman_diagpack.h"
++
++#define TKD_STATS_PROP "persist.vendor.camera.talkman.re16.diagstats"
++#define TKD_STATS_PRE 4u            /* frames kept from before the still request */
++#define TKD_STATS_STILL_MS 1500u
++
++struct tkd_stats_slot {
++    struct tkd_ae_full head;
++    uint32_t frame, written, cells;
++    uint32_t *data; /* 8 * cells */
++};
++
++#define TKD_AEC_FIRST 150u /* consecutive requests from engine start: replayable */
++
++/* Every reply; the request (the exact input of the original solver) for the first
++ * exchanges of an engine session, every Nth later, and every still computation. */
++static void tkd_aec_exchange(struct tkd_writer *w, unsigned profile, uint64_t epoch, uint32_t frame,
++                             const void *request, uint32_t request_bytes,
++                             const void *reply, uint32_t reply_bytes, int error, int still)
++{
++    static uint64_t epochs[4];
++    static uint32_t counts[4];
++    const unsigned slot = (profile & 1u) + (still ? 2u : 0u);
++    if (epochs[slot] != epoch) {
++        epochs[slot] = epoch;
++        counts[slot] = 0;
++    }
++    const struct tkd_aec_exchange head = {profile, (uint32_t)error, (uint32_t)still, counts[slot]++};
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get(TKD_STATS_PROP, value);
++    const uint32_t every = (uint32_t)strtoul(value, NULL, 10);
++    if (still || head.index < TKD_AEC_FIRST || (every && head.index % every == 0))
++        tkd_write(w, TKD_AEC_REQUEST, frame, &head, sizeof(head), request, request_bytes);
++    tkd_write(w, TKD_AEC_REPLY, frame, &head, sizeof(head), reply, reply_bytes);
++}
++
++static void tkd_ae_full_grid(struct tkd_writer *w, unsigned profile, uint32_t session, uint32_t frame,
++                             const void *bg, uint32_t regions)
++{
++    static struct tkd_stats_slot ring[TKD_STATS_PRE];
++    static uint32_t next, seen;
++    static int was_still;
++    uint32_t cols, rows;
++    memcpy(&cols, bg, 4);
++    memcpy(&rows, (const uint8_t *)bg + 4, 4);
++    if (!cols || !rows || (uint64_t)cols * rows > regions)
++        return;
++    const uint32_t cells = cols * rows;
++    char value[PROP_VALUE_MAX] = {0};
++    __system_property_get(TKD_STATS_PROP, value);
++    const uint32_t every = (uint32_t)strtoul(value, NULL, 10);
++    const int still = tkd_still_recent(TKD_STATS_STILL_MS);
++    struct tkd_stats_slot *s = &ring[next++ % TKD_STATS_PRE];
++    if (s->cells != cells) {
++        free(s->data);
++        s->data = (uint32_t *)malloc(8u * cells * 4u);
++        s->cells = s->data ? cells : 0u;
++    }
++    if (!s->data)
++        return;
++    s->head = (struct tkd_ae_full){profile, session, cols, rows, 0, 0};
++    s->frame = frame;
++    s->written = 0;
++    for (unsigned c = 0; c < 8; c++)
++        memcpy(s->data + c * cells, (const uint8_t *)bg + 36 + 4u * c * regions, 4u * cells);
++    if (still && !was_still) { /* oldest first */
++        for (uint32_t i = 0; i < TKD_STATS_PRE; i++) {
++            struct tkd_stats_slot *old = &ring[(next + i) % TKD_STATS_PRE];
++            if (old == s || !old->data || old->written || old->head.session != session ||
++                !old->head.cols)
++                continue;
++            old->head.still_window = 1;
++            old->written = 1;
++            tkd_write(w, TKD_AE_FULL, old->frame, &old->head, sizeof(old->head), old->data,
++                      8u * old->cells * 4u);
++        }
++    }
++    was_still = still;
++    if (still || (every && seen++ % every == 0)) {
++        s->head.still_window = (uint32_t)still;
++        s->written = 1;
++        tkd_write(w, TKD_AE_FULL, frame, &s->head, sizeof(s->head), s->data, 8u * cells * 4u);
++    }
++}
++#endif
+--- /dev/null
++++ b/eis/talkman_cpp_diag.h
+@@ -0,0 +1,74 @@
++/* Included by talkman_wineis_clark.c only (kept out of Android.mk so the existing
++ * ninja graph builds it). W13b re16.diagpack: copy of every CPP frame descriptor and firmware message
++ * (ASF, WNR, TNR registers per stream) that mm-qcamera-daemon submits. This
++ * library is preloaded into the daemon, so its ioctl() is the one the stock
++ * pproc module calls; every request is forwarded unchanged by the raw syscall
++ * and only VIDIOC_MSM_CPP_CFG is read, and only while diagpack is on. */
++#ifndef TALKMAN_CPP_DIAG_H
++#define TALKMAN_CPP_DIAG_H
++#include <errno.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include "../talkman_diagpack.h"
++
++/* _IOWR('V', 192, struct msm_camera_v4l2_ioctl32_t) of the 3.10 msm8994 kernel */
++#define TKD_CPP_CFG32 0xc01056c0u
++#define TKD_CPP_FRAME_WORDS 22u /* up to feature_mask of msm_cpp_frame_info32_t */
++#define TKD_CPP_MSG_WORDS 8192u
++
++struct tkd_cpp_ioctl32 {
++    uint32_t id, len;
++    int32_t trans_code;
++    uint32_t ioctl_ptr;
++};
++
++TKD_WRITER(gCppDiag, "cpp");
++static struct tkd_seen gCppSeen;
++
++static int tkd_cpp_copy(void *to, const void *from, size_t bytes)
++{
++    struct iovec local = {to, bytes}, remote = {(void *)from, bytes};
++    return syscall(__NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) != (long)bytes;
++}
++
++static void tkd_cpp_record(const void *argument)
++{
++    const int saved = errno;
++    struct tkd_cpp_ioctl32 outer;
++    uint32_t f[TKD_CPP_FRAME_WORDS];
++    if (!tkd_cpp_copy(&outer, argument, sizeof(outer)) && outer.len >= sizeof(f) &&
++        !tkd_cpp_copy(f, (const void *)(uintptr_t)outer.ioctl_ptr, sizeof(f))) {
++        /* words: 0 frame_id, 3 inst_id, 4 identity, 5 client_id, 6 frame_type,
++         * 7 num_strips, 9 msg_len, 10 cpp_cmd_msg, 21 feature_mask */
++        struct tkd_cpp r = {(int32_t)f[0], f[4], f[3], f[5], f[6], f[7], f[21], f[9], 0, 0};
++        uint32_t *msg = NULL;
++        if (r.msg_len && r.msg_len <= TKD_CPP_MSG_WORDS)
++            msg = (uint32_t *)malloc(r.msg_len * 4u);
++        if (msg && !tkd_cpp_copy(msg, (const void *)(uintptr_t)f[10], r.msg_len * 4u)) {
++            r.hash = tkd_fnv(2166136261u, msg, r.msg_len * 4u);
++            r.full = (uint32_t)tkd_first_seen(&gCppSeen, &gCppDiag, r.hash);
++        }
++        const struct iovec v[2] = {{&r, sizeof(r)}, {msg, r.full ? r.msg_len * 4u : 0u}};
++        tkd_write_v(&gCppDiag, TKD_CPP, f[0], v, 2);
++        free(msg);
++    }
++    errno = saved;
++}
++
++__attribute__((visibility("default"))) int ioctl(int fd, int request, ...)
++{
++    va_list args;
++    va_start(args, request);
++    void *argument = va_arg(args, void *);
++    va_end(args);
++    if ((uint32_t)request == TKD_CPP_CFG32 && argument && tkd_enabled())
++        tkd_cpp_record(argument);
++    return (int)syscall(__NR_ioctl, fd, request, argument);
++}
++#endif

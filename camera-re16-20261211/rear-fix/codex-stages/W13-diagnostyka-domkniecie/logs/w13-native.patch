@@ -1,0 +1,437 @@
+--- orig/android-19/device/msft/talkman/camera/windows_arc/talkman_icaros_worker.c	2026-12-21 13:25:27.032880619 +0100
++++ ../../../../android-19/device/msft/talkman/camera/windows_arc/talkman_icaros_worker.c	2026-12-22 08:10:27.734106629 +0100
+@@ -60,9 +60,12 @@
+ static uint64_t read_end_us;
+ static uint8_t *reserve_packet, *reserve_base;
+ static size_t reserve_capacity;
++/* W13: cameraserver cannot create a memfd, so the HAL passes an unlinked file
++ * that cannot be sealed. Those jobs are read, so they keep the reservation. */
++static int unsealable_seen;
+ static void reserve_job(unsigned camera)
+ {
+-    if (!getenv("W12_arcreserve") || raw_fd) return;
++    if (!getenv("W12_arcreserve") || reserve_base || (raw_fd && !unsealable_seen)) return;
+     size_t n = 64 + (camera ? 2592u*1944 : 5344u*3744)*2;
+     uint8_t *mem = malloc(n+31);
+     if (!mem) return;
+@@ -73,6 +76,33 @@
+     ((volatile uint8_t *)reserve_packet)[reserve_capacity-1]=0;
+     reserve_base = mem;
+ }
++/* Returns the job packet: a private mapping of a sealed memfd, otherwise a
++ * heap (or reserved) copy. mapping stays MAP_FAILED for copies. */
++static uint8_t *read_whole_fd(int fd, size_t *bytes);
++static uint8_t *load_packet(int fd, unsigned camera, size_t *bytes, void **mapping)
++{
++    *mapping = MAP_FAILED;
++    if (raw_fd) {
++        // Freeze after the daemon has filled gains. No mutable aliases or SIGBUS on shrink.
++        struct stat sb;
++        if (fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)==0) {
++            if (!fstat(fd,&sb) && sb.st_size>=56 && sb.st_size<=64000000) {
++                *bytes = (size_t)sb.st_size;
++                *mapping = mmap(NULL,*bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE,fd,0);
++            }
++        } else if (!unsealable_seen) {
++            unsealable_seen = 1;
++            reserve_job(camera);
++        }
++    }
++    return *mapping==MAP_FAILED ? read_whole_fd(fd, bytes) : *mapping;
++}
++/* The original pipeline gets 32-byte aligned pixels. Borrow the packet only
++ * when its plane (header + 56) already is; a page-aligned mapping is not. */
++static int packet_borrowable(const uint8_t *packet, int direct)
++{
++    return (packet == reserve_packet || direct) && !((uintptr_t)(packet + 56) & 31);
++}
+ static void release_job(void)
+ {
+     free(reserve_base);
+@@ -563,7 +593,7 @@
+         }
+     }
+ 
+-    const int borrowed = arg->packet == reserve_packet || arg->direct_raw;
++    const int borrowed = packet_borrowable(arg->packet, arg->direct_raw);
+     raw = borrowed ? (uint16_t *)(arg->packet+56) : private_aligned_malloc(bytes, 32);
+     if (!raw) {
+         rc = 77;
+@@ -835,16 +865,7 @@
+ 
+         size_t pkt_bytes = 0;
+         void *mapping = MAP_FAILED;
+-        if (raw_fd) {
+-            // Freeze after the daemon has filled gains. No mutable aliases or SIGBUS on shrink.
+-            struct stat sb;
+-            if (fcntl(fds[0],F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)==0 &&
+-                !fstat(fds[0],&sb) && sb.st_size>=56 && sb.st_size<=64000000) {
+-                pkt_bytes = (size_t)sb.st_size;
+-                mapping = mmap(NULL,pkt_bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE,fds[0],0);
+-            }
+-        }
+-        uint8_t *pkt = mapping==MAP_FAILED ? read_whole_fd(fds[0], &pkt_bytes) : mapping;
++        uint8_t *pkt = load_packet(fds[0], ws->camera, &pkt_bytes, &mapping);
+         if (!pkt) {
+             rep.status = 100;
+             send(client, &rep, sizeof(rep), MSG_NOSIGNAL);
+--- orig/android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c	2026-12-21 13:35:15.209220212 +0100
++++ ../../../../android-19/device/msft/talkman/camera/windows_arc/talkman_icarosd.c	2026-12-22 08:14:41.890544458 +0100
+@@ -790,7 +790,8 @@
+     /* W12: reserved v6 height. Recheck W2 before admitting another job. */
+     r.height=prop_on("persist.vendor.camera.talkman.re16.shottime") |
+              (prop_on("persist.vendor.camera.talkman.re16.fastshot")<<1) |
+-             (prop_on("persist.vendor.camera.talkman.re16.rawfd")<<2);
++             (prop_on("persist.vendor.camera.talkman.re16.rawfd")<<2) |
++             (prop_on("persist.vendor.camera.talkman.re16.cafwait")<<7); /* W13: app assure-focus */
+     // Only the HAL-internal, non-native, full RAW session can defer JPEG.
+     char native[PROP_VALUE_MAX]={0}, history_mode[PROP_VALUE_MAX]={0};
+     __system_property_get("persist.vendor.camera.talkman.re16.nativemodes",native);
+--- orig/android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c	2026-12-20 15:58:07.200855081 +0100
++++ ../../../../android-19/device/msft/talkman/camera/windows_af/af_live_bridge.c	2026-12-22 08:16:47.182000701 +0100
+@@ -36,6 +36,7 @@
+ #include "af_rgb_cache.h"
+ #include "original_af_ae.h"
+ #include "talkman_ois_mode.h"
++#include "../talkman_diagpack.h"
+ #ifndef AF_SOCKET
+ #define AF_SOCKET "/data/vendor/camera/windows-af.sock"
+ #endif
+@@ -715,10 +716,28 @@
+  }
+  pthread_mutex_unlock(&guard);return result;
+ }
++/* W13 re16.diagpack: the BF grid of every statistics frame with the lens and AEC
++ * state. s may be NULL (Windows AF not attached). */
++TKD_WRITER(gAfDiag,"af");
++static void diag_stats(const struct af_live *s,const void *stats){
++ const uint32_t flags=get32(stats,0);
++ const struct talkman_bf_frame *bf=(const void *)(uintptr_t)get32(stats,0x14);
++ if(!(flags&4)||!bf||!bf->h||!bf->v||bf->h>18||bf->v>14)return;
++ const unsigned cells=bf->h*bf->v;
++ static struct tkd_bf_cell tail[252]; /* caller holds guard */
++ for(unsigned i=0;i<cells;i++)for(unsigned c=0;c<4;c++){
++  tail[i].sharp[c]=bf->sharp[c][i];tail[i].sum[c]=bf->sum[c][i];tail[i].count[c]=bf->count[c][i];
++ }
++ struct tkd_af_stats r={.stats_flags=flags,.config_id=bf->config_id,.h=bf->h,.v=bf->v};
++ if(s){r.phase=(uint32_t)s->phase;r.physical=s->physical;r.aec_exposure_us=s->aec.exposure_us;
++  r.aec_gain_q8=s->aec.total_gain_q8;r.aec_converged=s->aec.converged;r.caf=(uint32_t)s->caf;r.owned=(uint32_t)s->owned;}
++ tkd_write(&gAfDiag,TKD_AF_STATS,get32(stats,4),&r,sizeof(r),tail,cells*sizeof(tail[0]));
++}
+ __attribute__((visibility("default")))
+ void talkman_af_process_live(void *stats,void *out,void *obj,process_fn original){
+  if(!stats||!out||!obj){original(stats,out,obj);return;}
+  pthread_mutex_lock(&guard);struct af_live *s=find(obj,0);
++ if(tkd_enabled())diag_stats(s,stats);
+  if(s&&!s->phase&&enabled()&&caf_enabled()&&get32(obj,0x3d5c)==3&&now_us()>=s->caf_hold&&begin(s,out,1)){pthread_mutex_unlock(&guard);return;}
+  if(!s||!s->phase){pthread_mutex_unlock(&guard);original(stats,out,obj);return;}
+  uint32_t frame=get32(stats,4);const struct talkman_bf_frame *bf=(const void *)(uintptr_t)get32(stats,0x14);
+@@ -809,6 +828,12 @@
+  }
+  int exchanged=exchange(s,&q,&r);
+  if(exchanged||!r.input_accepted){
++  /* W13: one reason string covered every failure (w21-scena0); name it. */
++  LOG("RE16_AF_REJECT frame=%u exchange=%d status=%u accepted=%u",frame,exchanged,r.status,r.input_accepted);
++  if(tkd_enabled()){
++   const struct tkd_af_reject reject={exchanged,r.status,r.input_accepted,s->physical};
++   tkd_write(&gAfDiag,TKD_AF_REJECT,frame,&reject,sizeof(reject),NULL,0);
++  }
+   restore(s,out,exchanged==-7?"posture-source-lost":"original-worker-input",frame);
+   pthread_mutex_unlock(&guard);return;
+  }
+--- orig/android-19/device/msft/talkman/camera/windows_aec/aec_live.c	2026-12-20 08:56:23.613782737 +0100
++++ ../../../../android-19/device/msft/talkman/camera/windows_aec/aec_live.c	2026-12-22 08:17:00.722458852 +0100
+@@ -23,6 +23,7 @@
+ #include "rear_start.h"
+ #include "rear_still.h"
+ #include "aec_live.h"
++#include "../talkman_diagpack.h"
+ #include "../windows_af/af_ae_dark.h"
+ #include "../windows_awb/wb_cap.h"
+ #include "micopt_share.h"
+@@ -297,6 +298,33 @@
+       (unsigned long long)last_sum,(unsigned long long)last_count);
+  }
+ }
++/* W13 re16.diagpack: BG/BHIST of this statistics frame with the exposure that was
++ * programmed (sensor AG, DG, ET) and the ISP digital gain submitted by then. */
++TKD_WRITER(gAeDiag,"ae");
++static void diag_submit(uint32_t session,unsigned profile,uint64_t start,uint64_t now,uint32_t frame,int wb_mode,
++ uint32_t exposure,const struct talkman_gain_snapshot *gain,const void *bg,const void *hist){
++ static struct tkd_ae_submit r; /* caller holds guard */
++ memset(&r,0,sizeof(r));
++ struct talkman_isp_program_snapshot isp={0};
++ r.isp_missing=gain_stats_observe(session,start,now,&isp)!=0;
++ r.profile=profile;r.wb_mode=(uint32_t)wb_mode;r.session=session;r.exposure_us=exposure;
++ r.requested_q8=gain->requested_q8;r.analog_q8=gain->analog_q8;r.sensor_digital_q8=gain->digital_q8;
++ r.isp_effective_bits=isp.effective_bits;r.isp_generation=isp.generation;r.isp_sequence=isp.sequence;
++ r.start_us=start;r.isp_submit_us=isp.last_submit_us;r.program_us=gain->monotonic_us;
++ for(unsigned c=0;c<4;c++)memcpy(r.hist[c],(const uint8_t *)hist+c*0x4000,sizeof(r.hist[c]));
++ const uint32_t cols=get32(bg,0),rows=get32(bg,4);
++ if(cols&&rows&&(uint64_t)cols*rows<=TALKMAN_BG_REGIONS){
++  r.cols=cols;r.rows=rows;
++  for(uint32_t y=0;y<rows;y++)for(uint32_t x=0;x<cols;x++){
++   const uint32_t i=y*cols+x,block=y*12/rows*16+x*16/cols;
++   for(unsigned c=0;c<4;c++){
++    r.sum[c][block]+=get32(bg,36+4*(c*TALKMAN_BG_REGIONS+i));
++    r.count[c][block]+=get32(bg,36+4*((4+c)*TALKMAN_BG_REGIONS+i));
++   }
++  }
++ }
++ tkd_write(&gAeDiag,TKD_AE_SUBMIT,frame,&r,sizeof(r),NULL,0);
++}
+ EXPORT void talkman_windows_aec_submit_v1(unsigned profile,uint64_t start,uint32_t frame,int wb_mode,
+  const struct talkman_exposure_program *program,const void *bg,const void *hist){
+  if(profile>1||!program||!bg||!hist||!frame||!talkman_windows_aec_mode_v1())return;
+@@ -312,6 +340,7 @@
+     s->limits.line_length!=clock.line_length||s->limits.vt_clock!=clock.vt_clock||s->limits.nominal_fll!=clock.frame_length||
+     (s->last_frame&&(int32_t)(frame-s->last_frame)<=0)){pthread_mutex_unlock(&guard);return;}
+  uint32_t digital_q8=program->gain.digital_q8;
++ if(tkd_enabled())diag_submit(s->session,profile,start,now,frame,wb_mode,exposure,&program->gain,bg,hist);
+  if(diag[0]=='1'&&!diag[1])gain_stats_trace(s->session,frame,now,exposure,&program->gain,bg,hist);
+  if(compensate){
+   struct talkman_isp_program_snapshot isp={0};
+--- orig/android-19/device/msft/talkman/camera/sensor_ack/sensor_ack.c	2026-12-20 10:50:13.631320812 +0100
++++ ../../../../android-19/device/msft/talkman/camera/sensor_ack/sensor_ack.c	2026-12-22 08:17:06.849547111 +0100
+@@ -98,8 +98,19 @@
+  for(unsigned i=0;i<s->size*sizeof(*r);i++)out->register_fnv=(out->register_fnv^p[i])*16777619u;
+  return 1;
+ }
++#ifndef SENSOR_ACK_MODEL_TEST
++#include "../talkman_diagpack.h"
++TKD_WRITER(gAckDiag,"ack");
++#endif
+ static void ack_log(const struct talkman_sensor_ack *a){
+ #ifndef SENSOR_ACK_MODEL_TEST
++ /* W13 re16.diagpack: every completed CCI exposure write with its shift and time. */
++ if(tkd_enabled()){
++  struct tkd_sensor_ack r={a->profile,a->generation,a->sequence,a->register_count,a->frame_length,
++   a->coarse_lines,a->integration_shift,a->analog_code,{0},a->monotonic_us};
++  memcpy(r.digital_code,a->digital_code,sizeof(r.digital_code));
++  tkd_write(&gAckDiag,TKD_SENSOR_ACK,a->sequence,&r,sizeof(r),NULL,0);
++ }
+  static uint32_t generation[2],reports[2];char value[PROP_VALUE_MAX]={0};
+  __system_property_get("persist.camera.talkman.ackdiag",value);if(strcmp(value,"1"))return;
+  pthread_mutex_lock(&ack_guard);if(generation[a->profile]!=a->generation){generation[a->profile]=a->generation;reports[a->profile]=0;}
+--- orig/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp	2026-12-21 08:22:32.359084622 +0100
++++ ../../../../android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3HWI.cpp	2026-12-22 08:16:29.003002974 +0100
+@@ -64,6 +64,7 @@
+ #include "QCamera3Mem.h"
+ #include "QCamera3Channel.h"
+ #include "QCamera3PostProc.h"
++#include "../../talkman_diagpack.h"
+ #include "QCamera3VendorTags.h"
+ #include "QCamera2Factory.h"
+ #include "TalkmanWindowsSizes.h"
+@@ -2047,6 +2048,68 @@
+  * RETURN     :
+  *
+  *==========================================================================*/
++/* W13 re16.diagpack: what the framework sees for this frame, plus the face
++ * rectangles as the backend reports them after PP. */
++TKD_WRITER(gTalkmanHalDiag, "hal");
++static int64_t talkmanDiagValue(const camera_metadata_t *meta, uint32_t tag)
++{
++    camera_metadata_ro_entry_t e;
++    if (find_camera_metadata_ro_entry(meta, tag, &e) || !e.count) return -1;
++    switch (e.type) {
++    case TYPE_BYTE: return e.data.u8[0];
++    case TYPE_INT32: return e.data.i32[0];
++    case TYPE_INT64: return e.data.i64[0];
++    case TYPE_FLOAT: return (int64_t)e.data.f[0];
++    default: return -1;
++    }
++}
++static void talkmanDiagResult(const camera_metadata_t *meta, metadata_buffer_t *backend,
++        uint32_t frame, uint8_t intent, bool blob)
++{
++    if (meta == NULL) return;
++    struct tkd_hal_result r;
++    memset(&r, 0, sizeof(r));
++    r.sensor_ns = talkmanDiagValue(meta, ANDROID_SENSOR_TIMESTAMP);
++    r.exposure_ns = talkmanDiagValue(meta, ANDROID_SENSOR_EXPOSURE_TIME);
++    r.frame_duration_ns = talkmanDiagValue(meta, ANDROID_SENSOR_FRAME_DURATION);
++    r.iso = (int32_t)talkmanDiagValue(meta, ANDROID_SENSOR_SENSITIVITY);
++    r.post_raw_boost = (int32_t)talkmanDiagValue(meta, ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST);
++    r.af_mode = (uint8_t)talkmanDiagValue(meta, ANDROID_CONTROL_AF_MODE);
++    r.af_state = (uint8_t)talkmanDiagValue(meta, ANDROID_CONTROL_AF_STATE);
++    r.ae_state = (uint8_t)talkmanDiagValue(meta, ANDROID_CONTROL_AE_STATE);
++    r.awb_state = (uint8_t)talkmanDiagValue(meta, ANDROID_CONTROL_AWB_STATE);
++    r.flash_mode = (uint8_t)talkmanDiagValue(meta, ANDROID_FLASH_MODE);
++    r.flash_state = (uint8_t)talkmanDiagValue(meta, ANDROID_FLASH_STATE);
++    r.intent = intent;
++    r.blob = blob;
++    camera_metadata_ro_entry_t e;
++    if (!find_camera_metadata_ro_entry(meta, ANDROID_COLOR_CORRECTION_GAINS, &e) && e.count == 4)
++        memcpy(r.awb_gains, e.data.f, sizeof(r.awb_gains));
++    if (!find_camera_metadata_ro_entry(meta, ANDROID_COLOR_CORRECTION_TRANSFORM, &e) && e.count == 9)
++        for (size_t i = 0; i < 9; i++)
++            r.ccm[i] = e.data.r[i].denominator ?
++                    (float)e.data.r[i].numerator / (float)e.data.r[i].denominator : 0.f;
++    if (!find_camera_metadata_ro_entry(meta, ANDROID_LENS_FOCUS_DISTANCE, &e) && e.count)
++        r.focus_distance = e.data.f[0];
++    if (!find_camera_metadata_ro_entry(meta, ANDROID_SCALER_CROP_REGION, &e) && e.count == 4)
++        memcpy(r.crop, e.data.i32, sizeof(r.crop));
++    if (!find_camera_metadata_ro_entry(meta, ANDROID_STATISTICS_FACE_RECTANGLES, &e)) {
++        r.face_count = (int32_t)(e.count / 4 > 8 ? 8 : e.count / 4);
++        memcpy(r.faces, e.data.i32, r.face_count * sizeof(r.faces[0]));
++    }
++    IF_META_AVAILABLE(cam_face_detection_data_t, faces, CAM_INTF_META_FACE_DETECTION, backend) {
++        r.backend_face_count = MIN(faces->num_faces_detected, MIN(MAX_ROI, 8));
++        for (int i = 0; i < r.backend_face_count; i++) {
++            const cam_rect_t &box = faces->faces[i].face_boundary;
++            r.backend_faces[i][0] = box.left;
++            r.backend_faces[i][1] = box.top;
++            r.backend_faces[i][2] = box.width;
++            r.backend_faces[i][3] = box.height;
++        }
++    }
++    tkd_write(&gTalkmanHalDiag, TKD_HAL_RESULT, frame, &r, sizeof(r), NULL, 0);
++}
++
+ void QCamera3HardwareInterface::handleMetadataWithLock(
+     mm_camera_super_buf_t *metadata_buf)
+ {
+@@ -2350,6 +2413,9 @@
+             result.result = translateFromHalMetadata(metadata,
+                     i->timestamp, i->request_id, i->jpegMetadata, i->pipeline_depth,
+                     i->capture_intent, hasRaw16, metadata_buf->bufs[0]->frame_idx);
++            if (tkd_enabled())
++                talkmanDiagResult(result.result, metadata, metadata_buf->bufs[0]->frame_idx,
++                        i->capture_intent, i->blob_request);
+ 
+             saveExifParams(metadata);
+ 
+@@ -2370,6 +2436,7 @@
+                 }
+ 
+ 
++                talkmanDiagStage(TKD_STAGE_REPROC_METADATA, metadata_buf->bufs[0]->frame_idx, 0);
+                 mPictureChannel->queueReprocMetadata(metadata_buf);
+             } else {
+                 // Return metadata buffer
+--- orig/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3PostProc.cpp	2026-12-20 10:55:50.289595941 +0100
++++ ../../../../android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3PostProc.cpp	2026-12-22 08:16:28.996749353 +0100
+@@ -38,6 +38,7 @@
+ #include <cutils/properties.h>
+ #include "talkman_arc_hal.h"
+ #include "QCamera3PostProc.h"
++#include "../../talkman_diagpack.h"
+ #include "QCamera3HWI.h"
+ #include "QCamera3Channel.h"
+ #include "QCamera3Stream.h"
+@@ -487,8 +488,18 @@
+  * NOTE       : depends on if offline reprocess is needed, received frame will
+  *              be sent to either input queue of postprocess or jpeg encoding
+  *==========================================================================*/
++TKD_WRITER(gTalkmanStageDiag, "jpeg");
++void talkmanDiagStage(uint32_t stage, uint32_t frame, int32_t value)
++{
++    if (!tkd_enabled()) return;
++    const struct tkd_stage record = {stage, value};
++    tkd_write(&gTalkmanStageDiag, TKD_HAL_STAGE, frame, &record, sizeof(record), NULL, 0);
++}
++
+ int32_t QCamera3PostProcessor::processData(mm_camera_super_buf_t *frame)
+ {
++    if (frame != NULL && frame->num_bufs && frame->bufs[0] != NULL)
++        talkmanDiagStage(TKD_STAGE_PP_INPUT, frame->bufs[0]->frame_idx, 0);
+     pthread_mutex_lock(&mReprocJobLock);
+     // enqueue to post proc input queue
+     m_inputPPQ.enqueue((void *)frame);
+@@ -570,6 +581,8 @@
+  *==========================================================================*/
+ int32_t QCamera3PostProcessor::processPPMetadata(mm_camera_super_buf_t *reproc_meta)
+ {
++    if (reproc_meta != NULL && reproc_meta->num_bufs && reproc_meta->bufs[0] != NULL)
++        talkmanDiagStage(TKD_STAGE_PP_METADATA, reproc_meta->bufs[0]->frame_idx, 0);
+    pthread_mutex_lock(&mReprocJobLock);
+     // enqueue to metadata input queue
+     m_inputMetaQ.enqueue((void *)reproc_meta);
+@@ -642,6 +655,8 @@
+  *==========================================================================*/
+ int32_t QCamera3PostProcessor::processPPData(mm_camera_super_buf_t *frame)
+ {
++    if (frame != NULL && frame->num_bufs && frame->bufs[0] != NULL)
++        talkmanDiagStage(TKD_STAGE_PP_OUTPUT, frame->bufs[0]->frame_idx, 0);
+     qcamera_hal3_pp_data_t *job = (qcamera_hal3_pp_data_t *)m_ongoingPPQ.dequeue();
+ 
+     if (job == NULL || ((NULL == job->src_frame) && (NULL == job->fwk_src_frame))) {
+@@ -1176,6 +1191,7 @@
+ {
+     ATRACE_CALL();
+     CDBG("%s : E", __func__);
++    talkmanDiagStage(TKD_STAGE_ENCODE, 0, needNewSess);
+     int32_t ret = NO_ERROR;
+     mm_jpeg_job_t jpg_job;
+     uint32_t jobId = 0;
+@@ -1813,6 +1829,8 @@
+                                     // add into ongoing PP job Q
+                                     ret = pme->m_pReprocChannel->doReprocessOffline(
+                                             &fwk_frame);
++                                    talkmanDiagStage(TKD_STAGE_PP_REPROCESS,
++                                            meta_buffer_arg->frame_idx, ret);
+                                     if (NO_ERROR != ret) {
+                                         // remove from ongoing PP job Q
+                                         pme->m_ongoingPPQ.dequeue(false);
+--- orig/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3PostProc.h	2026-10-25 08:30:16.959171990 +0100
++++ ../../../../android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3PostProc.h	2026-12-22 08:16:10.074603966 +0100
+@@ -172,6 +172,9 @@
+     pthread_mutex_t mReprocJobLock;
+ };
+ 
++/* W13 re16.diagpack: one record per step of the still/JPEG path (no-op when off). */
++void talkmanDiagStage(uint32_t stage, uint32_t frame, int32_t value);
++
+ }; // namespace qcamera
+ 
+ #endif /* __QCamera3_POSTPROC_H__ */
+--- orig/android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp	2026-12-21 13:35:15.209794179 +0100
++++ ../../../../android-19/device/msft/talkman/camera/QCamera2/HAL3/QCamera3Channel.cpp	2026-12-22 08:16:29.001805995 +0100
+@@ -44,6 +44,8 @@
+ #include <cutils/properties.h>
+ #include "talkman_arc_hal.h"
+ #include "QCamera3Channel.h"
++#include "QCamera3PostProc.h"
++#include "../../talkman_diagpack.h"
+ #include "QCamera3HWI.h"
+ #include "talkman_raw10.h"
+ #include "talkman_dpcm.h"
+@@ -1608,6 +1610,7 @@
+ 
+         qcamera_hal3_jpeg_data_t *job = obj->m_postprocessor.findJpegJobByJobId(jobId);
+ 
++        talkmanDiagStage(TKD_STAGE_JPEG, jobId, status == JPEG_JOB_STATUS_DONE ? 0 : (int32_t)status);
+         if ((job == NULL) || (status == JPEG_JOB_STATUS_ERROR)) {
+             ALOGE("%s: Error in jobId: (%d) with status: %d", __func__, jobId, status);
+             resultStatus = CAMERA3_BUFFER_STATUS_ERROR;
+--- orig/W12/program_cache.h	2026-12-22 08:11:07.688815077 +0100
++++ scripts/program_cache.h	2026-12-22 08:11:07.694944179 +0100
+@@ -1,4 +1,5 @@
+ /* Included only by the staged worker bridge, on the serialized EGL thread. */
++#include <sys/syscall.h>
+ static const unsigned char *(*driver_string)(GLenum);
+ static void (*program_hint)(GLuint,GLenum,GLint);
+ static void (*program_load)(GLuint,GLenum,const void *,GLsizei);
+@@ -65,6 +66,12 @@
+     if (!ok) program_hint(p,0x8257,1); /* GL_PROGRAM_BINARY_RETRIEVABLE_HINT */
+     return ok;
+ }
++/* W13: two workers (or threads) may store the same program; a shared temporary
++ * name let one unlink/overwrite the other's half-written file. */
++static void cache_tmp_name(char *tmp,size_t size,const char *path)
++{
++    snprintf(tmp,size,"%s.%ld.%ld.tmp",path,(long)getpid(),(long)syscall(SYS_gettid));
++}
+ static void cache_store(GLuint p,uint64_t key,const char *path)
+ {
+     GLint n=0;
+@@ -78,7 +85,7 @@
+     if (!p_glGetError() && used>0 && used<=n) {
+         struct binary_header h={key,cache_hash(key^fmt,data,used),(unsigned)used,fmt};
+         char tmp[160];
+-        snprintf(tmp,sizeof tmp,"%s.tmp",path);
++        cache_tmp_name(tmp,sizeof tmp,path);
+         unlink(tmp);
+         int fd=open(tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+         if (fd>=0) {
