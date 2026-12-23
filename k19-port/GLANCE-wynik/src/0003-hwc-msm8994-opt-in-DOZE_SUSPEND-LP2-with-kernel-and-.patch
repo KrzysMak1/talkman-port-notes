@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talkman Glance Port <talkman-dev@localhost>
+Date: Wed, 23 Dec 2026 14:30:00 +0100
+Subject: [PATCH] hwc: msm8994: gate DOZE_SUSPEND (LP2) behind opt-in property and kernel check
+
+Keep HWC_POWER_MODE_DOZE mapped to FB_BLANK_VSYNC_SUSPEND (MDSS LP1) and
+map HWC_POWER_MODE_DOZE_SUSPEND to FB_BLANK_NORMAL (MDSS LP2 / ULP) only when
+both:
+  1. `persist.vendor.display.doze_suspend_enable` is non-zero (default: 0), and
+  2. `/sys/class/graphics/fb0/lp_mode_supported` reads `1` (kernel confirmed
+     `lp_mode_enable=1` and valid DT LP command tables on the active panel).
+
+If `FBIOBLANK(FB_BLANK_NORMAL)` fails, fall back cleanly to
+`FB_BLANK_VSYNC_SUSPEND` (LP1) instead of leaving display power transitions
+in an error state. Default behavior is unchanged.
+
+Target tree: hardware/qcom/display (Android 12L clang compatible).
+Not tested on hardware.
+---
+diff --git a/msm8994/libhwcomposer/hwc.cpp b/msm8994/libhwcomposer/hwc.cpp
+--- a/msm8994/libhwcomposer/hwc.cpp
++++ b/msm8994/libhwcomposer/hwc.cpp
+@@ -20,8 +20,10 @@
+ #define ATRACE_TAG (ATRACE_TAG_GRAPHICS | ATRACE_TAG_HAL)
+ #include <fcntl.h>
+ #include <errno.h>
++#include <unistd.h>
+ 
+ #include <cutils/log.h>
++#include <cutils/properties.h>
+ #include <cutils/atomic.h>
+ #include <EGL/egl.h>
+ #include <utils/Trace.h>
+@@ -56,6 +58,26 @@
+ 
+ static void reset_panel(struct hwc_composer_device_1* dev);
+ 
++static bool isDozeSuspendSupported() {
++    char prop[PROPERTY_VALUE_MAX] = {0};
++    char sysfs_val = '0';
++    int fd;
++    ssize_t n;
++
++    if (property_get("persist.vendor.display.doze_suspend_enable",
++            prop, "0") <= 0 || atoi(prop) == 0) {
++        return false;
++    }
++
++    fd = open("/sys/class/graphics/fb0/lp_mode_supported", O_RDONLY);
++    if (fd < 0) {
++        return false;
++    }
++    n = read(fd, &sysfs_val, 1);
++    close(fd);
++    return (n == 1 && sysfs_val == '1');
++}
++
+ hwc_module_t HAL_MODULE_INFO_SYM = {
+     common: {
+         tag: HARDWARE_MODULE_TAG,
+@@ -477,9 +499,12 @@
+             value = FB_BLANK_POWERDOWN;
+             break;
+         case HWC_POWER_MODE_DOZE:
+-        case HWC_POWER_MODE_DOZE_SUSPEND:
+             value = FB_BLANK_VSYNC_SUSPEND;
+             break;
++        case HWC_POWER_MODE_DOZE_SUSPEND:
++            value = isDozeSuspendSupported() ?
++                    FB_BLANK_NORMAL : FB_BLANK_VSYNC_SUSPEND;
++            break;
+         case HWC_POWER_MODE_NORMAL:
+             value = FB_BLANK_UNBLANK;
+             break;
+@@ -501,9 +526,22 @@
+             }
+         } else {
+             if(ioctl(ctx->dpyAttr[dpy].fd, FBIOBLANK, value) < 0 ) {
+-                ALOGE("%s: ioctl FBIOBLANK failed for Primary with error %s"
+-                        " value %d", __FUNCTION__, strerror(errno), value);
+-                return -errno;
++                if (mode == HWC_POWER_MODE_DOZE_SUSPEND &&
++                        value == FB_BLANK_NORMAL) {
++                    ALOGW("%s: LP2 FB_BLANK_NORMAL failed (%s), falling back"
++                          " to LP1 FB_BLANK_VSYNC_SUSPEND",
++                          __FUNCTION__, strerror(errno));
++                    value = FB_BLANK_VSYNC_SUSPEND;
++                    if (ioctl(ctx->dpyAttr[dpy].fd, FBIOBLANK, value) < 0) {
++                        ALOGE("%s: fallback ioctl FBIOBLANK failed: %s",
++                              __FUNCTION__, strerror(errno));
++                        return -errno;
++                    }
++                } else {
++                    ALOGE("%s: ioctl FBIOBLANK failed for Primary with error %s"
++                            " value %d", __FUNCTION__, strerror(errno), value);
++                    return -errno;
++                }
+             }
+ 
+             if(mode == HWC_POWER_MODE_NORMAL && !ctx->mHPDEnabled) {
+-- 
+2.40.0

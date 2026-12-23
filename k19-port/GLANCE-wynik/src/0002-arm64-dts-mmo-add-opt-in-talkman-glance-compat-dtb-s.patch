@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talkman Glance Port <talkman-dev@localhost>
+Date: Wed, 23 Dec 2026 14:30:00 +0100
+Subject: [PATCH] arm64: dts: mmo: add opt-in Talkman Glance compat DTB script and Duke LP commands
+
+Add `make-talkman-glance-dtb.py` and wire it into `arch/arm64/boot/Makefile`
+behind `TALKMAN_GLANCE=1` (off by default, same style as `make-talkman-hill-dtb.py`
+and `make-talkman-usbc-dtb.py`). Pinned `talkman-camera-duke.dtb` and
+`SHA256SUMS` remain unchanged.
+
+The script inserts standard MIPI DCS low-power entry/exit command properties
+(`qcom,mdss-dsi-lp-mode-on/off-command`) into both Duke panel nodes
+(`qcom,mdss_dsi_duke_wqhd_dsi0_cmd` and `qcom,mdss_dsi_duke_wqhd_dsi1_cmd`),
+and mirrors them in `dsi-panel-duke-wqhd-dualdsi-cmd.dtsi`:
+- Entry: 0x39 (Idle On), 0x12 (Partial On), 0x30 00 00 09 FF (full 2560-row
+  safe partial range; NOT 1:1 with Windows dynamic partial rows), 0x53 0x24.
+- Exit: 0x53 0x20 with 5 ms delay (restores Linux interactive CTRL Display;
+  NOT 1:1 with Windows 0x53 0x04 + subsequent CABC/backlight restore),
+  0x13 (Normal On), 0x38 (Idle Off).
+- Intentionally omits unverified vendor porch unlock (0xF0/0xB0/0xF2) and
+  PMIC LAB/IBB SCP/SWIRE toggles (NOT 1:1 with Windows).
+
+Target tree: kernel/mmo/msm8994.
+Not tested on hardware.
+---
+diff --git a/arch/arm64/boot/Makefile b/arch/arm64/boot/Makefile
+--- a/arch/arm64/boot/Makefile
++++ b/arch/arm64/boot/Makefile
+@@ -52,6 +52,14 @@
+ 	python3 $(TALKMAN_COMPAT_DIR)/make-talkman-usbc-dtb.py $(objtree)/scripts/dtc/dtc $< $@
+ DTB_OBJS := $(TALKMAN_USBC_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
+ endif
++# Talkman Glance variant: opt-in Duke panel LP1/LP2 DCS command sets
++# (off by default; kernel also gates execution on mdss_dsi_panel.lp_mode_enable=1).
++ifeq ($(TALKMAN_GLANCE),1)
++TALKMAN_GLANCE_DTB := $(obj)/talkman-glance.dtb
++$(TALKMAN_GLANCE_DTB): $(firstword $(DTB_OBJS)) $(TALKMAN_COMPAT_DIR)/make-talkman-glance-dtb.py FORCE
++	python3 $(TALKMAN_COMPAT_DIR)/make-talkman-glance-dtb.py $(objtree)/scripts/dtc/dtc $< $@
++DTB_OBJS := $(TALKMAN_GLANCE_DTB) $(TALKMAN_COMPAT_DIR)/cityman-preserved.dtb
++endif
+ quiet_cmd_talkman_compat = CAT     $@
+       cmd_talkman_compat = (cd $(TALKMAN_COMPAT_DIR) && sha256sum -c SHA256SUMS) && cat $(obj)/Image.gz $(DTB_OBJS) > $@
+ endif
+diff --git a/arch/arm64/boot/dts/mmo/compat/make-talkman-glance-dtb.py b/arch/arm64/boot/dts/mmo/compat/make-talkman-glance-dtb.py
+new file mode 100755
+--- /dev/null
++++ b/arch/arm64/boot/dts/mmo/compat/make-talkman-glance-dtb.py
+@@ -0,0 +1,109 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0
++"""Talkman Glance: opt-in compat DTB variant adding Duke panel LP1/LP2 DCS sets.
++
++Only used when TALKMAN_GLANCE=1 (arch/arm64/boot/Makefile), derived from the
++pinned Talkman compat DTB (or its Hill/FM/USB-C derived variant). The pinned
++talkman-camera-duke.dtb and SHA256SUMS are never modified, and the default
++build never runs this script.
++
++Changes, and nothing else:
++ * Adds standard MIPI DCS low-power entry/exit command sequences to both
++   qcom,mdss_dsi_duke_wqhd_dsi0_cmd and qcom,mdss_dsi_duke_wqhd_dsi1_cmd:
++   - Entry: 0x39 (Enter Idle Mode), 0x12 (Enter Partial Mode),
++     0x30 00 00 09 FF (Set Partial Rows 0..2559 full-height safe default),
++     0x53 0x24 (Write CTRL Display).
++   - Exit: 0x53 0x20 with 5 ms delay (restore normal CTRL Display matching
++     the existing panel on-command / hbm-off-command), 0x13 (Normal Mode On),
++     0x38 (Exit Idle Mode).
++ * No regulator/PMIC voltage changes, no OTP/MTP commands, no vendor unlock
++   commands without hardware trace confirmation.
++
++usage: make-talkman-glance-dtb.py <dtc> <in.dtb> <out.dtb>
++"""
++import re
++import subprocess
++import sys
++
++# Standard MIPI DCS packets in MDSS DT format:
++#   [dtype, last, vc, ack, wait_ms, dlen_hi, dlen_lo, payload...]
++LP_ON_CMD = (
++    "05 01 00 00 00 00 02 39 00 "
++    "05 01 00 00 00 00 02 12 00 "
++    "39 01 00 00 00 00 05 30 00 00 09 ff "
++    "15 01 00 00 00 00 02 53 24"
++)
++LP_OFF_CMD = (
++    "15 01 00 00 05 00 02 53 20 "
++    "05 01 00 00 00 00 02 13 00 "
++    "05 01 00 00 00 00 02 38 00"
++)
++LP_CMD_STATE = "dsi_hs_mode"
++
++DUKE_NODES = (
++    "qcom,mdss_dsi_duke_wqhd_dsi0_cmd",
++    "qcom,mdss_dsi_duke_wqhd_dsi1_cmd",
++)
++
++
++def die(msg):
++    sys.exit("make-talkman-glance-dtb: DTB does not match: " + msg)
++
++
++def once(text, pattern):
++    matches = list(re.finditer(pattern, text, re.S))
++    if len(matches) != 1:
++        die("%s (%d matches)" % (pattern[:60], len(matches)))
++    return matches[0]
++
++
++def transform_dts(text):
++    if 'model = "Microsoft Lumia 950"' not in text:
++        die("model")
++
++    for node_name in DUKE_NODES:
++        m = once(text, r"(\n(\t+)%s \{\n)(.*?)(\n\2\};\n)" % re.escape(node_name))
++        ind = m.group(2)
++        body = m.group(3)
++
++        if "qcom,mdss-dsi-lp-mode-on-command" in body or "qcom,mdss-dsi-lp-mode-off-command" in body:
++            die("%s already has LP mode commands" % node_name)
++
++        if "qcom,mdss-dsi-off-command-state =" not in body:
++            die("%s missing qcom,mdss-dsi-off-command-state" % node_name)
++
++        # Insert directly after qcom,mdss-dsi-off-command-state for clean diffing.
++        m_off = once(body, r'(\t+qcom,mdss-dsi-off-command-state = "[^"]+";\n)')
++        pind = ind + "\t"
++        addition = (
++            "%sqcom,mdss-dsi-lp-mode-on-command = [%s];\n"
++            "%sqcom,mdss-dsi-lp-mode-on-command-state = \"%s\";\n"
++            "%sqcom,mdss-dsi-lp-mode-off-command = [%s];\n"
++            "%sqcom,mdss-dsi-lp-mode-off-command-state = \"%s\";\n"
++        ) % (pind, LP_ON_CMD, pind, LP_CMD_STATE, pind, LP_OFF_CMD, pind, LP_CMD_STATE)
++
++        new_body = body[:m_off.end(1)] + addition + body[m_off.end(1):]
++        text = text[:m.start(3)] + new_body + text[m.end(3):]
++
++    return text
++
++
++def main(argv):
++    if len(argv) != 4:
++        sys.exit("usage: make-talkman-glance-dtb.py <dtc> <in.dtb> <out.dtb>")
++    dtc, src, dst = argv[1:4]
++    dts = subprocess.run(
++        [dtc, "-q", "-I", "dtb", "-O", "dts", src],
++        check=True,
++        stdout=subprocess.PIPE,
++    ).stdout.decode()
++    out_dts = transform_dts(dts)
++    subprocess.run(
++        [dtc, "-q", "-I", "dts", "-O", "dtb", "-o", dst, "-"],
++        input=out_dts.encode(),
++        check=True,
++    )
++
++
++if __name__ == "__main__":
++    main(sys.argv)
+diff --git a/arch/arm64/boot/dts/mmo/panels/dsi-panel-duke-wqhd-dualdsi-cmd.dtsi b/arch/arm64/boot/dts/mmo/panels/dsi-panel-duke-wqhd-dualdsi-cmd.dtsi
+--- a/arch/arm64/boot/dts/mmo/panels/dsi-panel-duke-wqhd-dualdsi-cmd.dtsi
++++ b/arch/arm64/boot/dts/mmo/panels/dsi-panel-duke-wqhd-dualdsi-cmd.dtsi
+@@ -100,6 +100,21 @@
+        		00 24 0A 0A 26 25 09
+ 			];
+ 		qcom,mdss-dsi-off-command-state = "dsi_hs_mode";
++		qcom,mdss-dsi-lp-mode-on-command = [
++			/* enter_idle_mode, enter_partial_mode, partial_rows(0..2559), wrctrld(0x24) */
++			05 01 00 00 00 00 02 39 00
++			05 01 00 00 00 00 02 12 00
++			39 01 00 00 00 00 05 30 00 00 09 FF
++			15 01 00 00 00 00 02 53 24
++			];
++		qcom,mdss-dsi-lp-mode-on-command-state = "dsi_hs_mode";
++		qcom,mdss-dsi-lp-mode-off-command = [
++			/* wrctrld(0x20) + 5ms wait, enter_normal_mode, exit_idle_mode */
++			15 01 00 00 05 00 02 53 20
++			05 01 00 00 00 00 02 13 00
++			05 01 00 00 00 00 02 38 00
++			];
++		qcom,mdss-dsi-lp-mode-off-command-state = "dsi_hs_mode";
+ 		qcom,mdss-pan-physical-width-dimension = <65>;
+ 		qcom,mdss-pan-physical-height-dimension = <115>;
+ 	};
+@@ -189,6 +204,21 @@
+        		00 24 0A 0A 26 25 09
+ 			];
+ 		qcom,mdss-dsi-off-command-state = "dsi_hs_mode";
++		qcom,mdss-dsi-lp-mode-on-command = [
++			/* enter_idle_mode, enter_partial_mode, partial_rows(0..2559), wrctrld(0x24) */
++			05 01 00 00 00 00 02 39 00
++			05 01 00 00 00 00 02 12 00
++			39 01 00 00 00 00 05 30 00 00 09 FF
++			15 01 00 00 00 00 02 53 24
++			];
++		qcom,mdss-dsi-lp-mode-on-command-state = "dsi_hs_mode";
++		qcom,mdss-dsi-lp-mode-off-command = [
++			/* wrctrld(0x20) + 5ms wait, enter_normal_mode, exit_idle_mode */
++			15 01 00 00 05 00 02 53 20
++			05 01 00 00 00 00 02 13 00
++			05 01 00 00 00 00 02 38 00
++			];
++		qcom,mdss-dsi-lp-mode-off-command-state = "dsi_hs_mode";
+ 		qcom,mdss-pan-physical-width-dimension = <65>;
+ 		qcom,mdss-pan-physical-height-dimension = <115>;
+ 	};
+-- 
+2.40.0

@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talkman Glance Port <talkman-dev@localhost>
+Date: Wed, 23 Dec 2026 14:30:00 +0100
+Subject: [PATCH] talkman: add opt-in Glance ambient display overlay and TALKMAN_GLANCE flag
+
+Wire `TALKMAN_GLANCE=true` (off by default) in `BoardConfig.mk` and
+`device.mk`:
+- Passes `TALKMAN_GLANCE=1` to the kernel build so `arch/arm64/boot/Makefile`
+  derives `talkman-glance.dtb` without touching pinned compat DTBs.
+- Layers `overlay-glance/` on top of `overlay/` to enable SystemUI
+  `doze_display_state_supported` and `doze_suspend_display_state_supported`
+  while keeping `config_dozeAlwaysOnEnabled=false` (off by default at boot).
+
+Without `TALKMAN_GLANCE=true`, the build output is byte-for-byte unchanged.
+Target tree: device/msft/talkman.
+Not tested on hardware.
+---
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -96,6 +96,10 @@
+ ifeq ($(TALKMAN_HILL_FLASH),true)
+ TARGET_KERNEL_ADDITIONAL_FLAGS += TALKMAN_HILL_FLASH=1
+ endif
++# Glance (opt-in AOD / MDSS LP1+LP2): off unless TALKMAN_GLANCE=true.
++ifeq ($(TALKMAN_GLANCE),true)
++TARGET_KERNEL_ADDITIONAL_FLAGS += TALKMAN_GLANCE=1
++endif
+ TARGET_COMPILE_WITH_MSM_KERNEL := true
+ TARGET_KERNEL_ARCH := arm64
+ TARGET_KERNEL_HEADER_ARCH := arm64
+diff --git a/device.mk b/device.mk
+--- a/device.mk
++++ b/device.mk
+@@ -426,6 +426,10 @@
+ # 26.11.2026 and is archived in android-19-port/xphone-archive-20261126.
+ DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
+ PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay
++ifeq ($(TALKMAN_GLANCE),true)
++DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay-glance
++PRODUCT_ENFORCE_RRO_EXCLUDED_OVERLAYS += $(LOCAL_PATH)/overlay-glance
++endif
+ 
+ # Adreno 418: no SurfaceFlinger window blur, HWUI on Skia GLES (no Vulkan).
+ PRODUCT_SYSTEM_PROPERTIES += \
+diff --git a/overlay-glance/frameworks/base/core/res/res/values/config.xml b/overlay-glance/frameworks/base/core/res/res/values/config.xml
+new file mode 100644
+--- /dev/null
++++ b/overlay-glance/frameworks/base/core/res/res/values/config.xml
+@@ -0,0 +1,24 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 The LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++
++     Opt-in Glance (ambient display) overlay for Lumia 950 (talkman).
++     Only included when TALKMAN_GLANCE=true; even then AOD stays OFF by default
++     (config_dozeAlwaysOnEnabled=false) until explicitly enabled by the user.
++-->
++<resources>
++    <!-- Make Ambient Display / Always-On option available, but OFF by default. -->
++    <bool name="config_dozeAlwaysOnDisplayAvailable">true</bool>
++    <bool name="config_dozeAlwaysOnEnabled">false</bool>
++    <bool name="config_dozeAfterScreenOffByDefault">true</bool>
++    <bool name="config_displayBlanksAfterDoze">true</bool>
++    <bool name="config_enableBurnInProtection">true</bool>
++
++    <!--
++         Dim brightness while dozing (~10% of 0x51 0..255 scale matches Windows
++         LIGHT_GlanceBrightness_Pct=10 as a static baseline; NOT 1:1 with
++         Windows ALS-scaled dynamic Glance brightness).
++    -->
++    <integer name="config_screenBrightnessDoze">17</integer>
++</resources>
+diff --git a/overlay-glance/frameworks/base/packages/SystemUI/res/values/config.xml b/overlay-glance/frameworks/base/packages/SystemUI/res/values/config.xml
+new file mode 100644
+--- /dev/null
++++ b/overlay-glance/frameworks/base/packages/SystemUI/res/values/config.xml
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     Copyright (C) 2026 The LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++
++     Opt-in SystemUI doze display state overlay for Lumia 950 (talkman).
++     Only included when TALKMAN_GLANCE=true. Enables STATE_DOZE (MDSS LP1)
++     and STATE_DOZE_SUSPEND (MDSS LP2 when HWC + kernel opt-in gates are on).
++     Proximity pocket-off and notification pulse remain enabled.
++-->
++<resources>
++    <bool name="doze_display_state_supported">true</bool>
++    <bool name="doze_suspend_display_state_supported">true</bool>
++    <bool name="doze_proximity_check_before_pulse">true</bool>
++    <bool name="doze_proximity_sensor_supported">true</bool>
++    <bool name="doze_pulse_on_notifications">true</bool>
++</resources>
+-- 
+2.40.0

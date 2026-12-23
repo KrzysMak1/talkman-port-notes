@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talkman Glance Port <talkman-dev@localhost>
+Date: Wed, 23 Dec 2026 14:30:00 +0100
+Subject: [PATCH] msm: mdss: dsi: add opt-in panel low-power (doze/LP1/LP2) commands with off/on fallback
+
+Add DT parsing and execution of optional panel low-power DCS command sets
+(`qcom,mdss-dsi-lp-mode-on-command` and `qcom,mdss-dsi-lp-mode-off-command`)
+for MIPI command-mode panels entering and leaving MDSS LP1/LP2 blank levels.
+
+Safety invariants:
+- Strictly off by default via module parameter `mdss_dsi_panel.lp_mode_enable`
+  (default 0) and requires a complete on/off DT command pair on all active
+  links (both DSI0 and DSI1 when dual-DSI sync-wait broadcast is enabled).
+- Exposes read-only `/sys/class/graphics/fb0/lp_mode_supported` (0 or 1) so
+  userspace HWC can verify live kernel LP support before requesting LP2.
+- Any error sending LP entry or exit commands falls back to normal panel
+  power-off / full panel re-init (`MDSS_PANEL_POWER_OFF` / full `on()`),
+  never leaving the display stuck in an undefined state.
+- Standard MIPI DCS command transport only; no regulator voltage changes and
+  no boot-path dependency.
+
+Target tree: kernel/mmo/msm8994 (aarch64 GCC 4.9 compatible).
+Not tested on hardware.
+---
+diff --git a/drivers/video/msm/mdss/mdss_panel.h b/drivers/video/msm/mdss/mdss_panel.h
+--- a/drivers/video/msm/mdss/mdss_panel.h
++++ b/drivers/video/msm/mdss/mdss_panel.h
+@@ -523,6 +523,7 @@
+ struct mdss_panel_data {
+ 	struct mdss_panel_info panel_info;
+ 	void (*set_backlight) (struct mdss_panel_data *pdata, u32 bl_level);
++	bool (*lp_mode_ready) (struct mdss_panel_data *pdata);
+ 	unsigned char *mmss_cc_base;
+ 
+ 	/**
+diff --git a/drivers/video/msm/mdss/mdss_dsi.h b/drivers/video/msm/mdss/mdss_dsi.h
+--- a/drivers/video/msm/mdss/mdss_dsi.h
++++ b/drivers/video/msm/mdss/mdss_dsi.h
+@@ -382,6 +382,9 @@
+ 	struct dsi_panel_cmds on_cmds;
+ 	struct dsi_panel_cmds post_dms_on_cmds;
+ 	struct dsi_panel_cmds off_cmds;
++	struct dsi_panel_cmds lp_on_cmds;
++	struct dsi_panel_cmds lp_off_cmds;
++	bool lp_cmds_sent;
+ 	struct dsi_panel_cmds status_cmds;
+ 	u32 status_cmds_rlen;
+ 	u32 *status_value;
+diff --git a/drivers/video/msm/mdss/mdss_dsi_panel.c b/drivers/video/msm/mdss/mdss_dsi_panel.c
+--- a/drivers/video/msm/mdss/mdss_dsi_panel.c
++++ b/drivers/video/msm/mdss/mdss_dsi_panel.c
+@@ -31,6 +31,11 @@
+ 
+ DEFINE_LED_TRIGGER(bl_led_trigger);
+ 
++static bool lp_mode_enable;
++module_param(lp_mode_enable, bool, 0644);
++MODULE_PARM_DESC(lp_mode_enable,
++	"Enable opt-in panel low-power (doze/AOD) DCS commands (default: 0)");
++
+ void mdss_dsi_panel_pwm_cfg(struct mdss_dsi_ctrl_pdata *ctrl)
+ {
+ 	if (ctrl->pwm_pmi)
+@@ -141,16 +146,17 @@
+ 	return 0;
+ }
+ 
+-static void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl,
++static int mdss_dsi_panel_cmds_send_ret(struct mdss_dsi_ctrl_pdata *ctrl,
+ 			struct dsi_panel_cmds *pcmds, u32 flags)
+ {
+ 	struct dcs_cmd_req cmdreq;
+ 	struct mdss_panel_info *pinfo;
++	int rc;
+ 
+ 	pinfo = &(ctrl->panel_data.panel_info);
+ 	if (pinfo->dcs_cmd_by_left) {
+ 		if (ctrl->ndx != DSI_CTRL_LEFT)
+-			return;
++			return 0;
+ 	}
+ 
+ 	memset(&cmdreq, 0, sizeof(cmdreq));
+@@ -167,7 +173,14 @@
+ 	cmdreq.rlen = 0;
+ 	cmdreq.cb = NULL;
+ 
+-	mdss_dsi_cmdlist_put(ctrl, &cmdreq);
++	rc = mdss_dsi_cmdlist_put(ctrl, &cmdreq);
++	return rc < 0 ? rc : 0;
++}
++
++static void mdss_dsi_panel_cmds_send(struct mdss_dsi_ctrl_pdata *ctrl,
++			struct dsi_panel_cmds *pcmds, u32 flags)
++{
++	mdss_dsi_panel_cmds_send_ret(ctrl, pcmds, flags);
+ }
+ 
+ static char led_pwm1[2] = {0x51, 0x0};	/* DTYPE_DCS_WRITE1 */
+@@ -662,6 +675,7 @@
+ 		mdss_dsi_panel_cmds_send(ctrl, on_cmds, CMD_REQ_COMMIT);
+ 
+ end:
++	ctrl->lp_cmds_sent = false;
+ 	pinfo->blank_state = MDSS_PANEL_BLANK_UNBLANK;
+ 	pr_debug("%s:-\n", __func__);
+ 	return 0;
+@@ -692,16 +706,51 @@
+ 		mdss_dsi_panel_cmds_send(ctrl, &ctrl->off_cmds, CMD_REQ_COMMIT);
+ 
+ end:
++	ctrl->lp_cmds_sent = false;
+ 	pinfo->blank_state = MDSS_PANEL_BLANK_BLANK;
+ 	pr_debug("%s:-\n", __func__);
+ 	return 0;
+ }
+ 
++static bool mdss_dsi_panel_lp_cmds_valid(struct mdss_dsi_ctrl_pdata *ctrl)
++{
++	if (!ctrl)
++		return false;
++	return ctrl->lp_on_cmds.cmd_cnt > 0 && ctrl->lp_off_cmds.cmd_cnt > 0;
++}
++
++static bool mdss_dsi_panel_lp_mode_ready(struct mdss_panel_data *pdata)
++{
++	struct mdss_dsi_ctrl_pdata *ctrl;
++	struct mdss_dsi_ctrl_pdata *sctrl;
++	struct mdss_panel_info *pinfo;
++
++	if (!lp_mode_enable || !pdata)
++		return false;
++
++	pinfo = &pdata->panel_info;
++	if (pinfo->type != MIPI_CMD_PANEL)
++		return false;
++
++	ctrl = container_of(pdata, struct mdss_dsi_ctrl_pdata, panel_data);
++	if (!mdss_dsi_panel_lp_cmds_valid(ctrl))
++		return false;
++
++	if (!pinfo->dcs_cmd_by_left && mdss_dsi_sync_wait_enable(ctrl)) {
++		sctrl = mdss_dsi_get_other_ctrl(ctrl);
++		if (!mdss_dsi_panel_lp_cmds_valid(sctrl))
++			return false;
++	}
++
++	return true;
++}
++
+ static int mdss_dsi_panel_low_power_config(struct mdss_panel_data *pdata,
+ 	int enable)
+ {
+ 	struct mdss_dsi_ctrl_pdata *ctrl = NULL;
+ 	struct mdss_panel_info *pinfo;
++	int rc = 0;
+ 
+ 	if (pdata == NULL) {
+ 		pr_err("%s: Invalid input data\n", __func__);
+@@ -712,14 +761,39 @@
+ 	ctrl = container_of(pdata, struct mdss_dsi_ctrl_pdata,
+ 				panel_data);
+ 
+-	pr_debug("%s: ctrl=%pK ndx=%d enable=%d\n", __func__, ctrl, ctrl->ndx,
+-		enable);
++	pr_debug("%s: ctrl=%pK ndx=%d enable=%d lp_en=%d sent=%d\n",
++		__func__, ctrl, ctrl->ndx, enable,
++		lp_mode_enable, ctrl->lp_cmds_sent);
+ 
+-	/* Any panel specific low power commands/config */
+-	if (enable)
++	if (enable) {
++		if (mdss_dsi_panel_lp_mode_ready(pdata) && !ctrl->lp_cmds_sent) {
++			rc = mdss_dsi_panel_cmds_send_ret(ctrl,
++				&ctrl->lp_on_cmds, CMD_REQ_COMMIT);
++			if (rc) {
++				pr_err("%s: ndx=%d lp_on_cmds failed (%d)\n",
++					__func__, ctrl->ndx, rc);
++				ctrl->lp_cmds_sent = false;
++				return rc;
++			}
++			ctrl->lp_cmds_sent = true;
++		}
+ 		pinfo->blank_state = MDSS_PANEL_BLANK_LOW_POWER;
+-	else
++	} else {
++		if (ctrl->lp_cmds_sent) {
++			ctrl->lp_cmds_sent = false;
++			if (ctrl->lp_off_cmds.cmd_cnt) {
++				rc = mdss_dsi_panel_cmds_send_ret(ctrl,
++					&ctrl->lp_off_cmds, CMD_REQ_COMMIT);
++				if (rc) {
++					pr_err("%s: ndx=%d lp_off_cmds failed (%d)\n",
++						__func__, ctrl->ndx, rc);
++					pinfo->blank_state = MDSS_PANEL_BLANK_BLANK;
++					return rc;
++				}
++			}
++		}
+ 		pinfo->blank_state = MDSS_PANEL_BLANK_UNBLANK;
++	}
+ 
+ 	pr_debug("%s:-\n", __func__);
+ 	return 0;
+@@ -1954,6 +2028,20 @@
+ 	mdss_dsi_parse_dcs_cmds(np, &ctrl_pdata->off_cmds,
+ 		"qcom,mdss-dsi-off-command", "qcom,mdss-dsi-off-command-state");
+ 
++	mdss_dsi_parse_dcs_cmds(np, &ctrl_pdata->lp_on_cmds,
++		"qcom,mdss-dsi-lp-mode-on-command",
++		"qcom,mdss-dsi-lp-mode-on-command-state");
++	mdss_dsi_parse_dcs_cmds(np, &ctrl_pdata->lp_off_cmds,
++		"qcom,mdss-dsi-lp-mode-off-command",
++		"qcom,mdss-dsi-lp-mode-off-command-state");
++	if ((ctrl_pdata->lp_on_cmds.cmd_cnt > 0) !=
++			(ctrl_pdata->lp_off_cmds.cmd_cnt > 0)) {
++		pr_warn("%s: incomplete LP command pair in DT; disabling LP cmds\n",
++			__func__);
++		ctrl_pdata->lp_on_cmds.cmd_cnt = 0;
++		ctrl_pdata->lp_off_cmds.cmd_cnt = 0;
++	}
++
+ 	pinfo->mipi.force_clk_lane_hs = of_property_read_bool(np,
+ 		"qcom,mdss-dsi-force-clock-lane-hs");
+ 
+@@ -2015,7 +2103,9 @@
+ 
+ 	ctrl_pdata->on = mdss_dsi_panel_on;
+ 	ctrl_pdata->off = mdss_dsi_panel_off;
++	ctrl_pdata->lp_cmds_sent = false;
+ 	ctrl_pdata->low_power_config = mdss_dsi_panel_low_power_config;
++	ctrl_pdata->panel_data.lp_mode_ready = mdss_dsi_panel_lp_mode_ready;
+ 	ctrl_pdata->panel_data.set_backlight = mdss_dsi_panel_bl_ctrl;
+ 	ctrl_pdata->switch_mode = mdss_dsi_panel_switch_mode;
+ 
+diff --git a/drivers/video/msm/mdss/mdss_dsi.c b/drivers/video/msm/mdss/mdss_dsi.c
+--- a/drivers/video/msm/mdss/mdss_dsi.c
++++ b/drivers/video/msm/mdss/mdss_dsi.c
+@@ -870,9 +870,19 @@
+ 
+ 	if (pdata->panel_info.blank_state == MDSS_PANEL_BLANK_LOW_POWER) {
+ 		pr_debug("%s: dsi_unblank with panel always on\n", __func__);
+-		if (ctrl_pdata->low_power_config)
++		if (ctrl_pdata->low_power_config) {
+ 			ret = ctrl_pdata->low_power_config(pdata, false);
+-		goto error;
++			if (ret) {
++				pr_err("%s: LP exit failed (%d), falling back to full panel on\n",
++					__func__, ret);
++				ctrl_pdata->ctrl_state &= ~CTRL_STATE_PANEL_INIT;
++				ret = 0;
++			} else {
++				goto error;
++			}
++		} else {
++			goto error;
++		}
+ 	}
+ 
+ 	if (!(ctrl_pdata->ctrl_state & CTRL_STATE_PANEL_INIT)) {
+@@ -903,7 +913,7 @@
+ 
+ static int mdss_dsi_blank(struct mdss_panel_data *pdata, int power_state)
+ {
+-	int ret = 0;
++	int ret = 0, lp_err = 0;
+ 	struct mipi_panel_info *mipi;
+ 	struct mdss_dsi_ctrl_pdata *ctrl_pdata = NULL;
+ 
+@@ -923,9 +933,23 @@
+ 
+ 	if (mdss_panel_is_power_on_lp(power_state)) {
+ 		pr_debug("%s: low power state requested\n", __func__);
+-		if (ctrl_pdata->low_power_config)
++		if (ctrl_pdata->low_power_config) {
+ 			ret = ctrl_pdata->low_power_config(pdata, true);
+-		goto error;
++			if (ret) {
++				pr_err("%s: LP entry failed (%d), falling back to normal off\n",
++					__func__, ret);
++				lp_err = ret;
++				ret = 0;
++			} else {
++				goto error;
++			}
++		} else {
++			goto error;
++		}
++	} else if (pdata->panel_info.blank_state == MDSS_PANEL_BLANK_LOW_POWER &&
++			ctrl_pdata->low_power_config && ctrl_pdata->lp_cmds_sent) {
++		/* Leave panel idle/partial cleanly before normal off */
++		ctrl_pdata->low_power_config(pdata, false);
+ 	}
+ 
+ 	if (pdata->panel_info.type == MIPI_VIDEO_PANEL &&
+@@ -971,7 +995,7 @@
+ error:
+ 	mdss_dsi_clk_ctrl(ctrl_pdata, DSI_ALL_CLKS, 0);
+ 	pr_debug("%s-:End\n", __func__);
+-	return ret;
++	return lp_err ? lp_err : ret;
+ }
+ 
+ int mdss_dsi_cont_splash_on(struct mdss_panel_data *pdata)
+diff --git a/drivers/video/msm/mdss/mdss_fb.c b/drivers/video/msm/mdss/mdss_fb.c
+--- a/drivers/video/msm/mdss/mdss_fb.c
++++ b/drivers/video/msm/mdss/mdss_fb.c
+@@ -485,6 +485,18 @@
+ 	return ret;
+ }
+ 
++static ssize_t mdss_fb_show_lp_mode_supported(struct device *dev,
++		struct device_attribute *attr, char *buf)
++{
++	struct fb_info *fbi = dev_get_drvdata(dev);
++	struct msm_fb_data_type *mfd = (struct msm_fb_data_type *)fbi->par;
++	struct mdss_panel_data *pdata = dev_get_platdata(&mfd->pdev->dev);
++	bool ready = (pdata && pdata->lp_mode_ready) ?
++		pdata->lp_mode_ready(pdata) : false;
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", ready ? 1 : 0);
++}
++
+ static void __mdss_fb_idle_notify_work(struct work_struct *work)
+ {
+ 	struct delayed_work *dw = to_delayed_work(work);
+@@ -753,6 +765,8 @@
+ static DEVICE_ATTR(msm_fb_split, S_IRUGO | S_IWUSR, mdss_fb_show_split,
+ 					mdss_fb_store_split);
+ static DEVICE_ATTR(show_blank_event, S_IRUGO, mdss_mdp_show_blank_event, NULL);
++static DEVICE_ATTR(lp_mode_supported, S_IRUGO,
++	mdss_fb_show_lp_mode_supported, NULL);
+ static DEVICE_ATTR(idle_time, S_IRUGO | S_IWUSR | S_IWGRP,
+ 	mdss_fb_get_idle_time, mdss_fb_set_idle_time);
+ static DEVICE_ATTR(idle_notify, S_IRUGO, mdss_fb_get_idle_notify, NULL);
+@@ -769,6 +783,7 @@
+ 	&dev_attr_msm_fb_type.attr,
+ 	&dev_attr_msm_fb_split.attr,
+ 	&dev_attr_show_blank_event.attr,
++	&dev_attr_lp_mode_supported.attr,
+ 	&dev_attr_idle_time.attr,
+ 	&dev_attr_idle_notify.attr,
+ 	&dev_attr_msm_fb_panel_info.attr,
+@@ -1648,6 +1663,12 @@
+ 	case FB_BLANK_UNBLANK:
+ 		pr_debug("unblank called. cur pwr state=%d\n", cur_power_state);
+ 		ret = mdss_fb_blank_unblank(mfd);
++		if (ret && mdss_panel_is_power_on_lp(cur_power_state)) {
++			pr_warn("mdss_fb: LP unblank failed (%d), falling back to off/on\n",
++				ret);
++			mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
++			ret = mdss_fb_blank_unblank(mfd);
++		}
+ 		break;
+ 	case BLANK_FLAG_ULP:
+ 		req_power_state = MDSS_PANEL_POWER_LP2;
+@@ -1658,6 +1679,11 @@
+ 		}
+ 
+ 		ret = mdss_fb_blank_blank(mfd, req_power_state);
++		if (ret) {
++			pr_warn("mdss_fb: LP2 entry failed (%d), falling back to power off\n",
++				ret);
++			ret = mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
++		}
+ 		break;
+ 	case BLANK_FLAG_LP:
+ 		req_power_state = MDSS_PANEL_POWER_LP1;
+@@ -1675,6 +1701,11 @@
+ 		}
+ 
+ 		ret = mdss_fb_blank_blank(mfd, req_power_state);
++		if (ret) {
++			pr_warn("mdss_fb: LP1 entry failed (%d), falling back to power off\n",
++				ret);
++			ret = mdss_fb_blank_blank(mfd, MDSS_PANEL_POWER_OFF);
++		}
+ 		break;
+ 	case FB_BLANK_HSYNC_SUSPEND:
+ 	case FB_BLANK_POWERDOWN:
+-- 
+2.40.0
